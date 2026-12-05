@@ -1,0 +1,18 @@
+[package]
+name = "write-speed"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Phase 0 write-speed benchmark: redb, fjall and a bare append-only log under the same workload"
+
+[dependencies]
+redb = "=4.6.0"
+fjall = "=3.1.13"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+hdrhistogram = "7"
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand = { version = "0.9", features = ["small_rng"] }
+libc = "0.2"

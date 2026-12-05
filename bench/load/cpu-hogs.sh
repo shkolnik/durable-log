@@ -18,10 +18,13 @@ start)
   done ;;
 stop)
   PF=$2
+  killed=""
   while read -r p; do
     [ -r "/proc/$p/cmdline" ] || continue
-    if tr '\0' ' ' < "/proc/$p/cmdline" | grep -q 'durable-log-bench-hog'; then kill "$p"; fi
+    if tr '\0' ' ' < "/proc/$p/cmdline" | grep -q 'durable-log-bench-hog'; then kill "$p"; killed="$killed $p"; fi
   done < "$PF"
+  # Wait until every killed hog has exited, so no load outlives the stop.
+  for p in $killed; do while [ -e "/proc/$p" ]; do sleep 0.05; done; done
   : > "$PF" ;;
 *) echo "usage: $0 start N CPUS PIDFILE | stop PIDFILE" >&2; exit 2 ;;
 esac
