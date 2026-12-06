@@ -107,10 +107,15 @@ impl Fx {
 
     /// Closes, then waits for every journal thread to exit.
     fn close(self) -> durable_log::Result<()> {
+        self.close_keep_rt().0
+    }
+
+    /// `close`, handing back the runtime, so tasks spawned on it can still be joined: dropping it cancels them.
+    fn close_keep_rt(self) -> (durable_log::Result<()>, tokio::runtime::Runtime) {
         let Fx { env, rt, journal, .. } = self;
         let result = rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") });
         bounded(move || env.threads.wait_all_exited());
-        result
+        (result, rt)
     }
 }
 
@@ -477,15 +482,17 @@ fn close_drains_and_certifies() {
     for i in 0..20u64 {
         last = Some(fx.append(record(14, i)).unwrap());
     }
-    // Racing appends: each is written and certified, or refused with `Closed`.
+    // Racing appends: each is written and certified, or refused with `Closed`. They run on the fixture's runtime,
+    // which stays alive until they are joined, so none is cancelled.
     let racers: Vec<_> = (0..8u64)
         .map(|i| {
             let j = fx.journal.clone();
             fx.rt.spawn(async move { j.append(record(14, 100 + i), Class::Durable).await })
         })
         .collect();
-    let (sim, rt) = (fx.sim.clone(), rt());
-    fx.close().unwrap();
+    let sim = fx.sim.clone();
+    let (closed, rt) = fx.close_keep_rt();
+    closed.unwrap();
     for r in racers {
         match rt.block_on(r).unwrap() {
             Ok(p) => last = last.max(Some(p)),
