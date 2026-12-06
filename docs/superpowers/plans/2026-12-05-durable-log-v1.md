@@ -1080,7 +1080,7 @@ record become readable again, or reaping lose a non-expired record?
 
 **Files:** `src/read.rs`, `tests/support/mod.rs`, `tests/join.rs`.
 
-- [ ] Wire `Generations::classify` into `read` and `latest` for earlier generations; the witness reads back through
+- [x] Wire `Generations::classify` into `read` and `latest` for earlier generations; the witness reads back through
   `Journal::read` in addition to `scan_main`.
 - [ ] **Tests:** `read_across_generations_after_reopen` (three generations, one with a lost tail: reading from
   `Beginning` returns every surviving record in order; `At(lost)` -> `PositionLost`); `follower_across_reopen`
@@ -1158,6 +1158,8 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 
 | Seeded bug | Test that must fail |
 |---|---|
+| Read walk ignores a `GenerationStart`'s generation (unit 0) | `read_across_generations_after_reopen`, `power_loss_witness` read-back |
+| `check_position` accepts any position (unit 0) | `read_across_generations_after_reopen` |
 | Unlink before the `Reaped` frame is synced | `reaped_marker_synced_before_unlink` |
 | Writer does not clamp `Reaped.through` | `pending_dedicated_segment_not_reaped` |
 | Internal waits by position instead of offset | `idle_reaped_frame_is_synced` |

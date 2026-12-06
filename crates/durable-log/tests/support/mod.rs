@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use durable_log::testing::{ScannedFrame, ScannedKind};
-use durable_log::{Generation, Position};
+use durable_log::{Generation, Journal, Limits, Position, Start};
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 
@@ -558,4 +558,36 @@ mod witness_tests {
         assert_eq!(pos(3, 41).generation(), generation(3));
         assert_eq!(generation(3).get(), 3);
     }
+}
+
+/// Reads every record back through `Journal::read` from `Beginning` and compares it with the `Record` frames of a
+/// scan of the same journal (`after`): the same positions, in order, with the same bytes (plan gate 5, unit 0).
+pub fn read_back(journal: &Journal, after: &[ScannedFrame]) -> Result<(), String> {
+    let expected: Vec<(Position, &[u8])> =
+        after.iter().filter(|f| f.kind == ScannedKind::Record).map(|f| (frame_pos(f), f.payload.as_slice())).collect();
+    let limits = Limits { max_records: 97, max_bytes: 3 * MIB };
+    let mut got = Vec::new();
+    let mut start = Start::Beginning;
+    loop {
+        let batch = journal.read(start, limits).map_err(|e| format!("read back from {start:?}: {e}"))?;
+        if batch.records.is_empty() {
+            break;
+        }
+        start = batch.next;
+        got.extend(batch.records);
+    }
+    let mut problems = Vec::new();
+    if got.len() != expected.len() {
+        problems.push(format!("read back {} records, the scan found {}", got.len(), expected.len()));
+    }
+    for (r, (p, bytes)) in got.iter().zip(&expected) {
+        if r.position != *p {
+            problems.push(format!("read back {} where the scan has {p}", r.position));
+            break;
+        }
+        if r.bytes != *bytes {
+            problems.push(format!("{p} reads back different bytes from offset {}", first_difference(&r.bytes, bytes)));
+        }
+    }
+    verdict(problems)
 }

@@ -20,7 +20,7 @@ use durable_log::testing::scan_main;
 use durable_log::{Class, FailPoints, Journal, Options, Position, TestEnv};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use support::{KIB, MIB, Witness, record};
+use support::{KIB, MIB, Witness, read_back, record};
 
 /// Hang guard only: turns a hang into a failure. Never a timing assertion.
 const HANG: Duration = Duration::from_secs(60);
@@ -184,7 +184,7 @@ fn verify(seed: u64, what: &str, dir: &Path, w: &Witness, status: ExitStatus, st
     let journal = Journal::open(dir, options()).unwrap_or_else(|e| panic!("{}: reopen failed: {e}", ctx()));
     let generation = journal.info().generation;
     let after = scan_main(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", ctx()));
-    let checked = w.check(seed, &after, all_acked, generation);
+    let checked = w.check(seed, &after, all_acked, generation).and_then(|()| read_back(&journal, &after));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") })
         .unwrap_or_else(|e| panic!("{}: close after reopen: {e}", ctx()));

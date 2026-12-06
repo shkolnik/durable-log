@@ -22,7 +22,7 @@ use durable_log::testing::{ScannedFrame, scan_main};
 use durable_log::{Class, Crash, FailAction, Journal, Options, Position, SimOp, SimStorage, TestEnv, inspect_with};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use support::{KIB, MIB, Witness, record};
+use support::{KIB, MIB, Witness, read_back, record};
 
 /// Hang guard only: turns a hang into a failure. Never a timing assertion.
 const HANG: Duration = Duration::from_secs(60);
@@ -318,6 +318,9 @@ fn reopen_and_check(
     };
     let after = disk_frames(&case.sim);
     if let Err(msg) = w.check(case.seed, &after, durable_before, journal.info().generation) {
+        case.fail(what, crash_trace, &msg);
+    }
+    if let Err(msg) = read_back(&journal, &after) {
         case.fail(what, crash_trace, &msg);
     }
     (journal, env, after)
