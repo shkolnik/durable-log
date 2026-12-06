@@ -1,8 +1,8 @@
 # durable-log: design
 
-Status: draft, revision 3 (after two adversarial reviews and a builder check; see section 19). Date: 2026-12-05. Inputs: `CLAUDE.md`,
-`docs/requirements.md`, `docs/results/phase0-write-speed.md`, and a reading of the source of `seglog` / tephra,
-`wal-db` and fjall's journal (section 18).
+Status: revision 4, after three adversarial reviews, a builder check and a plan review (section 19). Date:
+2026-12-05. Inputs: `CLAUDE.md`, `docs/requirements.md`, `docs/results/phase0-write-speed.md`, and a reading of the
+source of `seglog` / tephra, `wal-db` and fjall's journal (section 18).
 
 ## 1. Intent
 
@@ -122,7 +122,7 @@ u32 | generation u64 | seq u64 | crc32c u32 over header and payload | payload` (
 | `Record` | the record bytes | yes |
 | `ReapRef` | reap segment id u64, offset u64, body length u32, expiry unix nanos i64 | yes |
 | `Checkpoint` | certified position (generation, seq), its main segment id and end offset; `reaped_through`; `next_reap_id`; journal clock reading (section 9) | no |
-| `Reaped` | reap segments with id <= N are intentionally deleted | no |
+| `Reaped` | reap segments with id <= N are intentionally deleted; journal clock reading | no |
 | `GenerationStart` | generation, first seq, last surviving position of the previous generation, plus the same state fields as `Checkpoint` | no |
 
 Reap frame (body): `magic u16 (0xD1A7) | reserved u16 | length u32 | generation u64 | seq u64 | crc32c u32 | body`.
@@ -162,13 +162,18 @@ It is what lets recovery tell a torn tail (above it) from corruption (at or belo
 prior-art crates can do.
 
 Idle: the sync thread tracks unsynced data by byte offset per file (section 6.4), so a `Checkpoint` or `Reaped`
-frame written after the last sync of a burst is itself synced at the next tick. Having certified nothing new, that
-tick appends no further `Checkpoint`. That costs one extra `fdatasync` per burst, and nothing is written while idle.
+frame is synced like any other write. After writing an internal frame the writer kicks the sync thread, so it is
+synced at once rather than at the next tick. Having certified nothing new, that sync appends no further `Checkpoint`.
+That costs one extra `fdatasync` per burst, and nothing is written while idle.
 
 The fail-loud limit: records become durable at a sync but are certified on disk only when the `Checkpoint` written
-after that sync is itself synced, one tick later (or at `close`). Damage confined to the last tick's records before
-then reads as a torn tail. The writer appends the `Checkpoint` before barriers are released, so the window is one
-`fdatasync`, not one tick plus the writer's queue.
+after that sync is itself synced, one `fdatasync` later. Damage confined to those records before then reads as a torn
+tail. The writer appends the `Checkpoint` and acknowledges it before barriers are released (section 6.4).
+
+When a main segment is full, internal frames use its reserved room (section 5.2). If even that is used up and no
+spare can be made (a full disk): a `Checkpoint` is skipped and `durable` is still published (certification lags and a
+counter in `Journal::info()` records it); a `Reaped` frame is deferred to the reaper's next pass; `close` returns
+success without its final `Checkpoint`.
 
 ### 5.5 Generations
 
@@ -180,8 +185,8 @@ then reads as a torn tail. The writer appends the `Checkpoint` before barriers a
   generation. A `GenerationStart` with no table entry cannot happen (the table is synced first).
 - Sequence numbers continue from the last surviving record + 1. If the crash lost records `seq 101..105` of
   generation 7, generation 8 starts at seq 101. `(7, 103)` is then a lost position; `(8, 103)` is a new record.
-- A table entry with a bad CRC is accepted as torn only if it is the last entry; open truncates it (and fsyncs)
-  before appending the new entry, so it never stops being last. Any other damage is `Corrupt`. The inspector also
+- A table entry with a bad CRC is accepted as torn only if it is the last entry; the new entry is written over it
+  (entries have a fixed size, so no truncate is needed), so it never stops being last. Any other damage is `Corrupt`. The inspector also
   cross-checks the table against the `GenerationStart` frames it reads; recovery does not need to.
 - The table costs 32 bytes per open on disk and 16 bytes per open in memory (one open per day for ten years: about
   60 KB). It is loaded at open. A crash loop adds one entry per attempt; that growth is unbounded but small.
@@ -210,9 +215,12 @@ activated segments and no `generations` file is `Corrupt`.
   closed, journal failed, reapable record when no TTL is configured, and `NoSpace` while the journal's `full` flag is
   set (section 6.3).
 - A reapable record too large for a standard reap segment waits, before acceptance, for its dedicated segment to be
-  prepared (section 9), so it never holds up the appends queued behind it.
-- Internal frames (`Checkpoint`, `Reaped`) bypass admission: they go to the writer on a separate channel that holds
-  at most one pending request of each kind.
+  prepared (section 9), so it never holds up the appends queued behind it. That wait ends with `NoSpace` if the
+  preparer reports the disk full, and with `Closed` or `Failed` if the journal closes or fails. If the caller cancels
+  first, the dedicated segment is deleted.
+- Internal frames (`Checkpoint`, `Reaped`) bypass admission: they go to the writer in a priority slot that holds at
+  most one pending request of each kind, served before the next batch. The writer replies with the frame's segment
+  id and end offset (or "no room", section 5.4), so the requester can wait for exactly that offset to be synced.
 
 ### 6.2 Writer thread
 
@@ -222,9 +230,11 @@ default 1 MiB, or until the queue is empty), for each request in order:
 1. Make sure every frame of the request fits: the body in the current reap segment (for a reapable record, also
    `expiry <= expires-at` of that segment, section 9) and the `Record` or `ReapRef` in the main segment. Any segment
    that cannot hold its frame is replaced by a spare first (section 6.3); before waiting for a spare, the writer
-   writes out the batch so far. If the preparer reports the disk full, the writer sets the `full` flag and completes
-   this request and every request already accepted behind it with `NoSpace`, with no position consumed and no
-   observer run; new appends are refused at admission until the preparer clears the flag. The journal stays open.
+   writes out the batch so far, and while it waits it keeps serving the priority slot (internal frames use the
+   reserved room), so barriers on records already synced are not held up by a spare's fill. If the preparer reports
+   the disk full, the writer sets the `full` flag for that kind (main or reap) and completes this request and every
+   request already accepted behind it with `NoSpace`, with no position consumed and no observer run; new appends
+   needing that kind are refused at admission until a spare of that kind is ready. The journal stays open.
 2. Assign the next `seq` in the current generation.
 3. Run the caller's observer, if any, with the assigned `Position` (requirement 5). It runs on the writer thread, so
    it must be quick and must not block. If it panics, the panic is caught, the request is refused and the seq is not
@@ -254,8 +264,9 @@ on this thread.
   ask for; it is counted in metrics. [Builder: measure the preparer's effect on append latency under the Phase 0
   loads, since Phase 0 pre-filled before the run.]
 - `ENOSPC` in the preparer is not a failure: the half-written `.tmp` is deleted and the preparer retries with backoff.
-  It reports "disk full" (distinct from "not ready yet") so the writer can set the `full` flag when it needs that
-  spare (step 1 of section 6.2); the preparer clears the flag when a spare is ready again.
+  It reports "disk full" (distinct from "not ready yet") so the writer can set the `full` flag of that kind when it
+  needs that spare (step 1 of section 6.2); the flag clears when a spare of the same kind is ready again (a ready
+  reap spare never clears a main shortage).
 - On a copy-on-write or compressing filesystem, overwriting zeros allocates, so writes into a spare can fail with
   `ENOSPC`; that is a write failure (section 7). Open reports the filesystem type (read from `/proc/self/mountinfo`)
   in `Journal::info()`; the documentation lists the qualified ones.
@@ -271,9 +282,9 @@ on this thread.
   1. Capture, under the writer's bookkeeping lock (held for microseconds, never across I/O): the visible position
      `P`, and every dirty file with its written offset.
   2. `fdatasync` every captured reap segment, then every captured main segment, and record the synced offsets.
-  3. If `P` is above `durable`: ask the writer to append a `Checkpoint` for it, then publish `durable = P` on a watch
-     channel (barriers waiting for `<= P` complete). Internal waiters (the reaper waiting for its `Reaped` frame)
-     wait for a synced offset, not a position.
+  3. If `P` is above `durable`: ask the writer to append a `Checkpoint` for it and wait for the writer's reply
+     (section 6.1), then publish `durable = P` on a watch channel (barriers waiting for `<= P` complete). Internal
+     waiters (the reaper waiting for its `Reaped` frame) wait for a synced offset, not a position.
 - `wait_durable(position)` (the barrier) returns once `durable >= position`, or an error if the journal failed. A
   position from an earlier generation that survived recovery is already durable; a lost one returns `PositionLost`.
   `append_durable(record)` is `append` then `wait_durable`.
@@ -312,45 +323,53 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
 
 1. Take `LOCK` with `try_lock` (fail `Locked` at once) before reading or changing anything. Keep the handle until
    the journal is fully shut down.
-2. Load `generations` (salt, table). Delete `*.seg.tmp` in `main/` and `reap/`.
-3. List `main/` and read every header. Ids must be contiguous. Trailing segments may be pristine spares (valid
-   header, activation zero). Find the last activated segment; its first frame is a `Checkpoint`. A segment whose
-   header has a bad CRC is not a legal power-loss state (activation is a single-sector overwrite of a synced
-   header): if any valid frame of the current salt follows it, it is `Corrupt`; if it is all zeros after the header,
-   it is treated as an unfinished spare and deleted. If the last activated segment's first frame is damaged, step
-   back one segment at a time; the first valid one gives a lower bound on the certified position.
+2. Load `generations` (salt, table) and rewrite the whole table in place, then `fdatasync` it (after a failed sync
+   the table's pages may be clean in the cache but missing on disk; the table is small). Every segment header read
+   later must carry this salt; a different salt is `Corrupt`.
+3. List `main/` and read every header (nothing is changed until step 6). Find the last activated segment (valid
+   header, non-zero activation); its first frame is a `Checkpoint`. If that frame is damaged, step back one segment
+   at a time; the first valid one gives a lower bound on the certified position. A header with a bad CRC is not a
+   legal power-loss state (activation is a single-sector overwrite of a synced header).
 4. Walk frames forward from the start of the segment holding that certified position, through the later activated
-   segments. A frame continues the valid prefix only if its CRC is valid, its generation equals the current one (a
-   `GenerationStart` raises it, and must be strictly higher), and its seq is the next one. Every `Checkpoint` and
-   `GenerationStart` met raises the certified position, `reaped_through`, `next_reap_id` and the clock high-water
-   mark. At the end of a segment, zeros continue the prefix only if the next segment's activation `first seq` equals
-   the next seq.
-5. Where the walk stops is the end of the valid prefix, E. Then:
+   segments. Frame lengths are bounded by the bytes left in the segment, not by the current `max_record` (the option
+   may have shrunk since). A frame continues the valid prefix only if its CRC is valid, its generation equals the
+   current one (a `GenerationStart` raises it, and must be strictly higher), and, for `Record` and `ReapRef`, its seq
+   is the previous seq + 1. Frames without a seq (`Checkpoint`, `Reaped`, `GenerationStart`) carry seq 0 and do not
+   take part in the seq rule. Every `Checkpoint` and `GenerationStart` met raises the certified position,
+   `next_reap_id` and the clock reading; every `Checkpoint`, `GenerationStart` and `Reaped` raises `reaped_through`.
+   At the end of a segment, zeros continue the prefix only if the next segment's activation `first seq` equals the
+   next seq.
+5. Where the walk stops is the end of the valid prefix, E. Then, after the whole walk:
    - If E is below the certified position, it is `Corrupt { segment, offset, position, detail }`.
-   - Otherwise scan the remaining bytes of E's segment and of every later segment that is not a pristine spare, at
-     every 8-byte boundary, for a valid `Checkpoint` (salted CRC) naming a position above E. If one exists, records
-     below its certified position were lost: `Corrupt`.
-   - Each `ReapRef` at or below the certified position must point into a reap segment that exists with a valid header
-     and a body frame whose position matches, or into one covered by `reaped_through`. Otherwise `Corrupt`. Above the
-     certified position, a failed check simply ends the valid prefix there.
-   - A spare segment between activated ones, or a missing segment, is `Corrupt` only at or below the certified
-     position; above it, it ends the prefix.
+   - Otherwise scan the remaining bytes of E's segment and of every later segment, whatever its header says, at every
+     8-byte boundary, for a valid `Checkpoint` (salted CRC) naming a position above E. If one exists, records below
+     its certified position were lost: `Corrupt`.
+   - Each `ReapRef` at or below the certified position must point into a reap segment that exists with a valid,
+     activated header (with `expires-at`) and a body frame whose position matches, or into one covered by the final
+     `reaped_through`. Otherwise `Corrupt`. Above the certified position, a failed check (including a reap header
+     that still reads as spare) ends the valid prefix there.
+   - Missing ids, damaged headers, spare headers between activated segments, and non-zero bytes that are not frames
+     are `Corrupt` at or below the certified position; above it they end the prefix.
    Nothing is changed before this step completes.
 6. Repair (skipped by the inspector): in E's segment, zero every 64 KiB chunk after E that holds a non-zero byte
-   (usually only the few chunks the lost tail touched), and fsync it. Unlink every later segment that is not a
-   pristine spare, highest id first, then fsync `main/`; the preparer makes new spares. After this, every byte after
-   the last frame of every segment is zero again (section 5.2), and no stale frame survives anywhere.
-7. Recovery sync: rewrite in place every byte range recovery accepted above the certified position (frames,
-   activated headers, and the reap body frames those `ReapRef`s point to), then `fdatasync` every main segment from
+   (usually only the few chunks the lost tail touched), and fsync it. Unlink every later main segment, spares
+   included, highest id first, then fsync `main/`; the preparer makes new spares. A spare's header says nothing about
+   its body (an activated segment whose header page was lost reads as a spare but holds stale frames), so no spare
+   survives an open. After this, every byte after the last frame of every segment is zero again (section 5.2), and
+   no stale frame survives anywhere.
+7. Recovery sync: rewrite in place every byte range recovery accepted above the certified position (frames, main and
+   reap segment headers in that range, and the reap body frames those `ReapRef`s point to), then `fdatasync` every
+   main segment from
    the one holding the certified position to the one holding E, every reap segment referenced in that range, and
    both directories. Two cases need this. After a process kill, the dead process's writes may still be dirty in the
    page cache, and nothing else will ever sync them. After a failed `fdatasync` (section 7), the pages may be clean in
    the cache but missing on disk, and only a rewrite makes them dirty again. Without this step the new generation
    would certify on top of data that is not on disk. The rewrite is bounded by the unsynced data at the crash.
 8. Reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker
-   and the unlink, or the unlink was not durable), and those whose header was never activated; fsync `reap/`. No
-   reap segment is resumed: the writer activates a new one for the next reapable append. The next reap id is
-   `max(next_reap_id, highest id on disk + 1)`.
+   and the unlink, or the unlink was not durable), and those whose header was never activated, except any segment an
+   accepted `ReapRef` names; fsync `reap/`. No reap segment is resumed: the writer activates a new one for the next
+   reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id
+   named by any walked ReapRef + 1)`.
 9. Start the new generation (section 5.5), then the threads: preparer, writer, sync, reaper. The reaper runs a pass
    at once (section 9).
 
@@ -378,9 +397,12 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   (requirement 28). Its position stays as a gap.
 - Physical deletion, by the reaper thread every `reap_interval` (default 30 s) and once at open, also while the
   journal is idle:
-  1. A reap segment is expired when its `expires-at` has passed and it is not the active one.
-  2. Append a `Reaped { through: id }` frame for the highest expired id such that all lower ids are expired too, and
-     wait until it is durable.
+  1. A reap segment is expired when its `expires-at` has passed and it is not the active one. A segment that was
+     never activated (a spare, or a dedicated segment whose append was cancelled) holds no body and counts as
+     expired.
+  2. Append a `Reaped { through: id }` frame for the highest id such that it and all lower ids are expired, and wait
+     until that frame's offset is synced. If the writer replies "no room" (section 5.4), try again next pass. If the
+     id covers the current spare, the writer drops it and the preparer makes a new spare with a higher id.
   3. Unlink those segments, then fsync `reap/`.
   Readers that still hold an unlinked segment open keep its blocks until they release it (section 10).
 - Stated bound (target, D4): physically unlinked within `reap_ttl + reap_roll + reap_interval` plus the time a reader
@@ -388,7 +410,10 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   not overwrite them.
 - Clock: expiry uses wall-clock time so it survives restarts, through a journal clock that never goes back and never
   freezes. Journal time is `max(system clock, last reading + monotonic time elapsed since that reading)`; the
-  reading is carried in every `Checkpoint` and `GenerationStart`, and the monotonic part restarts at each open. So:
+  reading is carried in every `Checkpoint`, `GenerationStart` and `Reaped` frame, and the monotonic part restarts at
+  each open. While the system clock is behind journal time and an unreaped reap segment exists, each reaper pass
+  persists a fresh reading (a `Checkpoint`), so a kill after a long idle period cannot restart journal time from an
+  old reading. So:
   - a clock stepping back never makes an expired record readable again;
   - a clock stepping far forward and then corrected neither freezes expiry nor stops it: journal time keeps running
     at the real rate from the high reading (records appended before the jump expire early, which cannot be undone);
@@ -456,16 +481,18 @@ pub struct Generation(u64);                                 // field private
 `close().await`:
 1. Set `Closing`: new appends fail with `Closed`.
 2. The writer drains every accepted request.
-3. A final sync runs, then a final `Checkpoint` is written and synced, so everything is certified on disk; the result
-   is `close`'s result.
-4. Threads stop; followers' `next_batch` returns end-of-journal; nothing waits for readers.
+3. The sync thread runs a final sync; that sync's `Checkpoint` is written by the writer and synced by the sync
+   thread (the writer never fsyncs), so everything is certified on disk (unless there is no room, section 5.4). The
+   first error, if any, is `close`'s result.
+4. Threads stop and are joined; followers' `next_batch` returns end-of-journal; nothing waits for readers.
 5. Release `LOCK`.
 
 Dropping the last `Journal` handle without `close` does not block: it sets `Closing`, and the writer drains the queue,
 syncs and exits on its own. Followers hold a weak reference, so they never keep the journal alive. A caller still
 awaiting an append holds a handle, so when the last handle drops, every request left in the queue belongs to a caller
-that already gave up; those are "in flight" by contract (section 6.2), and a process exit may lose them. `close` is
-the documented way to stop.
+that already gave up; those are "in flight" by contract (section 6.2), and a process exit may lose them. `LOCK` stays
+held until those threads exit, so an immediate reopen in the same process may get `Locked`. `close` is the documented
+way to stop.
 
 ## 13. Public API summary
 
@@ -491,14 +518,14 @@ pub fn inspect(dir: impl AsRef<Path>) -> Result<InspectReport>;               //
 any executor; the crate starts no runtime. Blocking methods document that tokio callers wrap them in
 `spawn_blocking`.
 
-Errors: `Locked`, `Closed`, `Failed(cause)` (sticky), `NoSpace`, `TooLarge`, `NoReapTtl`, `PositionLost`,
-`UnknownPosition`, `Corrupt { .. }`, `UnsupportedFormat { .. }`, `InvalidOptions`, `Io`.
+Errors: `Locked`, `Closed`, `Failed(cause)` (sticky), `NoSpace`, `TooLarge`, `NoReapTtl`, `ObserverPanicked`,
+`PositionLost`, `UnknownPosition`, `Corrupt { .. }`, `UnsupportedFormat { .. }`, `InvalidOptions`, `Io`.
 
 Options with defaults: `sync_interval` 100 ms, `sync_trigger_bytes` 10 MiB, `segment_size` 32 MiB,
 `reap_segment_size` 1 MiB, `max_record` 16 MiB, `queue_bytes` 32 MiB, `max_batch_bytes` 1 MiB, `reap_ttl` none,
 `reap_roll`
 derived, `reap_interval` 30 s, `spare_segments` 1, `open_files` 32, `index_cache_segments` 16. `open` validates them
-(`max_record <= segment_size / 2`, `queue_bytes >= max_record + 64`, intervals in range) and returns
+(`max_record <= segment_size / 2`, `max_record + 64 <= queue_bytes <= u32::MAX`, intervals in range) and returns
 `InvalidOptions` otherwise.
 
 Memory: about `queue_bytes + 2 * max(max_batch_bytes, max_record) + index_cache_segments * 8 KiB + 32 B per segment
@@ -649,6 +676,22 @@ the torn tail and unlinking later non-spare segments at repair (8.6). Also: foll
 Cuts taken from review 2: append time in every frame; reap end offsets in `Checkpoint`; the recovery-time cross-check
 of `GenerationStart` against the table (the inspector keeps it). Sizes of A1 and A2 added (4.1), as CLAUDE.md
 section 4 item 2 asks.
+
+**Review 3 (focused re-read of revision 3, 2026-12-05).** Findings and what changed:
+
+| # | Finding | Change |
+|---|---|---|
+| B1 | A spare is judged by its header, but an activated segment whose header page was lost reads as a spare while holding stale frames; reusing it led to false `Corrupt` and, in one sequence, silent loss. | Every later main segment, spares included, is unlinked at repair; the scan above E reads every later segment whatever its header (8.5, 8.6). |
+| M1 | The walk ignored `Reaped` frames, so an idle reap followed by a kill read as `Corrupt`. | `Reaped` raises `reaped_through`; `ReapRef` checks run after the walk; seq-less frames carry seq 0 (8.4, 8.5). |
+| M2 | A referenced reap segment whose header still read as spare could be deleted. | Activated reap header required; reap headers rewritten in 8.7; never delete a segment an accepted `ReapRef` names (8.5, 8.7, 8.8). |
+| M3 | A never-activated reap id blocked `Reaped`, so secrets outlived their bound. | Never-activated segments count as expired; cancelled dedicated segments are deleted (9, 6.1). |
+| M4 | Waiters could hang: writer waiting for a spare, reserved room used up, large append on a full disk, which spare clears `full`. | Writer serves the priority slot while waiting; defined "no room" outcomes; large append gets `NoSpace`; `full` per kind (5.4, 6.1-6.3). |
+| minor | Clock reading lost after idle; next reap id; step ordering; Checkpoint sync wake; lock after Drop; generations table after a failed sync. | Reading in `Reaped` and per reaper pass when needed (9); id formula (8.8); no change before step 6 (8.3); writer kicks the sync (5.4); stated (12); table rewritten at open (8.2). |
+
+**Plan review (2026-12-05), spec items.** `ObserverPanicked` added (13); a torn generations entry is overwritten, not
+truncated (5.5); header salt checked (8.2); recovery bounds frame lengths by the bytes left (8.4); internal frames use
+a priority slot with replies, and the sync thread waits for the `Checkpoint` reply before publishing (6.1, 6.4);
+`close` does every sync on the sync thread (12); `queue_bytes <= u32::MAX` (13).
 
 Not taken: "keep reaping while failed". Reaping needs a durable `Reaped` frame first, which a failed journal cannot
 write, so it waits for the next open (section 7).
