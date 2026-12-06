@@ -142,7 +142,7 @@ impl Journal {
             }
             if !kicked {
                 // A waiting barrier wakes the sync early (spec 6.4).
-                inner.shared.sync_kick.kick();
+                inner.shared.want_certify();
                 kicked = true;
             }
             if rx.changed().await.is_err() {

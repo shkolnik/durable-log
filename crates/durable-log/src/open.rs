@@ -243,6 +243,7 @@ fn new_shared() -> Arc<Shared> {
         sync_kick: Kick::new(),
         synced: Synced::default(),
         checkpoint_wanted: AtomicBool::new(false),
+        certify_wanted: AtomicBool::new(false),
         main_full: AtomicBool::new(false),
         drained: AtomicBool::new(false),
         sync_done: AtomicBool::new(false),

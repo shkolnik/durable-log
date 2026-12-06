@@ -301,6 +301,34 @@ fn checkpoint_synced_without_tick() {
     fx.close().unwrap();
 }
 
+/// Gate 2 review M1: a sync woken only by the writer's kick after an internal frame syncs that frame and stops. It
+/// asks for no new `Checkpoint`, so passes do not chain while appends keep coming.
+#[test]
+fn sync_passes_do_not_chain_under_steady_appends() {
+    let fx = open(23, Options::default());
+    let first = fx.append(record(23, 0)).unwrap();
+    let appenders: Vec<_> = (0..4u64)
+        .map(|t| {
+            let j = fx.journal.clone();
+            fx.rt.spawn(async move {
+                for i in 0..1000u64 {
+                    j.append(record(23, 1 + t * 1000 + i), Class::Durable).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    // One barrier while the appends run. The clock never moves and the size trigger is far away.
+    fx.block(fx.journal.wait_durable(first)).unwrap();
+    for a in appenders {
+        fx.block(a).unwrap();
+    }
+    fx.wait_parked();
+    // The barrier's pass, then one pass for its `Checkpoint` frame. Nothing else wakes the sync.
+    assert_eq!(fx.journal.info().syncs, 2, "sync passes chained");
+    assert_eq!(fx.journal.info().skipped_checkpoints, 0);
+    fx.close().unwrap();
+}
+
 #[test]
 fn barrier_not_held_by_spare_fill() {
     // The second fill (spare 2) holds; spare 1 is taken at open.

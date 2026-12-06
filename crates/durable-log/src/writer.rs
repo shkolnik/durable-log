@@ -306,7 +306,7 @@ impl Writer {
         };
         buf.clear();
         if trigger {
-            self.shared.sync_kick.kick();
+            self.shared.want_certify();
         }
         self.shared.visible.send_replace(Visible {
             last: Some(last),
@@ -586,6 +586,7 @@ mod tests {
             sync_kick: Kick::new(),
             synced: Synced::default(),
             checkpoint_wanted: AtomicBool::new(false),
+            certify_wanted: AtomicBool::new(false),
             main_full: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),

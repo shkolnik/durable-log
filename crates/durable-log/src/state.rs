@@ -205,6 +205,10 @@ pub(crate) struct Shared {
     pub synced: Synced,
     /// Set by the reaper: write a `Checkpoint` even if `durable` is unchanged.
     pub checkpoint_wanted: AtomicBool,
+    /// A certify reason is pending: a barrier or the size trigger (spec 5.4). Set it, then kick, through
+    /// [`Shared::want_certify`]; the sync thread consumes it as it wakes. A pass woken without it (and without a
+    /// timer tick) only syncs.
+    pub certify_wanted: AtomicBool,
     /// The preparer reported the disk full for main spares; admission refuses with `NoSpace` (spec 6.3).
     pub main_full: AtomicBool,
     /// Close step 2: the writer drained its queue. Set by the writer, then it kicks `sync_kick`.
@@ -286,6 +290,13 @@ impl Shared {
         });
         drop(lock(&self.synced.files));
         self.synced.changed.notify_all();
+        self.sync_kick.kick();
+    }
+
+    /// Wakes the sync thread for a pass that certifies (capture, sync, `Checkpoint`, publish). The flag is set before
+    /// the kick, so a pass that consumes it captures everything visible when this was called.
+    pub fn want_certify(&self) {
+        self.certify_wanted.store(true, std::sync::atomic::Ordering::SeqCst);
         self.sync_kick.kick();
     }
 
