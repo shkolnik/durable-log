@@ -9,7 +9,7 @@ for f in $(find src -name '*.rs' | sort); do
   # style keeps test modules last).
   read -r p t < <(awk '
     /^#\[cfg\(test\)\]/ { pending = 1; next }
-    pending && /^mod / { intest = 1 }
+    pending && /^(pub(\(crate\))? )?mod / { intest = 1 }
     { pending = 0 }
     NF == 0 { next }
     { if (intest) t++; else p++ }
