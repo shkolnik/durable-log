@@ -208,12 +208,22 @@ fn main_frame(salt: u64, kind: u8, generation: u64, seq: u64, payload: &[u8]) ->
 
 /// A spare main segment header (activation fields zero) with a valid CRC under `salt`.
 fn spare_header(id: u64, salt: u64) -> [u8; 64] {
+    seg_header(1, id, salt, 1, 0)
+}
+
+/// A segment header with a valid CRC: `kind` 1 (main) or 2 (reap), format `version`, and activated for
+/// `generation` (first seq 1) unless it is 0.
+fn seg_header(kind: u8, id: u64, salt: u64, version: u16, generation: u64) -> [u8; 64] {
     let mut b = [0u8; 64];
     b[0..8].copy_from_slice(b"DLOGSEG\0");
-    b[8..10].copy_from_slice(&1u16.to_le_bytes());
-    b[10] = 1;
+    b[8..10].copy_from_slice(&version.to_le_bytes());
+    b[10] = kind;
     b[16..24].copy_from_slice(&id.to_le_bytes());
     b[24..32].copy_from_slice(&salt.to_le_bytes());
+    if generation > 0 {
+        b[32..40].copy_from_slice(&generation.to_le_bytes());
+        b[40..48].copy_from_slice(&1u64.to_le_bytes());
+    }
     let crc = salted(salt, &[&b[0..12], &b[16..64]]);
     b[12..16].copy_from_slice(&crc.to_le_bytes());
     b
@@ -622,6 +632,74 @@ fn unfinished_create_is_reinitialized() {
         }
         assert!(finished, "open never got past the crash points");
     }
+}
+
+/// Writes `bytes` to a new file at `path` in the simulated cache and on disk.
+fn put_file(sim: &SimStorage, path: &Path, bytes: &[u8]) {
+    let f = sim.open(path, durable_log::OpenMode::CreateNew).unwrap();
+    f.write_all_at(bytes, 0).unwrap();
+    f.sync_data().unwrap();
+}
+
+/// A segment file of `len` bytes that starts with `header`.
+fn seg_file(header: &[u8], len: usize) -> Vec<u8> {
+    let mut b = vec![0u8; len];
+    b[..header.len()].copy_from_slice(header);
+    b
+}
+
+/// Without a `generations` file, only valid spares and temp files are leftovers of an unfinished create. Any other
+/// segment file (damaged or newer-format header, an activated reap segment) is a double fault: `Corrupt`, and
+/// nothing is removed.
+#[test]
+fn unfinished_create_never_removes_unknown_segments() {
+    let salt = 0x51;
+    let cases: [(&str, &str, Vec<u8>); 5] = [
+        ("damaged main header", "main", seg_file(&[0xAB; 64], 4096)),
+        ("newer main format", "main", seg_file(&seg_header(1, 1, salt, 2, 0), 4096)),
+        ("short main file", "main", vec![0u8; 10]),
+        ("damaged reap header", "reap", seg_file(&[0xCD; 64], 4096)),
+        ("activated reap segment", "reap", seg_file(&seg_header(2, 1, salt, 1, 1), 4096)),
+    ];
+    for (what, sub, bytes) in cases {
+        let (env, sim, _clock) = TestEnv::sim(28);
+        for d in [DIR.to_string(), format!("{DIR}/main"), format!("{DIR}/reap")] {
+            sim.create_dir(Path::new(&d)).unwrap();
+        }
+        let path = dir().join(sub).join(format!("{:020}.seg", 1));
+        put_file(&sim, &path, &bytes);
+        put_file(&sim, &dir().join("generations.tmp"), b"half a table");
+        let r = Journal::open_with(DIR, small_segments(), &env);
+        assert!(is_corrupt(&r), "{what}: expected Corrupt, got {:?}", r.err());
+        assert_eq!(sim.read_cache(&path).as_deref(), Some(&bytes[..]), "{what}: the segment was changed");
+        assert!(sim.exists(&dir().join("generations.tmp")).unwrap(), "{what}: generations.tmp was removed");
+        assert!(!sim.exists(&dir().join("generations")).unwrap(), "{what}");
+    }
+
+    // Valid spares and a temp spare are leftovers: removed, and the journal is created.
+    let (env, sim, _clock) = TestEnv::sim(29);
+    for d in [DIR.to_string(), format!("{DIR}/main"), format!("{DIR}/reap")] {
+        sim.create_dir(Path::new(&d)).unwrap();
+    }
+    put_file(&sim, &seg_path(1), &seg_file(&spare_header(1, salt), 4096));
+    put_file(&sim, &dir().join("main").join(format!("{:020}.seg.tmp", 2)), &[0xEE; 100]);
+    put_file(&sim, &dir().join("reap").join(format!("{:020}.seg", 1)), &seg_file(&seg_header(2, 1, salt, 1, 0), 4096));
+    let journal = Journal::open_with(DIR, small_segments(), &env).expect("open over leftovers");
+    assert_eq!(journal.info().generation.get(), 1);
+    assert!(!sim.exists(&dir().join("reap").join(format!("{:020}.seg", 1))).unwrap());
+    let rt = rt();
+    rt.block_on(journal.close()).unwrap();
+}
+
+/// A non-empty directory that is not a journal: `UnsupportedFormat`, and no `LOCK` file is left in it.
+#[test]
+fn foreign_directory_gets_no_lock_file() {
+    let (env, sim, _clock) = TestEnv::sim(30);
+    sim.create_dir(dir()).unwrap();
+    put_file(&sim, &dir().join("notes.txt"), b"not a journal");
+    let r = Journal::open_with(DIR, Options::default(), &env);
+    assert!(matches!(r, Err(Error::UnsupportedFormat { .. })), "{:?}", r.err());
+    assert_eq!(sim.list(dir()).unwrap(), vec!["notes.txt".to_string()]);
 }
 
 #[test]

@@ -51,7 +51,14 @@ pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Jou
         };
         storage.sync_dir(parent).map_err(io_err(parent))?;
     }
-    // Spec 8.1: the lock comes before anything is read or changed inside the directory.
+    // A directory holding something a journal never holds is refused before the lock, so no `LOCK` file is left
+    // in it. Only the top-level names are read here: a journal, even one being created by a concurrent opener that
+    // holds the lock, never has other names, so this cannot refuse a real journal. Everything else waits for the lock.
+    let names = storage.list(dir).map_err(io_err(dir))?;
+    if !names.iter().any(|n| n == GENERATIONS) {
+        check_journal_names(dir, &names)?;
+    }
+    // Spec 8.1: the lock comes before anything inside the directory is read or changed.
     let lock_path = dir.join(LOCK);
     let lock = match storage.try_lock(&lock_path) {
         Ok(guard) => guard,
@@ -66,17 +73,28 @@ pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Jou
     create_new(dir, options, env, lock)
 }
 
+/// Without `generations`, a journal directory holds only `LOCK`, `generations.tmp`, `main/` and `reap/`.
+fn check_journal_names(dir: &Path, names: &[String]) -> Result<()> {
+    match names.iter().find(|n| ![LOCK, GENERATIONS_TMP, MAIN_DIR, REAP_DIR].contains(&n.as_str())) {
+        Some(other) => Err(Error::UnsupportedFormat {
+            path: dir.to_path_buf(),
+            detail: format!("the directory holds {other:?} and no generations file"),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// A directory without `generations` is empty or an unfinished create: `generations` is renamed into place and its
-/// directory synced before any segment is made. So it may hold `generations.tmp`, `main/`, `reap/` and spares, but
-/// no activated segment (that is `Corrupt`, spec 5.6). Anything else means it is not a journal directory.
+/// directory synced before any segment is made. So it may hold `generations.tmp`, `main/`, `reap/`, temp files and
+/// valid spares. Any other segment file (an activated one, a damaged or newer-format header, a short file) cannot
+/// come from a crash during create: it is `Corrupt` (spec 5.6) and nothing is removed. Any other name means it is
+/// not a journal directory.
 fn clear_unfinished_create(env: &Env, dir: &Path, names: &[String]) -> Result<()> {
     let storage = &*env.storage;
     let not_journal = |detail: String| Error::UnsupportedFormat { path: dir.to_path_buf(), detail };
-    if let Some(other) = names.iter().find(|n| ![LOCK, GENERATIONS_TMP, MAIN_DIR, REAP_DIR].contains(&n.as_str())) {
-        return Err(not_journal(format!("the directory holds {other:?} and no generations file")));
-    }
+    check_journal_names(dir, names)?;
     let mut remove = Vec::new();
-    for sub in [MAIN_DIR, REAP_DIR] {
+    for (sub, kind) in [(MAIN_DIR, SegmentKind::Main), (REAP_DIR, SegmentKind::Reap)] {
         if !names.iter().any(|n| n == sub) {
             continue;
         }
@@ -84,22 +102,32 @@ fn clear_unfinished_create(env: &Env, dir: &Path, names: &[String]) -> Result<()
         for name in storage.list(&d).map_err(io_err(&d))? {
             let path = d.join(&name);
             match parse_segment_name(&name) {
-                Some(SegName::Segment(_)) if sub == MAIN_DIR => {
+                Some(SegName::Segment(id)) => {
                     let file = storage.open(&path, OpenMode::Read).map_err(io_err(&path))?;
                     let mut b = [0u8; HEADER_LEN as usize];
-                    let activated = file.len().map_err(io_err(&path))? >= HEADER_LEN
-                        && file.read_exact_at(&mut b, 0).is_ok()
-                        && matches!(SegmentHeader::decode(&b), HeaderParse::Valid(h) if h.activation.is_some());
-                    if activated {
+                    let header = if file.len().map_err(io_err(&path))? >= HEADER_LEN {
+                        file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
+                        SegmentHeader::decode(&b)
+                    } else {
+                        HeaderParse::Damaged
+                    };
+                    let detail = match header {
+                        HeaderParse::Valid(h) if h.kind == kind && h.id == id && h.activation.is_none() => None,
+                        HeaderParse::Valid(h) if h.activation.is_some() => {
+                            Some("an activated segment exists but the generations file does not")
+                        }
+                        _ => Some("a segment that is not a valid spare exists but the generations file does not"),
+                    };
+                    if let Some(detail) = detail {
                         return Err(Error::Corrupt(Box::new(CorruptDetail {
                             path,
                             offset: 0,
                             position: None,
-                            detail: "an activated segment exists but the generations file does not".into(),
+                            detail: detail.into(),
                         })));
                     }
                 }
-                Some(_) => {}
+                Some(SegName::Temp(_)) => {}
                 None => return Err(not_journal(format!("{} is not a segment file", path.display()))),
             }
             remove.push(path);
