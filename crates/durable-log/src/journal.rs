@@ -60,12 +60,58 @@ pub(crate) struct Inner {
     pub env: Env,
     pub dir: PathBuf,
     pub fs_type: Option<String>,
-    /// One per thread; each sends its outcome as it exits. `close` takes and awaits them.
-    pub exits: Mutex<Vec<tokio::sync::oneshot::Receiver<Result<()>>>>,
-    /// Held until `close` drops it, or the threads exit after the last handle drops: the writer and sync threads
-    /// hold clones of the `Arc`.
-    pub lock: Arc<Mutex<Option<Box<dyn LockGuard>>>>,
+    /// Fed by the threads as they exit; holds `LOCK` until the last one is gone. Every `close` waits on it.
+    pub exits: Arc<ThreadExits>,
     pub read: ReadState,
+}
+
+/// The journal threads' exits (spec 12). The last thread out sets `Closed` (unless the journal failed), releases
+/// `LOCK`, wakes barrier and internal waiters, and only then marks the journal stopped. Every `close`, however many
+/// run and whether or not an earlier one was cancelled, waits for that mark.
+pub(crate) struct ThreadExits {
+    live: Mutex<usize>,
+    shared: Arc<Shared>,
+    lock: Mutex<Option<Box<dyn LockGuard>>>,
+    stopped: tokio::sync::watch::Sender<bool>,
+}
+
+impl ThreadExits {
+    /// `threads` journal threads are about to start; each calls `exited` once.
+    pub fn new(threads: usize, shared: Arc<Shared>, lock: Box<dyn LockGuard>) -> Arc<ThreadExits> {
+        Arc::new(ThreadExits {
+            live: Mutex::new(threads),
+            shared,
+            lock: Mutex::new(Some(lock)),
+            stopped: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    /// One thread is gone (or never started). The last call releases the lock and marks the journal stopped.
+    pub fn exited(&self) {
+        {
+            let mut live = lock(&self.live);
+            *live = live.saturating_sub(1);
+            if *live > 0 {
+                return;
+            }
+        }
+        {
+            let mut lifecycle = lock(&self.shared.lifecycle);
+            if matches!(*lifecycle, Lifecycle::Open | Lifecycle::Closing) {
+                *lifecycle = Lifecycle::Closed;
+            }
+        }
+        drop(lock(&self.lock).take());
+        self.shared.wake_waiters();
+        self.stopped.send_replace(true);
+    }
+
+    /// Waits until every thread exited and the lock is released. Cancel-safe.
+    async fn wait_stopped(&self) {
+        let mut rx = self.stopped.subscribe();
+        // The sender lives as long as `self`, so this only returns once the mark is set.
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
 }
 
 impl Journal {
@@ -91,7 +137,8 @@ impl Journal {
 
     /// `append`, running `observer` on the writer thread with the assigned position before the reply. The observer
     /// must be quick and must not block. If it panics, the record is refused with `ObserverPanicked` and takes no
-    /// position.
+    /// position. An observer whose drop panics fails the journal: an append refused after acceptance drops its
+    /// observer unrun on the writer thread.
     pub async fn append_observed(
         &self,
         record: Vec<u8>,
@@ -112,10 +159,13 @@ impl Journal {
     /// issued.
     pub async fn wait_durable(&self, position: Position) -> Result<()> {
         let inner = &self.inner;
-        let next_seq = match inner.shared.visible.borrow().last {
+        let visible_next = match inner.shared.visible.borrow().last {
             Some(last) if last.generation() == inner.generation => last.seq() + 1,
             _ => inner.generations.entries.last().map_or(1, |e| e.first_seq),
         };
+        // A position an observer holds may not be visible yet; it is issued all the same.
+        let offered = inner.shared.offered.load(Ordering::SeqCst);
+        let next_seq = if offered > 0 { visible_next.max(offered + 1) } else { visible_next };
         match inner.generations.classify(position, next_seq) {
             PosClass::Unknown => return Err(Error::UnknownPosition(position)),
             PosClass::Lost { ended_at } => {
@@ -124,6 +174,18 @@ impl Journal {
             // An earlier generation's surviving records were certified by recovery.
             PosClass::Survived if position.generation() < inner.generation => return Ok(()),
             PosClass::Survived => {}
+        }
+        // Until the record is visible, a sync cannot capture it, so the barrier's certify request waits for that.
+        let mut visible = inner.shared.visible.subscribe();
+        loop {
+            // Read before the state checks: a failure or close after this read also changes `visible`.
+            if visible.borrow_and_update().last >= Some(position) {
+                break;
+            }
+            inner.shared.check_open_or_closing()?;
+            if visible.changed().await.is_err() {
+                return Err(Error::Closed);
+            }
         }
         let mut rx = inner.shared.durable.subscribe();
         let mut kicked = false;
@@ -142,7 +204,7 @@ impl Journal {
             }
             if !kicked {
                 // A waiting barrier wakes the sync early (spec 6.4).
-                inner.shared.sync_kick.kick();
+                inner.shared.want_certify();
                 kicked = true;
             }
             if rx.changed().await.is_err() {
@@ -172,31 +234,17 @@ impl Journal {
 
     /// Drains accepted appends, certifies them on disk, stops the threads and releases the lock (spec 12).
     ///
-    /// Returns the journal's failure, if it failed. Other clones of this handle get `Closed` from then on.
+    /// Returns the journal's failure, if it failed. Other clones of this handle get `Closed` from then on. Every
+    /// `close` on any clone returns only once the threads have exited and the lock is released, also when an earlier
+    /// `close` was cancelled.
     pub async fn close(self) -> Result<()> {
         let inner = &self.inner;
         inner.begin_close();
-        let exits = std::mem::take(&mut *lock(&inner.exits));
-        let mut first = None;
-        for exit in exits {
-            // A thread that vanished without a word: its guard failed the journal, read below.
-            if let Ok(Err(e)) = exit.await {
-                first.get_or_insert(e);
-            }
+        inner.exits.wait_stopped().await;
+        match inner.shared.failed() {
+            Some(cause) => Err(Error::Failed(cause)),
+            None => Ok(()),
         }
-        {
-            let mut lifecycle = lock(&inner.shared.lifecycle);
-            if !matches!(*lifecycle, Lifecycle::Failed(_)) {
-                *lifecycle = Lifecycle::Closed;
-            }
-        }
-        // Barrier waiters re-check the lifecycle.
-        inner.shared.durable.send_modify(|_| {});
-        drop(lock(&inner.lock).take());
-        if let Some(cause) = inner.shared.failed() {
-            return Err(Error::Failed(cause));
-        }
-        first.map_or(Ok(()), Err)
     }
 }
 

@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::clock::Wake;
 use crate::env::Env;
 use crate::error::FailCause;
 use crate::failpoint::hit;
@@ -17,29 +18,38 @@ use crate::storage::StorageFile;
 /// under `catch_unwind` and signals exit. Idle waits are `Clock::sleep_until(next, &shared.sync_kick)` only; a
 /// woken tick never blocks on anything that waits for time (the idle-wait rule).
 ///
+/// A pass certifies (capture, sync, `Checkpoint`, publish) only for a certify reason: a timer tick, a barrier or the
+/// size trigger (`Shared::certify_wanted`), the reaper's `checkpoint_wanted`, or the final pass. A pass woken only by
+/// the writer's kick after an internal frame syncs that frame and stops, so passes do not chain (spec 5.4).
+///
 /// It exits after its final pass once the writer set `drained`, or at once when the journal failed. On every exit,
 /// panics included, it sets `sync_done` and sends `Wake`.
 pub(crate) fn run_sync(shared: Arc<Shared>, env: Env, opts: SyncOpts, writer: WriterHandle) {
     let _exit = ExitSignal { shared: &shared, writer: &writer };
     let clock = env.clock.clone();
     let mut next = clock.now() + opts.interval;
-    let mut woke = false;
+    // `None` until the first wake; then whether that wake carried a certify reason.
+    let mut certify = None;
     loop {
         if shared.failed().is_some() {
             return;
         }
         if shared.drained.load(Ordering::SeqCst) {
             // Sync, `Checkpoint`, then sync again so the `Checkpoint` is on disk.
-            if pass(&shared, &env, &writer) {
-                pass(&shared, &env, &writer);
+            if pass(&shared, &env, &writer, true) {
+                pass(&shared, &env, &writer, false);
             }
             return;
         }
-        if woke && !pass(&shared, &env, &writer) {
+        if let Some(certify) = certify
+            && !pass(&shared, &env, &writer, certify)
+        {
             return;
         }
-        clock.sleep_until(next, &shared.sync_kick);
-        woke = true;
+        let wake = clock.sleep_until(next, &shared.sync_kick);
+        // Consumed after the wake and before the capture. A reason set later also kicked, so the next wake sees it.
+        let wanted = shared.certify_wanted.swap(false, Ordering::SeqCst);
+        certify = Some(wake == Wake::Deadline || wanted);
         // Fixed rate: a kick does not move the schedule, and ticks missed during a slow sync are skipped.
         let now = clock.now();
         while next <= now {
@@ -69,8 +79,9 @@ struct Captured {
     written: u64,
 }
 
-/// One sync pass. False when the journal failed and the thread must exit.
-fn pass(shared: &Shared, env: &Env, writer: &WriterHandle) -> bool {
+/// One sync pass. Without `certify` (and without `checkpoint_wanted`) it only syncs what is dirty. False when the
+/// journal failed and the thread must exit.
+fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool) -> bool {
     let (position, at, files) = {
         let book = lock(&shared.book);
         let files: Vec<Captured> = book
@@ -99,8 +110,12 @@ fn pass(shared: &Shared, env: &Env, writer: &WriterHandle) -> bool {
         record_synced(shared, &files);
     }
 
-    let durable = shared.durable.borrow().durable;
     let wanted = shared.checkpoint_wanted.swap(false, Ordering::SeqCst);
+    if !certify && !wanted {
+        // Woken only to sync an internal frame: no new `Checkpoint`, no publish (spec 5.4).
+        return true;
+    }
+    let durable = shared.durable.borrow().durable;
     if position <= durable && !wanted {
         return true;
     }
@@ -159,9 +174,13 @@ fn checkpoint(shared: &Shared, writer: &WriterHandle, position: Option<Position>
 }
 
 /// Publishes `durable`. Never after a failure, and never backward.
+///
+/// `Shared::fail` sets the lifecycle first and `durable.failed` after, so both are checked. The lifecycle is read
+/// inside the watch's write lock (`fail` never holds the lifecycle lock while it takes that one): a failure either
+/// comes after this publish, or this publish sees it.
 fn publish(shared: &Shared, position: Option<Position>) {
     shared.durable.send_if_modified(|d| {
-        if d.failed.is_none() && position > d.durable {
+        if d.failed.is_none() && shared.failed().is_none() && position > d.durable {
             d.durable = position;
             true
         } else {
@@ -281,6 +300,8 @@ mod tests {
             sync_kick: Kick::new(),
             synced: Synced::default(),
             checkpoint_wanted: AtomicBool::new(false),
+            certify_wanted: AtomicBool::new(false),
+            offered: AtomicU64::new(0),
             main_full: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),
@@ -326,8 +347,9 @@ mod tests {
             append_bytes(&self.shared, kind, len, seq);
         }
 
+        /// Wakes the sync with a certify reason, as a barrier does.
         fn kick(&self) {
-            self.shared.sync_kick.kick();
+            self.shared.want_certify();
         }
 
         fn durable(&self) -> Option<Position> {
@@ -606,6 +628,38 @@ mod tests {
         assert_eq!(rig.sync_count(), 1);
         assert_eq!(rig.counting.deadlines.load(Ordering::SeqCst), 0);
         rig.finish();
+    }
+
+    /// Gate 2 review M1: the writer's kick after an internal frame, alone, syncs but certifies nothing.
+    #[test]
+    fn internal_frame_kick_only_syncs() {
+        let rig = Rig::start(written());
+        rig.append(SegmentKind::Main, 40, Some(1));
+        // As the writer kicks after a `Checkpoint` frame: no certify reason.
+        rig.shared.sync_kick.kick();
+        wait_for("the sync", || rig.sync_count() == 1);
+        wait_for("the sync thread to park", || rig.clock.sleepers() == 1);
+        rig.no_events();
+        assert_eq!(rig.durable(), None);
+        // A barrier then certifies.
+        rig.kick();
+        assert_eq!(rig.next_checkpoint().0.position, pos(1));
+        wait_for("durable g1.1", || rig.durable() == pos(1));
+        rig.finish();
+    }
+
+    /// Review minor 4: `Shared::fail` sets the lifecycle before `durable.failed`. A publish in between must not
+    /// advance `durable`. This sets that in-between state directly.
+    #[test]
+    fn publish_refuses_once_lifecycle_failed() {
+        let shared = new_shared();
+        publish(&shared, pos(1));
+        assert_eq!(shared.durable.borrow().durable, pos(1));
+        let cause = Arc::new(FailCause { what: "in flight".into(), path: None, source: None });
+        *lock(&shared.lifecycle) = Lifecycle::Failed(cause);
+        assert!(shared.durable.borrow().failed.is_none());
+        publish(&shared, pos(3));
+        assert_eq!(shared.durable.borrow().durable, pos(1), "durable advanced after the journal failed");
     }
 
     #[test]

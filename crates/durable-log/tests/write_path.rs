@@ -5,7 +5,9 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -105,10 +107,15 @@ impl Fx {
 
     /// Closes, then waits for every journal thread to exit.
     fn close(self) -> durable_log::Result<()> {
+        self.close_keep_rt().0
+    }
+
+    /// `close`, handing back the runtime, so tasks spawned on it can still be joined: dropping it cancels them.
+    fn close_keep_rt(self) -> (durable_log::Result<()>, tokio::runtime::Runtime) {
         let Fx { env, rt, journal, .. } = self;
         let result = rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") });
         bounded(move || env.threads.wait_all_exited());
-        result
+        (result, rt)
     }
 }
 
@@ -301,6 +308,34 @@ fn checkpoint_synced_without_tick() {
     fx.close().unwrap();
 }
 
+/// Gate 2 review M1: a sync woken only by the writer's kick after an internal frame syncs that frame and stops. It
+/// asks for no new `Checkpoint`, so passes do not chain while appends keep coming.
+#[test]
+fn sync_passes_do_not_chain_under_steady_appends() {
+    let fx = open(23, Options::default());
+    let first = fx.append(record(23, 0)).unwrap();
+    let appenders: Vec<_> = (0..4u64)
+        .map(|t| {
+            let j = fx.journal.clone();
+            fx.rt.spawn(async move {
+                for i in 0..1000u64 {
+                    j.append(record(23, 1 + t * 1000 + i), Class::Durable).await.unwrap();
+                }
+            })
+        })
+        .collect();
+    // One barrier while the appends run. The clock never moves and the size trigger is far away.
+    fx.block(fx.journal.wait_durable(first)).unwrap();
+    for a in appenders {
+        fx.block(a).unwrap();
+    }
+    fx.wait_parked();
+    // The barrier's pass, then one pass for its `Checkpoint` frame. Nothing else wakes the sync.
+    assert_eq!(fx.journal.info().syncs, 2, "sync passes chained");
+    assert_eq!(fx.journal.info().skipped_checkpoints, 0);
+    fx.close().unwrap();
+}
+
 #[test]
 fn barrier_not_held_by_spare_fill() {
     // The second fill (spare 2) holds; spare 1 is taken at open.
@@ -447,15 +482,17 @@ fn close_drains_and_certifies() {
     for i in 0..20u64 {
         last = Some(fx.append(record(14, i)).unwrap());
     }
-    // Racing appends: each is written and certified, or refused with `Closed`.
+    // Racing appends: each is written and certified, or refused with `Closed`. They run on the fixture's runtime,
+    // which stays alive until they are joined, so none is cancelled.
     let racers: Vec<_> = (0..8u64)
         .map(|i| {
             let j = fx.journal.clone();
             fx.rt.spawn(async move { j.append(record(14, 100 + i), Class::Durable).await })
         })
         .collect();
-    let (sim, rt) = (fx.sim.clone(), rt());
-    fx.close().unwrap();
+    let sim = fx.sim.clone();
+    let (closed, rt) = fx.close_keep_rt();
+    closed.unwrap();
     for r in racers {
         match rt.block_on(r).unwrap() {
             Ok(p) => last = last.max(Some(p)),
@@ -468,6 +505,56 @@ fn close_drains_and_certifies() {
     let final_frame = disk.last().unwrap();
     assert_eq!(certified(final_frame), (1, seq(last)), "the final Checkpoint is not on disk: {final_frame:?}");
     assert_eq!(records(&disk).last().unwrap().seq, seq(last));
+}
+
+/// Polls `f` once with a waker that does nothing. A close that returns early is `Ready` on its first poll.
+fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Gate 2 review M2: two clones close while the final sync is held. Neither returns, and `LOCK` stays held, until
+/// the threads exit. With `cancel_first`, the first close future is dropped after one poll.
+fn concurrent_close(seed: u64, cancel_first: bool) {
+    let fx = open_armed(seed, Options::default(), |env| env.failpoints.set("sync.after_capture", FailAction::Hold, 0));
+    let p = fx.append(record(seed, 0)).unwrap();
+    let Fx { env, sim, rt, journal, .. } = fx;
+    let second_handle = journal.clone();
+    let mut first = Some(Box::pin(journal.close()));
+    assert!(poll_once(first.as_mut().unwrap().as_mut()).is_pending(), "close returned before the threads stopped");
+    if cancel_first {
+        first = None;
+    }
+    // Nothing synced before close, so the final pass is the first to reach this point.
+    env.failpoints.wait_until_held("sync.after_capture");
+    let mut second = Box::pin(second_handle.close());
+    assert!(poll_once(second.as_mut()).is_pending(), "a second close returned while the final sync runs");
+    let reopen = Journal::open_with(DIR, Options::default(), &env);
+    assert!(matches!(reopen, Err(Error::Locked)), "the lock was released early: {:?}", reopen.err());
+    env.failpoints.release("sync.after_capture");
+    let block = |f: Pin<Box<dyn Future<Output = durable_log::Result<()>>>>| {
+        rt.block_on(async { tokio::time::timeout(HANG, f).await.expect("close hung") })
+    };
+    block(second).unwrap();
+    if !cancel_first {
+        block(first.take().unwrap()).unwrap();
+    }
+    let threads = env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    let disk = scan_main(&*sim.disk_snapshot(), dir()).unwrap();
+    assert_eq!(records(&disk).last().unwrap().seq, seq(p));
+    assert_eq!(certified(disk.last().unwrap()), (1, seq(p)));
+    let again = Journal::open_with(DIR, Options::default(), &env);
+    assert!(matches!(again, Err(Error::UnsupportedFormat { .. })), "{:?}", again.err());
+}
+
+#[test]
+fn concurrent_close_waits_for_threads() {
+    concurrent_close(24, false);
+}
+
+#[test]
+fn cancelled_close_does_not_release_early() {
+    concurrent_close(25, true);
 }
 
 #[test]
@@ -616,4 +703,206 @@ fn cancelled_appends_keep_order() {
         assert!(present.contains(&(seq(*p), *id)), "acknowledged {p} (append {id}) is missing");
     }
     assert!(acked.len() >= awaited && awaited > 0 && acked.len() < 1000, "the seed cancelled nothing or everything");
+}
+
+/// An observer that parks the writer thread until the returned sender fires: a hold point on the writer that needs
+/// no failure point. The first receiver fires once the writer is parked in it.
+fn writer_gate() -> (impl FnOnce(Position) + Send + 'static, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)
+{
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let observer = move |_| {
+        let _ = entered_tx.send(());
+        let _ = go_rx.recv();
+    };
+    (observer, entered, go)
+}
+
+/// Gate 2 review M4: admission holds `queue_bytes`; a waiter cancelled before acceptance leaves no trace; every
+/// answered append gives its bytes back.
+#[test]
+fn admission_bounds_the_queue_and_returns_permits() {
+    let mut options = Options::default();
+    options.max_record = 1000;
+    // Room for two records of 1000 bytes (each takes its length + 64).
+    options.queue_bytes = 2 * 1064;
+    let fx = open_armed(26, options, |env| env.failpoints.set("writer.before_reply", FailAction::Hold, 0));
+    let rec = |b: u8| vec![b; 1000];
+    let j = fx.journal.clone();
+    let first = fx.rt.spawn(async move { j.append(rec(1), Class::Durable).await });
+    // Written, but held before its reply: its bytes stay admitted.
+    fx.env.failpoints.wait_until_held("writer.before_reply");
+    let mut second = Box::pin(fx.journal.append(rec(2), Class::Durable));
+    assert!(poll_once(second.as_mut()).is_pending());
+    assert_eq!(durable_log::testing::queue_free_bytes(&fx.journal), 0, "the second append was not admitted");
+    // The third waits for admission; cancelling it there leaves no record and takes no seq.
+    let mut third = Box::pin(fx.journal.append(rec(3), Class::Durable));
+    assert!(poll_once(third.as_mut()).is_pending(), "the third append got past a full queue");
+    drop(third);
+    fx.env.failpoints.release("writer.before_reply");
+    assert_eq!(fx.block(first).unwrap().unwrap(), g1(1));
+    assert_eq!(fx.block(second).unwrap(), g1(2));
+    assert_eq!(durable_log::testing::queue_free_bytes(&fx.journal), 2 * 1064, "admission bytes were not returned");
+    assert_eq!(fx.append(rec(4)).unwrap(), g1(3));
+    let recs: Vec<(u64, u8)> = records(&fx.cache_frames()).iter().map(|f| (f.seq, f.payload[0])).collect();
+    assert_eq!(recs, vec![(1, 1), (2, 2), (3, 4)]);
+    assert_eq!(durable_log::testing::queue_free_bytes(&fx.journal), 2 * 1064);
+    fx.close().unwrap();
+}
+
+/// Gate 2 review M4: the writer dies holding every admission byte (they leave with its batch). Appends parked in
+/// admission are released with `Failed`, not left waiting for bytes that never come back.
+#[test]
+fn admission_waiters_fail_when_the_writer_dies() {
+    let mut options = Options::default();
+    options.max_record = 2000;
+    options.queue_bytes = 2064;
+    let fx = open(27, options);
+    fx.env.failpoints.set("writer.before_reply", FailAction::Panic, 0);
+    let (observer, entered, go) = writer_gate();
+    let j = fx.journal.clone();
+    let first = fx.rt.spawn(async move { j.append_observed(vec![1; 2000], Class::Durable, observer).await });
+    entered.recv_timeout(HANG).expect("the writer never ran the observer");
+    let mut waiters: Vec<_> = (0..2u8).map(|i| Box::pin(fx.journal.append(vec![i; 10], Class::Durable))).collect();
+    for w in &mut waiters {
+        assert!(poll_once(w.as_mut()).is_pending(), "admitted past a full queue");
+    }
+    go.send(()).unwrap();
+    let threads = fx.env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    // The threads are gone: a waiter still parked now would wait forever.
+    for w in &mut waiters {
+        match poll_once(w.as_mut()) {
+            Poll::Ready(r) => assert!(is_failed(&r), "{r:?}"),
+            Poll::Pending => panic!("an admission waiter was left parked after the writer died"),
+        }
+    }
+    assert!(is_failed(&fx.block(first).unwrap()));
+    drop(waiters);
+    // Unwinding drops the batch's reply senders before the writer's own guard runs, so the first cause is either
+    // the panic or the caller seeing its reply channel lost (both are failure causes, spec 7).
+    let closed = fx.close();
+    assert!(
+        matches!(&closed, Err(Error::Failed(c)) if c.what.contains("panicked") || c.what.contains("reply channel")),
+        "{closed:?}"
+    );
+}
+
+/// Gate 2 review M4: with no spare and a full disk, the append that needs a new segment and every append already
+/// accepted behind it get `NoSpace`, even one that would still fit.
+#[test]
+fn nospace_refuses_requests_queued_behind() {
+    let mut options = small_segments();
+    // One 256 KiB record per batch, so the small one behind it stays queued.
+    options.max_batch_bytes = 64 * KIB;
+    let fx = open(28, options);
+    wait_for("spare 2", || fx.sim.exists(&seg_path(2)).unwrap());
+    fx.sim.fail_while(SimOp::Create, "main/", std::io::ErrorKind::StorageFull);
+    let big = |i: u64| vec![i as u8; 256 * KIB];
+    // Three per segment: segment 2 is then too full for another big record but not for a small one.
+    for i in 0..6u64 {
+        assert_eq!(fx.append(big(i)).unwrap(), g1(i + 1));
+    }
+    let (observer, entered, go) = writer_gate();
+    let j = fx.journal.clone();
+    let held = fx.rt.spawn(async move { j.append_observed(vec![7], Class::Durable, observer).await });
+    entered.recv_timeout(HANG).expect("the writer never ran the observer");
+    let mut needs_spare = Box::pin(fx.journal.append(big(9), Class::Durable));
+    assert!(poll_once(needs_spare.as_mut()).is_pending());
+    let mut behind = Box::pin(fx.journal.append(vec![8], Class::Durable));
+    assert!(poll_once(behind.as_mut()).is_pending());
+    go.send(()).unwrap();
+    assert_eq!(fx.block(held).unwrap().unwrap(), g1(7));
+    assert!(matches!(fx.block(needs_spare), Err(Error::NoSpace)));
+    let behind = fx.block(behind);
+    assert!(matches!(behind, Err(Error::NoSpace)), "a request queued behind NoSpace: {behind:?}");
+    assert_eq!(records(&fx.cache_frames()).last().unwrap().seq, 7);
+    fx.sim.clear_faults();
+    fx.close().unwrap();
+}
+
+/// Review minor 1: an observer may hand its position to a barrier before the record is visible. That position is
+/// issued, not unknown: the barrier waits for it to become visible, then durable.
+#[test]
+fn wait_durable_accepts_a_position_its_observer_holds() {
+    let fx = open(29, Options::default());
+    let (pos_tx, pos_rx) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let observer = move |p: Position| {
+        let _ = pos_tx.send(p);
+        let _ = go_rx.recv();
+    };
+    let j = fx.journal.clone();
+    let append = fx.rt.spawn(async move { j.append_observed(record(29, 0), Class::Durable, observer).await });
+    let p = pos_rx.recv_timeout(HANG).expect("the observer never ran");
+    let mut barrier = Box::pin(fx.journal.wait_durable(p));
+    let early = poll_once(barrier.as_mut());
+    assert!(early.is_pending(), "a barrier on a position its observer holds returned {early:?}");
+    // Past what any observer was offered is still unknown.
+    let next = g1(seq(p) + 1);
+    assert!(matches!(fx.block(fx.journal.wait_durable(next)), Err(Error::UnknownPosition(q)) if q == next));
+    go.send(()).unwrap();
+    assert_eq!(fx.block(append).unwrap().unwrap(), p);
+    fx.block(barrier).unwrap();
+    assert!(fx.journal.durable() >= Some(p));
+    fx.close().unwrap();
+}
+
+/// Bytes a frame with this payload length takes: a 28-byte head, padded to 8 bytes.
+fn frame_bytes(payload: usize) -> u64 {
+    (28 + payload as u64).div_ceil(8) * 8
+}
+
+/// Review minors 2 and 3: data frames never use a segment's reserved tail, so with no spare ready a full segment
+/// still takes a `Checkpoint`. After the rollover, the old segment leaves the writer's bookkeeping once synced.
+#[test]
+fn full_segment_keeps_its_tail_for_a_checkpoint() {
+    // Room for one `Checkpoint` and one `Reaped` frame (spec 5.2).
+    const RESERVED_TAIL: u64 = 136;
+    let size = MIB as u64;
+    // Spare 2's fill holds, so the writer has no spare to roll to.
+    let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
+    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    let opening = fx.cache_frames();
+    let gen_start = opening.last().unwrap();
+    let mut rem = size - RESERVED_TAIL - (gen_start.offset + frame_bytes(gen_start.payload.len()));
+    // Fill segment 1 up to the reserved tail exactly.
+    for len in [300 * KIB, 300 * KIB] {
+        fx.append(vec![1; len]).unwrap();
+        rem -= frame_bytes(len);
+    }
+    let len = (rem - 28) as usize;
+    assert_eq!(frame_bytes(len), rem);
+    let last = fx.append(vec![2; len]).unwrap();
+    // Small appends now need the next segment: the first waits for the held spare. A writer that let data into the
+    // tail would take some of them there.
+    let mut waiting = None;
+    for i in 0..5u8 {
+        let j = fx.journal.clone();
+        let task = fx.rt.spawn(async move { j.append(vec![i], Class::Durable).await });
+        wait_for("the append to land or wait", || fx.journal.info().spare_waits == 1 || task.is_finished());
+        if !task.is_finished() {
+            waiting = Some(task);
+            break;
+        }
+    }
+    let waiting = waiting.expect("every small append was written into the reserved tail");
+    // The barrier's `Checkpoint` goes into the tail while the writer waits for the spare.
+    fx.block(fx.journal.wait_durable(last)).unwrap();
+    assert_eq!(fx.journal.info().skipped_checkpoints, 0, "no room was left for the Checkpoint");
+    let frames = fx.cache_frames();
+    let seg1: Vec<&ScannedFrame> = frames.iter().filter(|f| f.segment == 1).collect();
+    for f in seg1.iter().filter(|f| f.kind == ScannedKind::Record) {
+        assert!(f.offset + frame_bytes(f.payload.len()) <= size - RESERVED_TAIL, "a record uses the tail: {f:?}");
+    }
+    let tail = seg1.last().unwrap();
+    assert_eq!(certified(tail), (1, seq(last)));
+    assert_eq!(tail.offset, size - RESERVED_TAIL);
+    // The spare arrives; the waiting append rolls over to segment 2.
+    fx.env.failpoints.release("preparer.after_fill");
+    let next = fx.block(waiting).unwrap().unwrap();
+    assert_eq!(next, g1(seq(last) + 1));
+    fx.block(fx.journal.wait_durable(next)).unwrap();
+    assert_eq!(durable_log::testing::tracked_main_segments(&fx.journal), vec![(2, true)]);
+    fx.close().unwrap();
 }

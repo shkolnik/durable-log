@@ -9,15 +9,13 @@
 //!   follow the idle-wait rule. `take`, `try_take` and `stop` kick it.
 //! - `take` blocks on the condvar `changed`: a wait for work.
 //! - `wait_ready` must also return when the caller's `Kick` fires, and a `Kick` can only be waited on through
-//!   `Clock::sleep_until`. So the caller sleeps on its kick (far deadline), and a scoped helper thread waits on
-//!   `changed` and kicks the caller's kick when a spare is ready, the disk is full or the preparer stops. The helper
-//!   borrows the kick and is joined before `wait_ready` returns. No polling.
+//!   `Clock::sleep_until`. So the caller sleeps on its kick (far deadline) and registers it with the preparer,
+//!   which kicks it when a spare is ready, the disk is full or the preparer stops. No helper thread, no polling.
 
 use std::collections::VecDeque;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -77,6 +75,8 @@ struct PrepState {
     disk_full: bool,
     /// Set by `stop`, and by the thread as it exits for any reason.
     stopped: bool,
+    /// The kick of the thread in `wait_ready` (the writer; one at a time), kicked on every change of outcome.
+    waiter: Option<Arc<Kick>>,
 }
 
 /// Write size of the fill.
@@ -115,9 +115,21 @@ impl PrepShared {
         Some(spare)
     }
 
-    fn mark_stopped(&self) {
-        lock(&self.state).stopped = true;
+    /// Wakes `take` and the `wait_ready` waiter after a change made under `state`. The waiter is read under the same
+    /// lock as the change, so a waiter either saw the new outcome or is registered and gets the kick.
+    fn signal(&self, state: MutexGuard<'_, PrepState>) {
+        let waiter = state.waiter.clone();
+        drop(state);
         self.changed.notify_all();
+        if let Some(kick) = waiter {
+            kick.kick();
+        }
+    }
+
+    fn mark_stopped(&self) {
+        let mut state = lock(&self.state);
+        state.stopped = true;
+        self.signal(state);
         self.work.kick();
     }
 
@@ -178,8 +190,7 @@ impl Job {
                     let mut state = lock(&self.shared.state);
                     state.ready.push_back(spare);
                     state.disk_full = false;
-                    drop(state);
-                    self.shared.changed.notify_all();
+                    self.shared.signal(state);
                     next_id += 1;
                     backoff = BACKOFF_START;
                 }
@@ -193,8 +204,9 @@ impl Job {
                         (self.on_failure)(cause);
                         return;
                     }
-                    lock(&self.shared.state).disk_full = true;
-                    self.shared.changed.notify_all();
+                    let mut state = lock(&self.shared.state);
+                    state.disk_full = true;
+                    self.shared.signal(state);
                     let deadline = clock.now() + backoff;
                     loop {
                         if self.shared.stopped() {
@@ -303,7 +315,7 @@ impl Preparer {
         on_failure: Arc<dyn Fn(FailCause) + Send + Sync>,
     ) -> Preparer {
         let shared = Arc::new(PrepShared {
-            state: Mutex::new(PrepState { ready: VecDeque::new(), disk_full: false, stopped: false }),
+            state: Mutex::new(PrepState { ready: VecDeque::new(), disk_full: false, stopped: false, waiter: None }),
             changed: Condvar::new(),
             work: Kick::new(),
             clock: env.clock.clone(),
@@ -360,40 +372,30 @@ impl Preparer {
     /// is allowed under the idle-wait rule.
     ///
     /// The caller sleeps in `Clock::sleep_until` on `kick` (so on a test clock it counts as a sleeper while it
-    /// waits, with a far deadline). A scoped helper thread waits on the preparer's condvar and kicks `kick` when
-    /// there is an outcome. A ready spare, a stop or a full disk is reported even if `kick` also fired. `Kicked`
-    /// can be spurious: if the helper's kick races a caller kick, one stays pending for the next wait.
-    pub fn wait_ready(&self, kick: &Kick) -> ReadyWait {
+    /// waits, with a far deadline). The kick is registered with the preparer, which kicks it when a spare is queued,
+    /// the disk is full or it stops; no helper thread. One waiter at a time (the writer). A ready spare, a stop or a
+    /// full disk is reported even if `kick` also fired. `Kicked` can be spurious: a preparer kick that races the end
+    /// of a wait stays pending for the next one.
+    pub fn wait_ready(&self, kick: &Arc<Kick>) -> ReadyWait {
         let shared = &*self.shared;
-        if let Some(outcome) = PrepShared::outcome(&lock(&shared.state)) {
-            return outcome;
-        }
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut state = lock(&shared.state);
-                while PrepShared::outcome(&state).is_none() && !done.load(Ordering::SeqCst) {
-                    state = shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
-                if !done.load(Ordering::SeqCst) {
-                    kick.kick();
-                }
-            });
-            loop {
-                let deadline = shared.clock.now() + FAR;
-                if shared.clock.sleep_until(deadline, kick) == Wake::Kicked
-                    || PrepShared::outcome(&lock(&shared.state)).is_some()
-                {
-                    break;
-                }
+        {
+            let mut state = lock(&shared.state);
+            if let Some(outcome) = PrepShared::outcome(&state) {
+                return outcome;
             }
-            // Under the lock, so the helper either sees `done` or is already waiting and gets the notify.
-            let state = lock(&shared.state);
-            done.store(true, Ordering::SeqCst);
-            drop(state);
-            shared.changed.notify_all();
-        });
-        PrepShared::outcome(&lock(&shared.state)).unwrap_or(ReadyWait::Kicked)
+            state.waiter = Some(kick.clone());
+        }
+        loop {
+            let deadline = shared.clock.now() + FAR;
+            if shared.clock.sleep_until(deadline, kick) == Wake::Kicked
+                || PrepShared::outcome(&lock(&shared.state)).is_some()
+            {
+                break;
+            }
+        }
+        let mut state = lock(&shared.state);
+        state.waiter = None;
+        PrepShared::outcome(&state).unwrap_or(ReadyWait::Kicked)
     }
 
     /// Set on ENOSPC; cleared when a spare of this kind is queued.

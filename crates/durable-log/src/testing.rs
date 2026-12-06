@@ -127,6 +127,18 @@ fn walk(storage: &dyn Storage, path: &Path, salt: u64, expect_reap: bool) -> std
     Ok(out)
 }
 
+/// Admission bytes free right now (spec 6.1): `queue_bytes` once every accepted append has been answered.
+pub fn queue_free_bytes(journal: &crate::Journal) -> usize {
+    journal.inner.admission.available_permits()
+}
+
+/// The main segment ids the writer's bookkeeping still tracks, with whether each is the active one. A rolled-over
+/// segment leaves once it is fully synced.
+pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {
+    let book = journal.inner.shared.book.lock().unwrap_or_else(|e| e.into_inner());
+    book.files.iter().filter(|f| f.kind == crate::format::header::SegmentKind::Main).map(|f| (f.id, f.active)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

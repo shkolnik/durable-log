@@ -187,11 +187,10 @@ impl Writer {
         batch
     }
 
-    /// Replies and gives the request's admission bytes back.
+    /// Gives the request's admission bytes back, then replies, so a caller that has its reply sees the bytes free.
     fn finish(&self, req: Request, result: Result<Position>) {
-        let permits = req.permit_bytes as usize;
+        self.admission.add_permits(req.permit_bytes as usize);
         let _ = req.reply.send(result);
-        self.admission.add_permits(permits);
     }
 
     fn failed_error(&self) -> Error {
@@ -248,12 +247,14 @@ impl Writer {
                 debug_assert!(self.end + len <= self.active.size - RESERVED_TAIL, "max_record <= segment_size / 2");
             }
             let position = Position::new(Generation::new(self.generation), self.next_seq);
-            if let Some(observer) = req.observer.take()
-                && catch_unwind(AssertUnwindSafe(|| observer(position))).is_err()
-            {
-                // Nothing is written yet: refuse it and keep the seq for the next request.
-                self.finish(req, Err(Error::ObserverPanicked));
-                continue;
+            if let Some(observer) = req.observer.take() {
+                // Before the call: the observer may hand its position to a barrier at once.
+                self.shared.offered.fetch_max(position.seq(), Ordering::SeqCst);
+                if catch_unwind(AssertUnwindSafe(|| observer(position))).is_err() {
+                    // Nothing is written yet: refuse it and keep the seq for the next request.
+                    self.finish(req, Err(Error::ObserverPanicked));
+                    continue;
+                }
             }
             self.next_seq += 1;
             let frame =
@@ -306,7 +307,7 @@ impl Writer {
         };
         buf.clear();
         if trigger {
-            self.shared.sync_kick.kick();
+            self.shared.want_certify();
         }
         self.shared.visible.send_replace(Visible {
             last: Some(last),
@@ -560,7 +561,7 @@ impl Drop for Writer {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::mpsc::sync_channel;
 
     use crate::clock::Kick;
@@ -586,6 +587,8 @@ mod tests {
             sync_kick: Kick::new(),
             synced: Synced::default(),
             checkpoint_wanted: AtomicBool::new(false),
+            certify_wanted: AtomicBool::new(false),
+            offered: AtomicU64::new(0),
             main_full: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),
