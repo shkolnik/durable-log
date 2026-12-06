@@ -1,0 +1,22 @@
+#!/bin/sh
+# Guest init (busybox): mounts the pseudo filesystems, loads the modules, runs /run.sh, reports its exit code on the
+# console as "QUALIFY-EXIT <n>" and powers off. The run script is added per boot by qualify/lib.sh.
+export PATH=/bin:/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/mapper
+for m in /modules/*.ko; do
+  insmod "$m" || echo "Q: insmod $m failed"
+done
+# Wait for the virtio disks to appear.
+n=0
+while [ ! -b /dev/vda ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+# dmsetup creates its own device nodes: there is no udev here.
+export DM_DISABLE_UDEV=1
+echo "Q: guest kernel $(uname -r)"
+sh /run.sh
+rc=$?
+sync
+echo "QUALIFY-EXIT $rc"
+poweroff -f

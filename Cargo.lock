@@ -141,6 +141,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "durable-log-qualify"
+version = "0.0.0"
+dependencies = [
+ "durable-log",
+ "libc",
+ "rand",
+ "tokio",
+]
+
+[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"

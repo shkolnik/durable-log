@@ -1,0 +1,54 @@
+Teeth: the guest suites run against seeded bugs in the crate. Each bug was applied by hand, built, run, then
+reverted; none is committed. Commands: SEEDS=1 (mutB: SEEDS="1 2") RECORDS=1500 FILESYSTEMS="ext4 xfs"
+qualify/dm-log-writes.sh, then KILLS=3 (mutB: KILLS=4) FILESYSTEMS="ext4 xfs" qualify/guest-kill.sh.
+
+mutant: RealFile::sync_data returns Ok(()) without an fdatasync (src/storage/real.rs).
+mutA:   the sync thread never syncs main segments (src/sync.rs, sync_kind skips SegmentKind::Main).
+mutB:   the preparer skips the directory fsync after it renames a spare (src/preparer.rs; spec 16 seeded bug list).
+
+## mutant
+=== ext4 seed 1 (reapable 0): guest exit 1, 43 flush points checked, 26 failed
+=== xfs seed 1 (reapable 0): guest exit 1, 35 flush points checked, 24 failed
+POINT FAIL point 5 (entry 279, fua+metadata, after mark mkfs): FAIL: open (recovery 1): corrupt data in /mnt/p/journal/generations at offset 0: generations file is 0 bytes, shorter than its header
+POINT FAIL point 6 (entry 286, flush+fua+metadata, after mark mkfs): FAIL: open (recovery 1): corrupt data in /mnt/p/journal/generations at offset 0: generations file is 0 bytes, shorter than its header
+POINT FAIL point 7 (entry 287, fua+metadata, after mark mkfs): FAIL: open (recovery 1): corrupt data in /mnt/p/journal/generations at offset 0: generations file is 0 bytes, shorter than its header
+ext4 kill 1 (seed 5001, reapable 1): killed 2567 ms after the workload started; witness 23699 acked, 473 barriers; check exit 1: FAIL: open (recovery 1): corrupt data in /mnt/j/journal/generations at offset 0: generations file is 0 bytes, shorter than its head
+ext4 kill 2 (seed 5002, reapable 0): killed 671 ms after the workload started; witness 9944 acked, 198 barriers; check exit 1: FAIL: open (recovery 1): corrupt data in /mnt/j/journal/generations at offset 0: generations file is 0 bytes, shorter than its header
+ext4 kill 3 (seed 5003, reapable 1): killed 1518 ms after the workload started; witness 11855 acked, 237 barriers; check exit 1: FAIL: open (recovery 1): corrupt data in /mnt/j/journal/generations at offset 0: generations file is 0 bytes, shorter than its head
+=== ext4: 3 runs, 0 passed, 3 failed, 0 finished before the kill
+xfs kill 1 (seed 5001, reapable 1): killed 2939 ms after the workload started; witness 30000 acked, 600 barriers; check exit 1: FAIL: open (recovery 1): corrupt data in /mnt/j/journal/generations at offset 0: generations file is 0 bytes, shorter than its heade
+xfs kill 2 (seed 5002, reapable 0): not killed: the guest had stopped; witness 30000 acked, 600 barriers; check exit 0: CHECK ok: 30000 acknowledged, 30000 records present, 600 barriers and durable up to g1.29950 required, generations [2, 3]
+xfs kill 3 (seed 5003, reapable 1): killed 2281 ms after the workload started; witness 24747 acked, 494 barriers; check exit 1: FAIL: open (recovery 1): corrupt data in /mnt/j/journal/generations at offset 0: generations file is 0 bytes, shorter than its heade
+=== xfs: 3 runs, 1 passed, 2 failed, 1 finished before the kill
+## mutA
+=== ext4 seed 1 (reapable 0): guest exit 1, 74 flush points checked, 36 failed
+=== xfs seed 1 (reapable 0): guest exit 1, 63 flush points checked, 36 failed
+POINT FAIL point 19 (entry 342, flush+fua+metadata, after mark m7): FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.150)
+POINT FAIL point 20 (entry 343, fua+metadata, after mark m7): FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.150)
+POINT FAIL point 21 (entry 348, flush+fua+metadata, after mark m7): FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.150)
+ext4 kill 1 (seed 5001, reapable 1): killed 2567 ms after the workload started; witness 11049 acked, 220 barriers; check exit 1: FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.11000)
+ext4 kill 2 (seed 5002, reapable 0): killed 671 ms after the workload started; witness 10271 acked, 205 barriers; check exit 1: FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.10250)
+ext4 kill 3 (seed 5003, reapable 1): killed 1518 ms after the workload started; witness 7150 acked, 142 barriers; check exit 1: FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.7100)
+=== ext4: 3 runs, 0 passed, 3 failed, 0 finished before the kill
+xfs kill 1 (seed 5001, reapable 1): killed 2939 ms after the workload started; witness 15814 acked, 316 barriers; check exit 1: FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.15800)
+xfs kill 2 (seed 5002, reapable 0): not killed: the guest had stopped; witness 30000 acked, 600 barriers; check exit 0: CHECK ok: 30000 acknowledged, 30000 records present, 600 barriers and durable up to g1.29950 required, generations [2, 3]
+xfs kill 3 (seed 5003, reapable 1): killed 2281 ms after the workload started; witness 11399 acked, 227 barriers; check exit 1: FAIL: recovery 1: g1.1 (record 0) is missing but was certified durable (up to g1.11350)
+=== xfs: 3 runs, 1 passed, 2 failed, 1 finished before the kill
+## mutB
+=== ext4 seed 1 (reapable 0): guest exit 1, 121 flush points checked, 3 failed
+=== ext4 seed 2 (reapable 1): guest exit 1, 202 flush points checked, 9 failed
+=== xfs seed 1 (reapable 0): guest exit 0, 120 flush points checked, 0 failed
+=== xfs seed 2 (reapable 1): guest exit 0, 204 flush points checked, 0 failed
+POINT FAIL point 69 (entry 499, flush+fua+metadata, after mark m38): FAIL: recovery 1: barrier-confirmed g1.950 (record 949) is missing
+POINT FAIL point 96 (entry 582, flush, after mark m56): FAIL: recovery 1: barrier-confirmed g1.1400 (record 1399) is missing
+POINT FAIL point 97 (entry 591, flush+fua+metadata, after mark m56): FAIL: recovery 1: barrier-confirmed g1.1400 (record 1399) is missing
+ext4 kill 1 (seed 5001, reapable 1): killed 2567 ms after the workload started; witness 11399 acked, 227 barriers; check exit 0: CHECK ok: 11399 acknowledged, 11399 records present, 227 barriers and durable up to g1.11350 required, generations [2, 3]
+ext4 kill 2 (seed 5002, reapable 0): killed 671 ms after the workload started; witness 4450 acked, 88 barriers; check exit 0: CHECK ok: 4450 acknowledged, 4450 records present, 88 barriers and durable up to g1.4400 required, generations [2, 3]
+ext4 kill 3 (seed 5003, reapable 1): killed 1518 ms after the workload started; witness 6608 acked, 132 barriers; check exit 0: CHECK ok: 6608 acknowledged, 6600 records present, 132 barriers and durable up to g1.6600 required, generations [2, 3]
+ext4 kill 4 (seed 5004, reapable 0): killed 2939 ms after the workload started; witness 18549 acked, 370 barriers; check exit 0: CHECK ok: 18549 acknowledged, 18502 records present, 370 barriers and durable up to g1.18500 required, generations [2, 3]
+=== ext4: 4 runs, 4 passed, 0 failed, 0 finished before the kill
+xfs kill 1 (seed 5001, reapable 1): killed 2409 ms after the workload started; witness 11050 acked, 220 barriers; check exit 0: CHECK ok: 11050 acknowledged, 11000 records present, 220 barriers and durable up to g1.11000 required, generations [2, 3]
+xfs kill 2 (seed 5002, reapable 0): killed 2281 ms after the workload started; witness 18950 acked, 378 barriers; check exit 0: CHECK ok: 18950 acknowledged, 18949 records present, 378 barriers and durable up to g1.18900 required, generations [2, 3]
+xfs kill 3 (seed 5003, reapable 1): killed 1934 ms after the workload started; witness 8425 acked, 168 barriers; check exit 0: CHECK ok: 8425 acknowledged, 8400 records present, 168 barriers and durable up to g1.8400 required, generations [2, 3]
+xfs kill 4 (seed 5004, reapable 0): killed 490 ms after the workload started; witness 4000 acked, 79 barriers; check exit 0: CHECK ok: 4000 acknowledged, 4000 records present, 79 barriers and durable up to g1.3950 required, generations [2, 3]
+=== xfs: 4 runs, 4 passed, 0 failed, 0 finished before the kill
