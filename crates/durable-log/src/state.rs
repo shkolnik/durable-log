@@ -3,11 +3,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::clock::Kick;
-use crate::error::{FailCause, Result};
+use crate::error::{Error, FailCause, Result};
 use crate::format::header::SegmentKind;
 use crate::journal::Class;
 use crate::position::Position;
@@ -158,15 +158,29 @@ impl WriterHandle {
     }
 
     /// False if a request of that kind is already pending. Fills the slot, sends `Wake` and kicks `kick`.
+    /// If the writer is gone, the request is dropped at once, so its reply channel closes and the requester sees it.
     pub fn internal(&self, req: InternalReq) -> bool {
-        let _ = req;
-        todo!()
+        let is_checkpoint = matches!(req, InternalReq::Checkpoint(..));
+        let mut slots = lock(&self.slots);
+        let slot = if is_checkpoint { &mut slots.checkpoint } else { &mut slots.reaped };
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(req);
+        drop(slots);
+        if !self.send(WriterMsg::Wake) {
+            let mut slots = lock(&self.slots);
+            let slot = if is_checkpoint { &mut slots.checkpoint } else { &mut slots.reaped };
+            *slot = None;
+            return true;
+        }
+        self.kick.kick();
+        true
     }
 
     /// False if the writer is gone.
     pub fn send(&self, msg: WriterMsg) -> bool {
-        let _ = msg;
-        todo!()
+        self.tx.send(msg).is_ok()
     }
 }
 
@@ -188,7 +202,8 @@ pub(crate) struct Shared {
     pub main_full: AtomicBool,
     /// Close step 2: the writer drained its queue. Set by the writer, then it kicks `sync_kick`.
     pub drained: AtomicBool,
-    /// Close step 3: the sync thread's final pass is done. Set by the sync thread, then it sends `Wake`.
+    /// Close step 3: the sync thread's final pass is done. Set by the sync thread, then it sends `Wake`. Also set
+    /// when the sync thread exits for any other reason (failure or panic), so the writer never waits for it.
     pub sync_done: AtomicBool,
     pub counters: Counters,
 }
@@ -212,29 +227,82 @@ pub(crate) struct Synced {
 
 impl Synced {
     /// Records new synced offsets and wakes waiters.
+    /// Offsets only grow. Entries are kept for the whole open (one small entry per segment written), so a waiter for
+    /// a file the book already dropped still sees it covered.
     pub fn publish(&self, files: &[(SegmentKind, u64, u64)]) {
-        let _ = files;
-        todo!()
+        let mut known = lock(&self.files);
+        for &(kind, id, offset) in files {
+            match known.iter_mut().find(|(k, i, _)| *k == kind && *i == id) {
+                Some(entry) => entry.2 = entry.2.max(offset),
+                None => known.push((kind, id, offset)),
+            }
+        }
+        drop(known);
+        self.changed.notify_all();
     }
 
-    /// Blocks until `at` of `kind` is synced. `Err(Failed)` once the journal fails.
+    /// Blocks until `at` of `kind` is synced. `Err(Failed)` once the journal fails; `Err(Closed)` once it is closed.
     pub fn wait_covers(&self, kind: SegmentKind, at: &FrameAt, shared: &Shared) -> Result<()> {
-        let _ = (kind, at, shared);
-        todo!()
+        let mut known = lock(&self.files);
+        loop {
+            // `Shared::fail` sets `durable.failed` before it takes this lock to notify, so no wakeup is lost.
+            if let Some(cause) = shared.durable.borrow().failed.clone() {
+                return Err(Error::Failed(cause));
+            }
+            if known.iter().any(|&(k, i, o)| k == kind && i == at.segment_id && o >= at.end_offset) {
+                return Ok(());
+            }
+            if matches!(*lock(&shared.lifecycle), Lifecycle::Closed) {
+                return Err(Error::Closed);
+            }
+            known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
 impl Shared {
-    /// First call wins: sets `Lifecycle::Failed` and `durable.failed`. Never cleared.
+    /// First call wins: sets `Lifecycle::Failed` and `durable.failed`. Never cleared. Wakes internal waiters and the
+    /// sync thread, which exits.
     pub fn fail(&self, cause: FailCause) {
-        let _ = cause;
-        todo!()
+        let cause = Arc::new(cause);
+        {
+            let mut lifecycle = lock(&self.lifecycle);
+            if matches!(*lifecycle, Lifecycle::Failed(_)) {
+                return;
+            }
+            *lifecycle = Lifecycle::Failed(cause.clone());
+        }
+        self.durable.send_modify(|d| {
+            if d.failed.is_none() {
+                d.failed = Some(cause);
+            }
+        });
+        drop(lock(&self.synced.files));
+        self.synced.changed.notify_all();
+        self.sync_kick.kick();
     }
 
     /// `Ok` while `Open`; else `Closed` or `Failed`.
     pub fn check_open(&self) -> Result<()> {
-        todo!()
+        match &*lock(&self.lifecycle) {
+            Lifecycle::Open => Ok(()),
+            Lifecycle::Closing | Lifecycle::Closed => Err(Error::Closed),
+            Lifecycle::Failed(cause) => Err(Error::Failed(cause.clone())),
+        }
     }
+
+    /// The sticky failure, if any.
+    pub(crate) fn failed(&self) -> Option<Arc<FailCause>> {
+        match &*lock(&self.lifecycle) {
+            Lifecycle::Failed(cause) => Some(cause.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Locks, ignoring poison: a panicking thread already fails the journal through its guard.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The sync thread's settings.
