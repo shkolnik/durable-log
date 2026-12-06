@@ -10,10 +10,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{CorruptDetail, Error, Result};
-use crate::format::frame::{FRAME_HEAD, FrameKind, HeadParse, Payload, check_frame, decode_payload, parse_head};
+use crate::format::frame::{
+    FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload, parse_head,
+};
 use crate::format::generations::PosClass;
-use crate::format::header::HEADER_LEN;
-use crate::format::names::{MAIN_DIR, segment_name};
+use crate::format::header::{HEADER_LEN, SegmentKind};
+use crate::format::names::{MAIN_DIR, REAP_DIR, segment_name};
 use crate::journal::{Class, Inner, Journal};
 use crate::options::Options;
 use crate::position::{Generation, Position};
@@ -51,7 +53,8 @@ impl Default for Limits {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Batch {
     pub records: Vec<Record>,
-    /// `After` the last record returned; the start itself when nothing was returned.
+    /// `After` the last record the batch passed, returned or skipped (an expired or reaped reapable record); the
+    /// start itself when it passed none.
     pub next: Start,
 }
 
@@ -141,6 +144,9 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         max_bytes: limits.max_bytes,
         durable,
         done: false,
+        last_seen: None,
+        // One reading per batch: expiry is checked against journal time (spec 9).
+        now: shared.journal_clock.now_wall(),
     };
     let (mut offset, mut expected, mut generation) = inner.read.index_lookup(segments[i], target);
     loop {
@@ -180,8 +186,8 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         expected = end.next_seq;
         generation = Some(segments[i].generation);
     }
-    let next = match walk.records.last() {
-        Some(r) => Start::After(r.position),
+    let next = match walk.last_seen {
+        Some(at) => Start::After(at),
         None => *start,
     };
     Ok(Batch { records: walk.records, next })
@@ -223,6 +229,10 @@ struct Walk<'a> {
     durable: Option<Position>,
     /// The limits are reached.
     done: bool,
+    /// The last record passed, returned or skipped.
+    last_seen: Option<Position>,
+    /// Journal time for expiry checks.
+    now: i64,
 }
 
 impl Walk<'_> {
@@ -241,7 +251,7 @@ impl Walk<'_> {
         let inner = self.inner;
         let path = seg_path(inner, seg.id);
         // Pinned for this segment's walk; it stays open after an eviction until the walk moves on.
-        let file = inner.read.handle(inner, seg.id, &path)?;
+        let file = inner.read.handle(inner, SegmentKind::Main, seg.id, &path)?;
         let mut reader = ChunkReader { file: &*file, path: &path, limit, buf: Vec::new(), at: 0 };
         let salt = inner.generations.salt;
         let mut notes = Notes::new(offset, inner.read.index_tail(seg.id));
@@ -281,7 +291,7 @@ impl Walk<'_> {
                 break Err(corrupt(&path, offset, Some(at), format!("frame kind {kind} with a bad payload size")));
             };
             match decoded {
-                Payload::Record(bytes) => {
+                Payload::Record(_) | Payload::ReapRef(_) => {
                     match generation {
                         Some(g) if g != frame_gen => {
                             break Err(corrupt(
@@ -314,27 +324,38 @@ impl Walk<'_> {
                                 format!("the record at seq {seq} is not {want}"),
                             ));
                         }
-                        if !self.records.is_empty() && self.bytes + bytes.len() > self.max_bytes {
-                            self.done = true;
-                            break Ok(SegEnd { offset, next_seq: expected });
-                        }
-                        self.bytes += bytes.len();
-                        self.records.push(Record {
-                            position: at,
-                            class: Class::Durable,
-                            bytes: bytes.to_vec(),
-                            durable: Some(at) <= self.durable,
-                        });
-                        if self.records.len() >= self.max_records {
-                            self.done = true;
-                            break Ok(SegEnd { offset: offset + flen, next_seq: expected + 1 });
+                        let record = match decoded {
+                            Payload::Record(bytes) => Some((Class::Durable, bytes.to_vec())),
+                            Payload::ReapRef(r) => match self.reap_body(&r, at) {
+                                Ok(body) => body.map(|b| (Class::Reapable, b)),
+                                Err(e) => break Err(e),
+                            },
+                            _ => unreachable!("matched above"),
+                        };
+                        match record {
+                            // Expired or reaped (spec 10): skipped, not counted toward the limits.
+                            None => self.last_seen = Some(at),
+                            Some((class, bytes)) => {
+                                if !self.records.is_empty() && self.bytes + bytes.len() > self.max_bytes {
+                                    self.done = true;
+                                    break Ok(SegEnd { offset, next_seq: expected });
+                                }
+                                self.bytes += bytes.len();
+                                self.records.push(Record {
+                                    position: at,
+                                    class,
+                                    bytes,
+                                    durable: Some(at) <= self.durable,
+                                });
+                                self.last_seen = Some(at);
+                                if self.records.len() >= self.max_records {
+                                    self.done = true;
+                                    break Ok(SegEnd { offset: offset + flen, next_seq: expected + 1 });
+                                }
+                            }
                         }
                     }
                     expected += 1;
-                }
-                // Gate 5: reapable records.
-                Payload::ReapRef(_) => {
-                    break Err(unsupported(&path, "reading reapable records arrives in gate 5".into()));
                 }
                 Payload::Checkpoint(_) | Payload::Reaped(_) => {}
                 Payload::GenerationStart(start) => {
@@ -348,6 +369,54 @@ impl Walk<'_> {
         };
         inner.read.index_note(seg.id, &notes);
         result
+    }
+
+    /// The body of a reapable record, or `None` when it is expired or its segment is reaped (spec 10). A missing or
+    /// bad body is `Corrupt` unless a `Reaped` frame covers its segment by the time it is found.
+    fn reap_body(&self, r: &ReapRef, at: Position) -> Result<Option<Vec<u8>>> {
+        let inner = self.inner;
+        let covered = || r.reap_id <= lock(&inner.shared.reap).reaped_through;
+        if r.expiry <= self.now || covered() {
+            return Ok(None);
+        }
+        let path = inner.dir.join(REAP_DIR).join(segment_name(r.reap_id));
+        let bad = |detail: String| {
+            if covered() { Ok(None) } else { Err(corrupt(&path, r.offset, Some(at), detail)) }
+        };
+        let file = match inner.read.handle(inner, SegmentKind::Reap, r.reap_id, &path) {
+            Ok(file) => file,
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                return bad("the reap segment is missing".into());
+            }
+            Err(e) => return Err(e),
+        };
+        let read = |buf: &mut [u8], offset: u64| match file.read_exact_at(buf, offset) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(source) => Err(Error::Io { path: path.clone(), source }),
+        };
+        let mut head = [0u8; FRAME_HEAD];
+        if !read(&mut head, r.offset)? {
+            return bad("the reap body is past the end of its segment".into());
+        }
+        match parse_head(&head, true) {
+            HeadParse::Frame { len, generation, seq, .. }
+                if len == r.len && generation == at.generation().get() && seq == at.seq() => {}
+            _ => return bad("the reap body head does not match its ReapRef".into()),
+        }
+        // Bounded by the file before anything is allocated (spec 5.2).
+        let file_len = file.len().map_err(|source| Error::Io { path: path.clone(), source })?;
+        if r.offset + FRAME_HEAD as u64 + u64::from(r.len) > file_len {
+            return bad("the reap body is past the end of its segment".into());
+        }
+        let mut body = vec![0u8; r.len as usize];
+        if !read(&mut body, r.offset + FRAME_HEAD as u64)? {
+            return bad("the reap body is past the end of its segment".into());
+        }
+        if !check_frame(inner.generations.salt, &head, &body) {
+            return bad("bad reap body checksum".into());
+        }
+        Ok(Some(body))
     }
 }
 
@@ -408,8 +477,14 @@ impl ReadState {
         }
     }
 
-    /// A read handle on main segment `id`, from the cache or newly opened (outside the lock).
-    fn handle(&self, inner: &Inner, id: u64, path: &Path) -> Result<Arc<dyn StorageFile>> {
+    /// Drops the cached handle on a segment the reaper is about to remove. A reader holding it keeps it.
+    pub(crate) fn evict(&self, kind: SegmentKind, id: u64) {
+        lock(&self.handles).files.retain(|(k, _)| *k != (kind, id));
+    }
+
+    /// A read handle on segment `id` of `kind`, from the cache or newly opened (outside the lock).
+    fn handle(&self, inner: &Inner, kind: SegmentKind, id: u64, path: &Path) -> Result<Arc<dyn StorageFile>> {
+        let id = (kind, id);
         if let Some(file) = lock(&self.handles).get(id) {
             return Ok(file);
         }
@@ -466,15 +541,17 @@ impl Notes {
     }
 }
 
-/// Read handles on main segments, least recently used first, at most `cap` (spec 10: `open_files`). A reader pins
-/// the handle it uses, so an evicted handle closes when its last reader lets go.
+/// Read handles on main and reap segments, least recently used first, at most `cap` (spec 10: `open_files`). A
+/// reader pins the handle it uses, so an evicted handle closes when its last reader lets go.
 pub(crate) struct HandleCache {
     cap: usize,
-    files: Vec<(u64, Arc<dyn StorageFile>)>,
+    files: Vec<(HandleId, Arc<dyn StorageFile>)>,
 }
 
+type HandleId = (SegmentKind, u64);
+
 impl HandleCache {
-    fn get(&mut self, id: u64) -> Option<Arc<dyn StorageFile>> {
+    fn get(&mut self, id: HandleId) -> Option<Arc<dyn StorageFile>> {
         let i = self.files.iter().position(|(k, _)| *k == id)?;
         let entry = self.files.remove(i);
         let file = entry.1.clone();
@@ -483,7 +560,7 @@ impl HandleCache {
     }
 
     /// Inserts `file` unless another reader got there first; returns the cached handle.
-    fn insert(&mut self, id: u64, file: Arc<dyn StorageFile>) -> Arc<dyn StorageFile> {
+    fn insert(&mut self, id: HandleId, file: Arc<dyn StorageFile>) -> Arc<dyn StorageFile> {
         if let Some(existing) = self.get(id) {
             return existing;
         }

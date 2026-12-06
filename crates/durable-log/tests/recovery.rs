@@ -346,7 +346,7 @@ fn failed_sync_then_restart_does_not_certify_lost_pages() {
         // The next sync of the active segment fails: its pages are left clean in the cache but missing on disk.
         // Wait for the preparer to go idle first, so the failure is not spent on a spare.
         let active = fx.frames().iter().map(|f| f.segment).max().unwrap();
-        wait_for("the sync and preparer threads to park", || fx.clock.sleepers() == 2);
+        wait_for("the sync, preparer and reaper threads to park", || fx.clock.sleepers() == 3);
         fx.sim.fail_next(SimOp::SyncData, &format!("{active:020}.seg"), std::io::ErrorKind::Other);
         let r = fx.block(fx.j().append_durable(record(seed, 1), Class::Durable));
         assert!(matches!(r, Err(Error::Failed(_))), "seed {seed}: {r:?}");

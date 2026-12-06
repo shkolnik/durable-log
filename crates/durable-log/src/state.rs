@@ -1,17 +1,18 @@
 //! Shared state between the journal handle and its threads (spec 6, 7 and 12): the lifecycle cell, the durable and
 //! visible watches, the writer's bookkeeping, the segment catalog and the messages the writer takes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::clock::Kick;
+use crate::clock::{JournalClock, Kick};
 use crate::error::{Error, FailCause, Result};
 use crate::format::header::SegmentKind;
 use crate::journal::Class;
 use crate::position::Position;
-use crate::preparer::Spare;
+use crate::preparer::Dedicated;
 use crate::storage::StorageFile;
 
 /// The journal's one state cell (spec 7). `Failed` never clears.
@@ -87,6 +88,40 @@ pub(crate) enum InternalReply {
     Written(FrameAt),
     /// No room left in the active segment, even in the reserved tail (spec 5.4).
     NoRoom,
+    /// A `Reaped` request that, once clamped, covers nothing new: no frame was written.
+    Unchanged,
+}
+
+/// Reap segment ids and what the writer, the preparer and the reaper know about them (spec 9). Held for
+/// microseconds, never across I/O.
+#[derive(Default, Debug)]
+pub(crate) struct ReapBook {
+    /// The next id to allocate: every id below it may exist (`next_reap_id` in `Checkpoint`).
+    pub next_id: u64,
+    /// Ids allocated by the preparer and not yet ready (a standard spare in preparation), or dedicated segments
+    /// in preparation or held by a pending append. A `Reaped` frame never covers one.
+    pub pending: BTreeSet<u64>,
+    /// Activated segments not yet reaped, with their `expires-at`.
+    pub activated: BTreeMap<u64, i64>,
+    /// The writer's current standard reap segment.
+    pub active: Option<u64>,
+    /// Segments with an id at or below this are reaped (the highest `Reaped.through` written).
+    pub reaped_through: u64,
+}
+
+impl ReapBook {
+    /// The highest `through` a `Reaped` frame may name at journal time `now` (spec 9): below the lowest id that is
+    /// pending, not yet allocated, or activated and not expired. Activated segments are checked here too, not only
+    /// by the reaper: a spare the reaper counted as never activated may have been activated since.
+    pub fn reap_limit(&self, now: i64) -> u64 {
+        let live = self.activated.iter().find(|&(_, &expires_at)| expires_at > now).map(|(&id, _)| id);
+        [Some(self.next_id), self.pending.first().copied(), live]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(0)
+            .saturating_sub(1)
+    }
 }
 
 /// A `Checkpoint` request: the prefix the sync thread captured.
@@ -127,8 +162,8 @@ pub(crate) struct Request {
     pub reply: tokio::sync::oneshot::Sender<Result<Position>>,
     /// Admission permits the writer releases after the write.
     pub permit_bytes: u32,
-    /// G5: the dedicated segment of a large reap body.
-    pub dedicated: Option<Spare>,
+    /// The dedicated segment of a large reap body (spec 9). Dropping the request deletes it.
+    pub dedicated: Option<Dedicated>,
 }
 
 /// The sending side of the writer: its channel, its internal slots and the kick it waits on for a spare.
@@ -205,6 +240,14 @@ pub(crate) struct Shared {
     pub synced: Synced,
     /// Set by the reaper: write a `Checkpoint` even if `durable` is unchanged.
     pub checkpoint_wanted: AtomicBool,
+    /// Journal time (spec 9): expiry at append, expiry checks in reads, `expires-at` and clock readings.
+    pub journal_clock: Arc<JournalClock>,
+    /// Shared with the reap preparer, which allocates ids from it.
+    pub reap: Arc<Mutex<ReapBook>>,
+    /// The preparer reported the disk full for reap spares; reapable appends are refused with `NoSpace`.
+    pub reap_full: AtomicBool,
+    /// Wakes the reaper from its idle wait: on close and on failure.
+    pub reaper_kick: Kick,
     /// A certify reason is pending: a barrier or the size trigger (spec 5.4). Set it, then kick, through
     /// [`Shared::want_certify`]; the sync thread consumes it as it wakes. A pass woken without it (and without a
     /// timer tick) only syncs.
@@ -257,7 +300,14 @@ impl Synced {
         self.changed.notify_all();
     }
 
-    /// Blocks until `at` of `kind` is synced. `Err(Failed)` once the journal fails; `Err(Closed)` once it is closed.
+    /// Wakes waiters so they look at the shared state again (the sync thread is gone).
+    pub fn wake(&self) {
+        drop(lock(&self.files));
+        self.changed.notify_all();
+    }
+
+    /// Blocks until `at` of `kind` is synced. `Err(Failed)` once the journal fails; `Err(Closed)` once it is closed
+    /// or the sync thread is gone (after its final pass nothing syncs the frame).
     pub fn wait_covers(&self, kind: SegmentKind, at: &FrameAt, shared: &Shared) -> Result<()> {
         let mut known = lock(&self.files);
         loop {
@@ -268,7 +318,9 @@ impl Synced {
             if known.iter().any(|&(k, i, o)| k == kind && i == at.segment_id && o >= at.end_offset) {
                 return Ok(());
             }
-            if matches!(*lock(&shared.lifecycle), Lifecycle::Closed) {
+            if matches!(*lock(&shared.lifecycle), Lifecycle::Closed)
+                || shared.sync_done.load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err(Error::Closed);
             }
             known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
@@ -277,6 +329,36 @@ impl Synced {
 }
 
 impl Shared {
+    /// Shared state for a journal about to start (`Open`, nothing visible or durable); the caller fills the book,
+    /// catalog and visible state.
+    pub fn new(journal_clock: Arc<JournalClock>, reap: ReapBook) -> Arc<Shared> {
+        Arc::new(Shared {
+            lifecycle: Mutex::new(Lifecycle::Open),
+            durable: tokio::sync::watch::channel(DurableState::default()).0,
+            visible: tokio::sync::watch::channel(Visible { last: None, segment_id: 0, end_offset: 0 }).0,
+            catalog: Mutex::new(Arc::new(Catalog::default())),
+            book: Mutex::new(Book {
+                files: Vec::new(),
+                visible_pos: None,
+                visible_at: FrameAt::default(),
+                unsynced_bytes: 0,
+            }),
+            sync_kick: Kick::new(),
+            synced: Synced::default(),
+            checkpoint_wanted: AtomicBool::new(false),
+            journal_clock,
+            reap: Arc::new(Mutex::new(reap)),
+            reap_full: AtomicBool::new(false),
+            reaper_kick: Kick::new(),
+            certify_wanted: AtomicBool::new(false),
+            offered: AtomicU64::new(0),
+            main_full: AtomicBool::new(false),
+            drained: AtomicBool::new(false),
+            sync_done: AtomicBool::new(false),
+            counters: Counters::default(),
+        })
+    }
+
     /// First call wins: sets `Lifecycle::Failed` and `durable.failed`. Never cleared. Wakes internal waiters and the
     /// sync thread, which exits.
     pub fn fail(&self, cause: FailCause) {
@@ -295,6 +377,7 @@ impl Shared {
         });
         self.wake_waiters();
         self.sync_kick.kick();
+        self.reaper_kick.kick();
     }
 
     /// Wakes barrier and internal waiters so they re-read the lifecycle (after `Closed` or `Failed` is set).

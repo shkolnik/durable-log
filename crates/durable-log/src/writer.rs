@@ -7,20 +7,27 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use crate::clock::{JournalClock, Kick};
+use crate::clock::Kick;
 use crate::env::Env;
 use crate::error::{Error, FailCause, Result};
 use crate::failpoint::hit;
-use crate::format::frame::{CheckpointState, MainFrame, Payload, RESERVED_TAIL, Reaped, encode_main, frame_len};
+use crate::format::frame::{
+    CheckpointState, MainFrame, Payload, RESERVED_TAIL, ReapRef, Reaped, encode_main, encode_reap_body, frame_len,
+};
 use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
 use crate::format::names::segment_name;
+use crate::journal::Class;
 use crate::position::{Generation, Position};
-use crate::preparer::{Preparer, ReadyWait, Spare};
+use crate::preparer::{Dedicated, Preparer, ReadyWait, Spare};
 use crate::state::{
     DirtyFile, FrameAt, InternalReply, InternalReq, InternalSlots, Request, SegMeta, Shared, Visible, WriterInbox,
     WriterMsg,
 };
+
+/// The payload length of a `ReapRef` frame.
+const REAP_REF_LEN: usize = 28;
 
 /// What the writer starts with. Open builds it after writing `GenerationStart` into the active segment.
 pub(crate) struct WriterSetup {
@@ -30,10 +37,15 @@ pub(crate) struct WriterSetup {
     pub main_preparer: Arc<Preparer>,
     /// The admission semaphore; the writer releases each request's `permit_bytes` after its write.
     pub admission: Arc<tokio::sync::Semaphore>,
-    /// Clock readings for `Checkpoint` frames and activation headers.
-    pub journal_clock: Arc<JournalClock>,
+    /// The reap preparer, when a TTL is set (no reapable record is accepted without one).
+    pub reap_preparer: Option<Arc<Preparer>>,
     /// The main directory, for error paths.
     pub main_dir: PathBuf,
+    /// The reap directory, for error paths.
+    pub reap_dir: PathBuf,
+    /// `reap_ttl` and the effective `reap_roll` (spec 9); zero without a TTL.
+    pub reap_ttl: Duration,
+    pub reap_roll: Duration,
     pub salt: u64,
     pub generation: u64,
     /// The seq the next accepted record gets.
@@ -65,6 +77,20 @@ enum Roll {
     Failed,
 }
 
+/// The writer's current standard reap segment.
+struct ActiveReap {
+    id: u64,
+    file: Arc<dyn crate::storage::StorageFile>,
+    size: u64,
+    /// The byte offset just past the last body written.
+    end: u64,
+    expires_at: i64,
+}
+
+fn nanos(d: Duration) -> i64 {
+    i64::try_from(d.as_nanos()).unwrap_or(i64::MAX)
+}
+
 pub(crate) struct Writer {
     shared: Arc<Shared>,
     env: Env,
@@ -73,9 +99,16 @@ pub(crate) struct Writer {
     slots: Arc<Mutex<InternalSlots>>,
     kick: Arc<Kick>,
     preparer: Arc<Preparer>,
+    reap_preparer: Option<Arc<Preparer>>,
     admission: Arc<tokio::sync::Semaphore>,
-    journal_clock: Arc<JournalClock>,
     main_dir: PathBuf,
+    reap_dir: PathBuf,
+    reap_ttl: i64,
+    reap_roll: i64,
+    /// Activated lazily, by the first reapable append that needs one (spec 9).
+    reap: Option<ActiveReap>,
+    /// Bodies encoded for `reap` and not yet written; written before the main frames of the same batch.
+    reap_buf: Vec<u8>,
     salt: u64,
     generation: u64,
     next_seq: u64,
@@ -111,9 +144,14 @@ impl Writer {
             slots,
             kick,
             preparer: setup.main_preparer,
+            reap_preparer: setup.reap_preparer,
             admission: setup.admission,
-            journal_clock: setup.journal_clock,
             main_dir: setup.main_dir,
+            reap_dir: setup.reap_dir,
+            reap_ttl: nanos(setup.reap_ttl),
+            reap_roll: nanos(setup.reap_roll),
+            reap: None,
+            reap_buf: Vec::new(),
             salt: setup.salt,
             generation: setup.generation,
             next_seq: setup.next_seq,
@@ -225,24 +263,30 @@ impl Writer {
             return;
         }
         let mut buf = Vec::new();
-        while let Some(len) = self.batch.front().map(|req| frame_len(req.bytes.len()) as u64) {
+        while let Some(req) = self.batch.front() {
+            let (body_len, reapable, dedicated) =
+                (req.bytes.len(), req.class == Class::Reapable, req.dedicated.is_some());
+            let len = frame_len(if reapable { REAP_REF_LEN } else { body_len }) as u64;
             if self.end + buf.len() as u64 + len > self.active.size - RESERVED_TAIL {
                 // Write out the batch so far before waiting for a spare (spec 6.2 step 1).
                 let rolled = if self.flush(&mut buf) { self.rollover() } else { Err(Roll::Failed) };
-                match rolled {
-                    Ok(()) => {}
-                    Err(Roll::DiskFull) => {
-                        self.shared.main_full.store(true, Ordering::SeqCst);
-                        self.refuse_batch(|_| Error::NoSpace);
-                        self.refuse_queued_nospace();
-                        return;
-                    }
-                    Err(Roll::Failed) => {
-                        self.refuse_batch(Writer::failed_error);
-                        return;
-                    }
+                if let Err(why) = rolled {
+                    self.refuse_after_roll(why, SegmentKind::Main);
+                    return;
                 }
                 debug_assert!(self.end + len <= self.active.size - RESERVED_TAIL, "max_record <= segment_size / 2");
+            }
+            // Expiry is fixed at append, in journal time (spec 9).
+            let expiry = reapable.then(|| self.shared.journal_clock.now_wall().saturating_add(self.reap_ttl));
+            if let Some(expiry) = expiry
+                && !dedicated
+                && !self.reap_fits(frame_len(body_len) as u64, expiry)
+            {
+                let rolled = if self.flush(&mut buf) { self.reap_rollover() } else { Err(Roll::Failed) };
+                if let Err(why) = rolled {
+                    self.refuse_after_roll(why, SegmentKind::Reap);
+                    return;
+                }
             }
             let position = Position::new(Generation::new(self.generation), self.next_seq);
             if let Some(observer) = self.batch.front_mut().and_then(|req| req.observer.take()) {
@@ -260,17 +304,161 @@ impl Writer {
                 }
             }
             self.next_seq += 1;
-            if let Some(req) = self.batch.pop_front() {
-                let frame = MainFrame {
-                    generation: self.generation,
-                    seq: position.seq(),
-                    payload: Payload::Record(&req.bytes),
-                };
-                encode_main(self.salt, &frame, &mut buf);
-                self.done.push_back((req, position));
-            }
+            let Some(mut req) = self.batch.pop_front() else { break };
+            let payload = match expiry {
+                None => Payload::Record(&req.bytes),
+                Some(expiry) => {
+                    let body = match req.dedicated.take() {
+                        Some(d) => self.write_dedicated(d, &req.bytes, position, expiry),
+                        None => Ok(self.encode_body(&req.bytes, position)),
+                    };
+                    let Ok((reap_id, offset)) = body else {
+                        self.done.push_back((req, position));
+                        self.refuse_done();
+                        self.refuse_batch(Writer::failed_error);
+                        return;
+                    };
+                    Payload::ReapRef(ReapRef { reap_id, offset, len: body_len as u32, expiry })
+                }
+            };
+            let frame = MainFrame { generation: self.generation, seq: position.seq(), payload };
+            encode_main(self.salt, &frame, &mut buf);
+            self.done.push_back((req, position));
         }
         self.flush(&mut buf);
+    }
+
+    /// After a failed rollover of `kind`: a full disk sets that kind's flag and refuses this request and every one
+    /// accepted behind it with `NoSpace` (spec 6.2 step 1); a failure refuses the batch with the cause.
+    fn refuse_after_roll(&mut self, why: Roll, kind: SegmentKind) {
+        match why {
+            Roll::DiskFull => {
+                let full = if kind == SegmentKind::Main { &self.shared.main_full } else { &self.shared.reap_full };
+                full.store(true, Ordering::SeqCst);
+                self.refuse_batch(|_| Error::NoSpace);
+                self.refuse_queued_nospace();
+            }
+            Roll::Failed => self.refuse_batch(Writer::failed_error),
+        }
+    }
+
+    /// The active reap segment takes a body frame of `len` bytes with this expiry (spec 9).
+    fn reap_fits(&self, len: u64, expiry: i64) -> bool {
+        self.reap.as_ref().is_some_and(|r| r.end + self.reap_buf.len() as u64 + len <= r.size && expiry <= r.expires_at)
+    }
+
+    /// Encodes a body into `reap_buf`; returns its reap id and offset. The caller made sure it fits.
+    fn encode_body(&mut self, body: &[u8], position: Position) -> (u64, u64) {
+        let reap = self.reap.as_ref().expect("reap_fits holds");
+        let at = (reap.id, reap.end + self.reap_buf.len() as u64);
+        encode_reap_body(self.salt, self.generation, position.seq(), body, &mut self.reap_buf);
+        at
+    }
+
+    /// Activates a dedicated segment with its one body and retires it at once (spec 9). `expires-at` is the
+    /// body's expiry. Written before the batch's main frames, so the body precedes its `ReapRef`.
+    fn write_dedicated(
+        &mut self,
+        dedicated: Dedicated,
+        body: &[u8],
+        position: Position,
+        expiry: i64,
+    ) -> std::result::Result<(u64, u64), ()> {
+        let spare = dedicated.take();
+        let header = self.reap_header(spare.id, position.seq(), expiry);
+        let mut out = header.to_vec();
+        encode_reap_body(self.salt, self.generation, position.seq(), body, &mut out);
+        if let Err(e) = spare.file.write_all_at(&out, 0) {
+            self.fail_io("write dedicated reap segment", self.reap_dir.join(segment_name(spare.id)), e);
+            return Err(());
+        }
+        {
+            let mut book = lock(&self.shared.book);
+            book.files.push(DirtyFile {
+                kind: SegmentKind::Reap,
+                id: spare.id,
+                file: spare.file,
+                written: out.len() as u64,
+                synced: 0,
+                active: false,
+            });
+            book.unsynced_bytes += out.len() as u64;
+        }
+        let mut reap = lock(&self.shared.reap);
+        reap.activated.insert(spare.id, expiry);
+        reap.pending.remove(&spare.id);
+        Ok((spare.id, HEADER_LEN))
+    }
+
+    /// An activated reap segment header.
+    fn reap_header(&self, id: u64, first_seq: u64, expires_at: i64) -> [u8; HEADER_LEN as usize] {
+        let activation = Activation {
+            generation: self.generation,
+            first_seq,
+            activated_at: self.shared.journal_clock.now_wall(),
+            expires_at,
+        };
+        SegmentHeader { kind: SegmentKind::Reap, id, salt: self.salt, activation: Some(activation) }.encode()
+    }
+
+    /// Retires the active reap segment and activates the next spare, waiting for one if none is ready.
+    fn reap_rollover(&mut self) -> std::result::Result<(), Roll> {
+        self.retire_reap();
+        let preparer = self.reap_preparer.clone().expect("a reapable append needs a TTL, so the reap preparer runs");
+        let spare = loop {
+            let spare = match preparer.try_take() {
+                Some(spare) => spare,
+                None => self.wait_for_spare(&preparer)?,
+            };
+            // Reap ids are activated in increasing order, so `Reaped.through` never has to wait for a segment
+            // activated after a later one expired. A spare made before a dedicated segment with a higher id is
+            // dropped instead (it holds no body).
+            let newest = {
+                let reap = lock(&self.shared.reap);
+                reap.activated.keys().next_back().copied().unwrap_or(0).max(reap.reaped_through)
+            };
+            if spare.id > newest {
+                break spare;
+            }
+            preparer.discard(spare);
+        };
+        let now = self.shared.journal_clock.now_wall();
+        let expires_at = now.saturating_add(self.reap_roll).saturating_add(self.reap_ttl);
+        let header = self.reap_header(spare.id, self.next_seq, expires_at);
+        if let Err(e) = spare.file.write_all_at(&header, 0) {
+            self.fail_io("activate reap segment header", self.reap_dir.join(segment_name(spare.id)), e);
+            return Err(Roll::Failed);
+        }
+        {
+            let mut book = lock(&self.shared.book);
+            book.files.push(DirtyFile {
+                kind: SegmentKind::Reap,
+                id: spare.id,
+                file: spare.file.clone(),
+                written: HEADER_LEN,
+                synced: 0,
+                active: true,
+            });
+            book.unsynced_bytes += HEADER_LEN;
+        }
+        {
+            let mut reap = lock(&self.shared.reap);
+            reap.activated.insert(spare.id, expires_at);
+            reap.active = Some(spare.id);
+        }
+        self.reap = Some(ActiveReap { id: spare.id, file: spare.file, size: spare.size, end: HEADER_LEN, expires_at });
+        Ok(())
+    }
+
+    /// No more bodies go into the active reap segment.
+    fn retire_reap(&mut self) {
+        let Some(reap) = self.reap.take() else { return };
+        if let Some(f) =
+            lock(&self.shared.book).files.iter_mut().find(|f| f.kind == SegmentKind::Reap && f.id == reap.id)
+        {
+            f.active = false;
+        }
+        lock(&self.shared.reap).active = None;
     }
 
     /// Answers every request of the batch, written or not, with the error `refusal` gives.
@@ -294,12 +482,27 @@ impl Writer {
         }
     }
 
-    /// One positional write for the encoded frames, then the visible publish and the replies (spec 6.2 steps 5-6).
-    /// False if the journal failed; every request in `done` then got the error.
+    /// One positional write per file for the encoded frames, reap bodies before main frames, then the visible
+    /// publish and the replies (spec 6.2 steps 5-6). False if the journal failed; every request in `done` then got
+    /// the error.
     fn flush(&mut self, buf: &mut Vec<u8>) -> bool {
         let Some(&(_, last)) = self.done.back() else {
             return true;
         };
+        let reap_written = self.reap_buf.len() as u64;
+        if reap_written > 0 {
+            // Bodies are encoded only for the active reap segment, and it changes only after a flush.
+            let reap = self.reap.as_mut().expect("an active reap segment");
+            if let Err(e) = reap.file.write_all_at(&self.reap_buf, reap.end) {
+                let path = self.reap_dir.join(segment_name(reap.id));
+                self.fail_io("write reap bodies", path, e);
+                self.refuse_done();
+                buf.clear();
+                return false;
+            }
+            reap.end += reap_written;
+            self.reap_buf.clear();
+        }
         if let Err(e) = self.active.file.write_all_at(buf, self.end) {
             self.fail_io("write", self.active_path(), e);
             self.refuse_done();
@@ -318,7 +521,7 @@ impl Writer {
         let trigger = {
             let mut book = lock(&self.shared.book);
             self.record_written(&mut book.files);
-            book.unsynced_bytes += buf.len() as u64;
+            book.unsynced_bytes += buf.len() as u64 + reap_written;
             book.visible_pos = Some(last);
             book.visible_at = at;
             book.unsynced_bytes >= self.sync_trigger_bytes
@@ -346,15 +549,21 @@ impl Writer {
 
     /// After a failed write: every request in `done` gets the journal's failure.
     fn refuse_done(&mut self) {
+        self.reap_buf.clear();
         while let Some((req, _)) = self.done.pop_front() {
             self.finish(req, Err(self.failed_error()));
         }
     }
 
-    /// Sets the active file's written offset in the book.
+    /// Sets the active main and reap files' written offsets in the book.
     fn record_written(&self, files: &mut [DirtyFile]) {
         if let Some(f) = files.iter_mut().find(|f| f.kind == SegmentKind::Main && f.id == self.active.id) {
             f.written = self.end;
+        }
+        if let Some(reap) = &self.reap
+            && let Some(f) = files.iter_mut().find(|f| f.kind == SegmentKind::Reap && f.id == reap.id)
+        {
+            f.written = f.written.max(reap.end);
         }
     }
 
@@ -370,9 +579,8 @@ impl Writer {
                 certified_seq: req.position.map_or(0, |p| p.seq()),
                 segment_id: req.at.segment_id,
                 end_offset: req.at.end_offset,
-                reaped_through: self.certified.reaped_through,
-                next_reap_id: self.certified.next_reap_id,
-                clock_reading: self.journal_clock.now_wall(),
+                clock_reading: self.shared.journal_clock.now_wall(),
+                ..self.reap_state(self.certified)
             };
             // `None`: the journal failed; dropping `tx` tells the requester.
             if let Some(reply) = self.write_internal(Payload::Checkpoint(state), Some(state)) {
@@ -380,16 +588,40 @@ impl Writer {
             }
         }
         if let Some(InternalReq::Reaped(through, tx)) = reaped {
-            // Gate 5 clamps below reap ids in preparation or held by a pending append; until then no reap id was
-            // ever allocated below `next_reap_id`.
-            let through = through.min(self.certified.next_reap_id.saturating_sub(1));
-            let frame = Reaped { through, clock_reading: self.journal_clock.now_wall() };
-            if let Some(reply) = self.write_internal(Payload::Reaped(frame), None) {
+            // Spec 9: never cover a segment a body may still go into.
+            let now = self.shared.journal_clock.now_wall();
+            let (through, current) = {
+                let reap = lock(&self.shared.reap);
+                (through.min(reap.reap_limit(now)), reap.reaped_through)
+            };
+            if through <= current {
+                let _ = tx.send(InternalReply::Unchanged);
+            } else if let Some(reply) =
+                self.write_internal(Payload::Reaped(Reaped { through, clock_reading: now }), None)
+            {
                 if matches!(reply, InternalReply::Written(_)) {
-                    self.certified.reaped_through = self.certified.reaped_through.max(through);
+                    self.reaped(through);
                 }
                 let _ = tx.send(reply);
             }
+        }
+    }
+
+    /// `state` with the reap book's `reaped_through` and `next_reap_id`.
+    fn reap_state(&self, state: CheckpointState) -> CheckpointState {
+        let reap = lock(&self.shared.reap);
+        CheckpointState { reaped_through: reap.reaped_through, next_reap_id: reap.next_id, ..state }
+    }
+
+    /// A `Reaped` frame covering `through` is written: readers skip those segments, the active one is retired if
+    /// covered, and so are ready spares (spec 9). The reaper unlinks the files once the frame is synced.
+    fn reaped(&mut self, through: u64) {
+        lock(&self.shared.reap).reaped_through = through;
+        if self.reap.as_ref().is_some_and(|r| r.id <= through) {
+            self.retire_reap();
+        }
+        if let Some(preparer) = &self.reap_preparer {
+            preparer.drop_ready_through(through);
         }
     }
 
@@ -448,20 +680,20 @@ impl Writer {
     fn rollover(&mut self) -> std::result::Result<(), Roll> {
         let spare = match self.preparer.try_take() {
             Some(spare) => spare,
-            None => self.wait_for_spare()?,
+            None => self.wait_for_spare(&self.preparer.clone())?,
         };
         self.activate(spare).map_err(|()| Roll::Failed)
     }
 
-    /// Waits for a spare, serving the internal slots meanwhile, so barriers on records already synced are not held
-    /// up by a spare's fill (spec 6.2 step 1).
-    fn wait_for_spare(&mut self) -> std::result::Result<Spare, Roll> {
+    /// Waits for a spare from `preparer`, serving the internal slots meanwhile, so barriers on records already
+    /// synced are not held up by a spare's fill (spec 6.2 step 1).
+    fn wait_for_spare(&mut self, preparer: &Preparer) -> std::result::Result<Spare, Roll> {
         self.shared.counters.spare_waits.fetch_add(1, Ordering::Relaxed);
         self.waiting_for_spare = true;
         let result = loop {
-            match self.preparer.wait_ready(&self.kick) {
+            match preparer.wait_ready(&self.kick) {
                 ReadyWait::Ready => {
-                    if let Some(spare) = self.preparer.try_take() {
+                    if let Some(spare) = preparer.try_take() {
                         break Ok(spare);
                     }
                 }
@@ -474,7 +706,7 @@ impl Writer {
                 ReadyWait::DiskFull => break Err(Roll::DiskFull),
                 ReadyWait::Stopped => {
                     // The preparer reported its failure before stopping; this only covers a stop with none.
-                    self.shared.fail(FailCause { what: "the main preparer stopped".into(), path: None, source: None });
+                    self.shared.fail(FailCause { what: "a preparer stopped".into(), path: None, source: None });
                     break Err(Roll::Failed);
                 }
             }
@@ -487,7 +719,7 @@ impl Writer {
     /// catalog. On error the journal is failed.
     fn activate(&mut self, spare: Spare) -> std::result::Result<(), ()> {
         let path = self.main_dir.join(segment_name(spare.id));
-        let now = self.journal_clock.now_wall();
+        let now = self.shared.journal_clock.now_wall();
         let header = SegmentHeader {
             kind: SegmentKind::Main,
             id: spare.id,
@@ -505,7 +737,7 @@ impl Writer {
             self.fail_io("activate segment header", path, e);
             return Err(());
         }
-        let opening = CheckpointState { clock_reading: now, ..self.certified };
+        let opening = CheckpointState { clock_reading: now, ..self.reap_state(self.certified) };
         let mut buf = Vec::new();
         encode_main(
             self.salt,
@@ -575,6 +807,10 @@ impl Drop for Writer {
         };
         drop(pending);
         self.preparer.join();
+        if let Some(preparer) = &self.reap_preparer {
+            // Dedicated requests still waiting are dropped: their appends see `Closed` or `Failed`.
+            preparer.join();
+        }
     }
 }
 
@@ -582,39 +818,20 @@ impl Drop for Writer {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
     use std::sync::mpsc::sync_channel;
 
-    use crate::clock::Kick;
+    use crate::clock::JournalClock;
     use crate::env::TestEnv;
-    use crate::state::{Book, Catalog, CheckpointReq, Counters, DurableState, Lifecycle, Synced, WriterHandle};
+    use crate::preparer::Ids;
+    use crate::state::{CheckpointReq, ReapBook, WriterHandle};
     use crate::storage::{OpenMode, SimOp};
 
     const SIZE: u64 = 1 << 20;
 
-    fn new_shared() -> Arc<Shared> {
-        let visible = Visible { last: None, segment_id: 1, end_offset: 0 };
-        Arc::new(Shared {
-            lifecycle: Mutex::new(Lifecycle::Open),
-            durable: tokio::sync::watch::channel(DurableState::default()).0,
-            visible: tokio::sync::watch::channel(visible).0,
-            catalog: Mutex::new(Arc::new(Catalog::default())),
-            book: Mutex::new(Book {
-                files: Vec::new(),
-                visible_pos: None,
-                visible_at: FrameAt::default(),
-                unsynced_bytes: 0,
-            }),
-            sync_kick: Kick::new(),
-            synced: Synced::default(),
-            checkpoint_wanted: AtomicBool::new(false),
-            certify_wanted: AtomicBool::new(false),
-            offered: AtomicU64::new(0),
-            main_full: AtomicBool::new(false),
-            drained: AtomicBool::new(false),
-            sync_done: AtomicBool::new(false),
-            counters: Counters::default(),
-        })
+    fn new_shared(env: &Env) -> Arc<Shared> {
+        let shared = Shared::new(Arc::new(JournalClock::new(env.clock.clone(), 0)), ReapBook::default());
+        shared.visible.send_replace(Visible { last: None, segment_id: 1, end_offset: 0 });
+        shared
     }
 
     #[test]
@@ -630,7 +847,7 @@ mod tests {
         let end = SIZE - RESERVED_TAIL;
         // No spare can be made.
         sim.fail_while(SimOp::Create, "main/", std::io::ErrorKind::StorageFull);
-        let shared = new_shared();
+        let shared = new_shared(&env);
         lock(&shared.book).files.push(DirtyFile {
             kind: SegmentKind::Main,
             id: 1,
@@ -640,14 +857,17 @@ mod tests {
             active: true,
         });
         let on_failure: Arc<dyn Fn(FailCause) + Send + Sync> = Arc::new(|c| panic!("preparer failed: {c}"));
-        let preparer = Arc::new(Preparer::start(&env, main, SegmentKind::Main, 7, 2, SIZE, 1, on_failure));
+        let preparer = Arc::new(Preparer::start(&env, main, SegmentKind::Main, 7, Ids::Local(2), SIZE, 1, on_failure));
         let (handle, inbox) = WriterHandle::new();
         let setup = WriterSetup {
             inbox,
             main_preparer: preparer,
             admission: Arc::new(tokio::sync::Semaphore::new(1 << 20)),
-            journal_clock: Arc::new(JournalClock::new(env.clock.clone(), 0)),
+            reap_preparer: None,
             main_dir: main.to_path_buf(),
+            reap_dir: Path::new("/j/reap").to_path_buf(),
+            reap_ttl: Duration::ZERO,
+            reap_roll: Duration::ZERO,
             salt: 7,
             generation: 1,
             next_seq: 10,

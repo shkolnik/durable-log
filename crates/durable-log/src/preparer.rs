@@ -26,6 +26,7 @@ use crate::error::FailCause;
 use crate::failpoint::{FailPoints, hit};
 use crate::format::header::{HEADER_LEN, SegmentHeader, SegmentKind};
 use crate::format::names::{segment_name, temp_name};
+use crate::state::ReapBook;
 use crate::storage::{OpenMode, Storage, StorageFile};
 
 /// A ready segment: header written, zero-filled to `size`, synced, renamed and its directory synced.
@@ -33,6 +34,51 @@ pub(crate) struct Spare {
     pub id: u64,
     pub file: Arc<dyn StorageFile>,
     pub size: u64,
+}
+
+/// Where a preparer gets segment ids.
+pub(crate) enum Ids {
+    /// Main segments: consecutive ids from this one.
+    Local(u64),
+    /// Reap segments: allocated from the journal's reap book, where each stays pending until it is ready (or, for
+    /// a dedicated segment, until the writer activates or drops it).
+    Reap(Arc<Mutex<ReapBook>>),
+}
+
+/// The dedicated segment of one large reap body (spec 9), held by its append until the writer activates it.
+/// Dropping it unactivated (a cancelled or refused append) deletes the file.
+pub(crate) struct Dedicated {
+    spare: Option<Spare>,
+    shared: Arc<PrepShared>,
+}
+
+impl Dedicated {
+    /// The segment, for the writer to activate. Its id stays pending until the writer records the activation.
+    pub fn take(mut self) -> Spare {
+        self.spare.take().expect("a dedicated segment is taken once")
+    }
+}
+
+impl Drop for Dedicated {
+    fn drop(&mut self) {
+        if let Some(spare) = self.spare.take() {
+            // Pending first: the reaper may then cover the id and unlink the file itself; either removal is fine.
+            self.shared.release(spare.id);
+            let path = self.shared.dir.join(segment_name(spare.id));
+            drop(spare);
+            // Best effort: a file left behind was never activated, so it holds no body and the reaper removes it.
+            let _ = self.shared.storage.remove_file(&path);
+        }
+    }
+}
+
+type DedicatedReply = tokio::sync::oneshot::Sender<Result<Dedicated, SpareError>>;
+
+/// One try at making a segment.
+enum Attempt {
+    Made(Spare),
+    Full,
+    Exit,
 }
 
 /// Why `take` returned no spare.
@@ -67,6 +113,8 @@ struct PrepShared {
     clock: Arc<dyn Clock>,
     storage: Arc<dyn Storage>,
     dir: PathBuf,
+    /// Reap preparers only: the id source.
+    reap: Option<Arc<Mutex<ReapBook>>>,
 }
 
 /// Guarded by `PrepShared::state`.
@@ -77,6 +125,8 @@ struct PrepState {
     stopped: bool,
     /// The kick of the thread in `wait_ready` (the writer; one at a time), kicked on every change of outcome.
     waiter: Option<Arc<Kick>>,
+    /// Dedicated segments asked for: size and where to send it. Dropped on stop.
+    requests: VecDeque<(u64, DedicatedReply)>,
 }
 
 /// Write size of the fill.
@@ -91,6 +141,10 @@ const FAR: Duration = Duration::from_secs(3600);
 
 /// Locks, ignoring poison: the state stays valid if a holder panics.
 fn lock(m: &Mutex<PrepState>) -> MutexGuard<'_, PrepState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_book(m: &Mutex<ReapBook>) -> MutexGuard<'_, ReapBook> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -129,8 +183,26 @@ impl PrepShared {
     fn mark_stopped(&self) {
         let mut state = lock(&self.state);
         state.stopped = true;
+        // Their appends see the sender gone: `Closed` or `Failed`.
+        state.requests.clear();
         self.signal(state);
         self.work.kick();
+    }
+
+    /// A new reap id, pending until released.
+    fn allocate(&self) -> u64 {
+        let mut book = lock_book(self.reap.as_ref().expect("only reap preparers allocate from the reap book"));
+        let id = book.next_id;
+        book.next_id += 1;
+        book.pending.insert(id);
+        id
+    }
+
+    /// The id is no longer pending.
+    fn release(&self, id: u64) {
+        if let Some(book) = &self.reap {
+            lock_book(book).pending.remove(&id);
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -167,65 +239,132 @@ struct Job {
 }
 
 impl Job {
-    /// The thread body. Returns on stop or on a failure it has reported.
-    fn run(&self, mut next_id: u64) {
+    /// The thread body. Returns on stop or on a failure it has reported. Dedicated requests come before spares.
+    fn run(&self, mut next_local: u64) {
         let clock = &self.shared.clock;
         let mut backoff = BACKOFF_START;
+        // A reap id is allocated once and kept across ENOSPC retries.
+        let mut held = None;
         loop {
-            {
-                let state = lock(&self.shared.state);
+            let request = {
+                let mut state = lock(&self.shared.state);
                 if state.stopped {
                     return;
                 }
-                if state.ready.len() >= self.spares {
-                    drop(state);
-                    clock.sleep_until(clock.now() + FAR, &self.shared.work);
-                    continue;
+                match state.requests.pop_front() {
+                    Some(request) => Some(request),
+                    None if state.ready.len() >= self.spares => {
+                        drop(state);
+                        clock.sleep_until(clock.now() + FAR, &self.shared.work);
+                        continue;
+                    }
+                    None => None,
                 }
+            };
+            if let Some((size, reply)) = request {
+                if !self.serve(size, reply) {
+                    return;
+                }
+                continue;
             }
-            let mut created = false;
-            let mut renamed = false;
-            match self.make(next_id, &mut created, &mut renamed) {
-                Ok(spare) => {
+            let id = match self.shared.reap {
+                None => next_local,
+                Some(_) => *held.get_or_insert_with(|| self.shared.allocate()),
+            };
+            match self.attempt(id, self.size) {
+                Attempt::Made(spare) => {
                     let mut state = lock(&self.shared.state);
                     state.ready.push_back(spare);
                     state.disk_full = false;
                     self.shared.signal(state);
-                    next_id += 1;
+                    // Queued before it stops being pending, so the writer's clamp always sees it one way or the other.
+                    self.shared.release(id);
+                    held = None;
+                    next_local += 1;
                     backoff = BACKOFF_START;
                 }
-                Err(PrepError::Stopped) => {
-                    // Best effort: the thread is going away and recovery removes stray temp files.
-                    let _ = self.shared.storage.remove_file(&self.shared.dir.join(temp_name(next_id)));
-                    return;
-                }
-                Err(PrepError::Io(_, _, e)) if is_full(&e) => {
-                    if let Err(cause) = self.clean_up(next_id, created, renamed) {
-                        (self.on_failure)(cause);
-                        return;
-                    }
+                Attempt::Full => {
                     let mut state = lock(&self.shared.state);
                     state.disk_full = true;
                     self.shared.signal(state);
-                    let deadline = clock.now() + backoff;
-                    loop {
-                        if self.shared.stopped() {
-                            return;
-                        }
-                        if clock.sleep_until(deadline, &self.shared.work) == Wake::Deadline {
-                            break;
-                        }
+                    if !self.back_off(backoff) {
+                        return;
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
-                Err(PrepError::Io(what, path, e)) => {
-                    (self.on_failure)(FailCause {
-                        what: format!("preparer: {what}"),
-                        path: Some(path),
-                        source: Some(e),
-                    });
-                    return;
+                Attempt::Exit => return,
+            }
+        }
+    }
+
+    /// One try at a segment of `size` bytes: made; disk full (cleaned up, so the id can be retried); or the thread
+    /// must exit (stopped, or a failure it reported).
+    fn attempt(&self, id: u64, size: u64) -> Attempt {
+        let mut created = false;
+        let mut renamed = false;
+        match self.make(id, size, &mut created, &mut renamed) {
+            Ok(spare) => Attempt::Made(spare),
+            Err(PrepError::Stopped) => {
+                // Best effort: the thread is going away and recovery removes stray temp files.
+                let _ = self.shared.storage.remove_file(&self.shared.dir.join(temp_name(id)));
+                Attempt::Exit
+            }
+            Err(PrepError::Io(_, _, e)) if is_full(&e) => match self.clean_up(id, created, renamed) {
+                Ok(()) => Attempt::Full,
+                Err(cause) => {
+                    (self.on_failure)(cause);
+                    Attempt::Exit
                 }
+            },
+            Err(PrepError::Io(what, path, e)) => {
+                (self.on_failure)(FailCause { what: format!("preparer: {what}"), path: Some(path), source: Some(e) });
+                Attempt::Exit
+            }
+        }
+    }
+
+    /// Waits out an ENOSPC backoff; a dedicated request ends it early. False on stop.
+    fn back_off(&self, wait: Duration) -> bool {
+        let clock = &self.shared.clock;
+        let deadline = clock.now() + wait;
+        loop {
+            {
+                let state = lock(&self.shared.state);
+                if state.stopped {
+                    return false;
+                }
+                if !state.requests.is_empty() {
+                    return true;
+                }
+            }
+            if clock.sleep_until(deadline, &self.shared.work) == Wake::Deadline {
+                return true;
+            }
+        }
+    }
+
+    /// Makes a dedicated segment of `size` bytes for one large reap body and hands it to the waiting append (spec
+    /// 6.1). False when the thread must exit; the request is then dropped, so the append sees `Closed` or `Failed`.
+    fn serve(&self, size: u64, reply: DedicatedReply) -> bool {
+        let id = self.shared.allocate();
+        match self.attempt(id, size) {
+            Attempt::Made(spare) => {
+                // The disk has room again: a writer waiting for a spare waits for the retry, not `DiskFull`.
+                let mut state = lock(&self.shared.state);
+                state.disk_full = false;
+                self.shared.signal(state);
+                // If the append was cancelled, the send hands the segment back and dropping it deletes it.
+                let _ = reply.send(Ok(Dedicated { spare: Some(spare), shared: self.shared.clone() }));
+                true
+            }
+            Attempt::Full => {
+                self.shared.release(id);
+                let _ = reply.send(Err(SpareError::DiskFull));
+                true
+            }
+            Attempt::Exit => {
+                self.shared.release(id);
+                false
             }
         }
     }
@@ -246,15 +385,15 @@ impl Job {
         }
     }
 
-    /// Makes one spare. `created` and `renamed` tell the caller what to clean up.
-    fn make(&self, id: u64, created: &mut bool, renamed: &mut bool) -> Result<Spare, PrepError> {
+    /// Makes one segment of `size` bytes. `created` and `renamed` tell the caller what to clean up.
+    fn make(&self, id: u64, size: u64, created: &mut bool, renamed: &mut bool) -> Result<Spare, PrepError> {
         let storage = &self.shared.storage;
         let dir = &self.shared.dir;
         let tmp = dir.join(temp_name(id));
         let seg = dir.join(segment_name(id));
         let file = storage.open(&tmp, OpenMode::CreateNew).map_err(io_err("create", &tmp))?;
         *created = true;
-        self.fill(&*file, id, &tmp)?;
+        self.fill(&*file, id, size, &tmp)?;
         hit(&self.failpoints, "preparer.after_fill").map_err(io_err("fill", &tmp))?;
         file.sync_data().map_err(io_err("sync", &tmp))?;
         hit(&self.failpoints, "preparer.after_sync").map_err(io_err("sync", &tmp))?;
@@ -262,23 +401,23 @@ impl Job {
         *renamed = true;
         hit(&self.failpoints, "preparer.after_rename").map_err(io_err("rename", &seg))?;
         storage.sync_dir(dir).map_err(io_err("directory sync", dir))?;
-        Ok(Spare { id, file, size: self.size })
+        Ok(Spare { id, file, size })
     }
 
     /// Writes the spare header and zeros up to `size`, syncing every `SYNC_EVERY` bytes.
-    fn fill(&self, file: &dyn StorageFile, id: u64, path: &Path) -> Result<(), PrepError> {
-        debug_assert!(self.size >= HEADER_LEN, "segment smaller than its header");
+    fn fill(&self, file: &dyn StorageFile, id: u64, size: u64, path: &Path) -> Result<(), PrepError> {
+        debug_assert!(size >= HEADER_LEN, "segment smaller than its header");
         let header = SegmentHeader { kind: self.kind, id, salt: self.salt, activation: None }.encode();
-        let mut buf = vec![0u8; CHUNK.min(self.size) as usize];
+        let mut buf = vec![0u8; CHUNK.min(size) as usize];
         let head = header.len().min(buf.len());
         buf[..head].copy_from_slice(&header[..head]);
         let mut offset = 0u64;
         let mut unsynced = 0u64;
-        while offset < self.size {
+        while offset < size {
             if self.shared.stopped() {
                 return Err(PrepError::Stopped);
             }
-            let len = CHUNK.min(self.size - offset) as usize;
+            let len = CHUNK.min(size - offset) as usize;
             file.write_all_at(&buf[..len], offset).map_err(io_err("fill", path))?;
             if offset == 0 {
                 // Only the first chunk carries the header.
@@ -286,7 +425,7 @@ impl Job {
             }
             offset += len as u64;
             unsynced += len as u64;
-            if unsynced >= SYNC_EVERY && offset < self.size {
+            if unsynced >= SYNC_EVERY && offset < size {
                 file.sync_data().map_err(io_err("sync", path))?;
                 unsynced = 0;
             }
@@ -298,7 +437,7 @@ impl Job {
 impl Preparer {
     /// Starts the thread. It holds a `ThreadGuard` (which calls `thread_done`). Its ENOSPC backoff waits only in
     /// `Clock::sleep_until` (the idle-wait rule). Errors other than ENOSPC go to `on_failure`. `dir` is the
-    /// directory of this kind's segments.
+    /// directory of this kind's segments; `size` the size of its spares.
     ///
     /// A panic in the thread also goes to `on_failure`. On any exit the thread marks the preparer stopped after
     /// calling `on_failure`, so a blocked `take` returns `Stopped` and finds the cause already reported.
@@ -309,18 +448,29 @@ impl Preparer {
         dir: &Path,
         kind: SegmentKind,
         salt: u64,
-        next_id: u64,
+        ids: Ids,
         size: u64,
         spares: usize,
         on_failure: Arc<dyn Fn(FailCause) + Send + Sync>,
     ) -> Preparer {
+        let (next_id, reap) = match ids {
+            Ids::Local(id) => (id, None),
+            Ids::Reap(book) => (0, Some(book)),
+        };
         let shared = Arc::new(PrepShared {
-            state: Mutex::new(PrepState { ready: VecDeque::new(), disk_full: false, stopped: false, waiter: None }),
+            state: Mutex::new(PrepState {
+                ready: VecDeque::new(),
+                disk_full: false,
+                stopped: false,
+                waiter: None,
+                requests: VecDeque::new(),
+            }),
             changed: Condvar::new(),
             work: Kick::new(),
             clock: env.clock.clone(),
             storage: env.storage.clone(),
             dir: dir.to_path_buf(),
+            reap,
         });
         let job = Job {
             shared: shared.clone(),
@@ -403,12 +553,36 @@ impl Preparer {
         lock(&self.shared.state).disk_full
     }
 
-    /// Removes the spare's file (G5: cancelled dedicated segments). Best effort: a spare left behind is never
-    /// activated, so it holds no records.
+    /// Removes the spare's file. Best effort: a spare left behind is never activated, so it holds no records.
     pub fn discard(&self, spare: Spare) {
         let path = self.shared.dir.join(segment_name(spare.id));
         drop(spare);
         let _ = self.shared.storage.remove_file(&path);
+    }
+
+    /// Asks the thread for a dedicated segment of `size` bytes (reap preparers only; spec 6.1). The receiver gets
+    /// it, or `DiskFull`; it sees the sender dropped if the preparer stops first. A dedicated segment the receiver
+    /// is gone for is deleted.
+    pub fn request_sized(&self, size: u64) -> tokio::sync::oneshot::Receiver<Result<Dedicated, SpareError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = lock(&self.shared.state);
+        if !state.stopped {
+            state.requests.push_back((size, tx));
+        }
+        drop(state);
+        self.shared.work.kick();
+        rx
+    }
+
+    /// Drops ready spares with an id at or below `through` (a `Reaped` frame covers them; the reaper unlinks the
+    /// files). The thread makes new ones with higher ids.
+    pub fn drop_ready_through(&self, through: u64) {
+        let mut state = lock(&self.shared.state);
+        let before = state.ready.len();
+        state.ready.retain(|s| s.id > through);
+        if state.ready.len() < before {
+            self.shared.work.kick();
+        }
     }
 
     /// Idempotent. The thread is joined by `join` or in `Drop`. Queued spares stay on disk for the next open.
@@ -488,7 +662,7 @@ mod tests {
                 &self.dir,
                 SegmentKind::Main,
                 SALT,
-                next_id,
+                Ids::Local(next_id),
                 size,
                 spares,
                 on_failure,
