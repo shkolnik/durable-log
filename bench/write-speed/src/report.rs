@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::stats::{Lat, RunResult};
 
-const STORE_ORDER: [&str; 8] = [
+const STORE_ORDER: [&str; 9] = [
     "redb-immediate",
     "redb-none-periodic",
     "fjall",
@@ -14,6 +14,7 @@ const STORE_ORDER: [&str; 8] = [
     "durable-log-nosync",
     "durable-log-prewritten",
     "durable-log-fallocate",
+    "durable-log-crate",
 ];
 const CELL_ORDER: [&str; 3] = ["quiet", "cpu", "cpu-fsync"];
 
@@ -50,6 +51,9 @@ pub fn print(dir: &Path) -> Result<(), String> {
         let has_barrier = rs.iter().any(|r| r.barrier.n > 0);
         let periodic = rs.iter().any(|r| r.exposure.n > 0);
         let has_syncs = rs.iter().any(|r| r.syncs > 0);
+        // durable-log-crate counts its syncs but does not time them: no durations and no overlap split.
+        let timed = rs.iter().any(|r| r.sync_duration.n > 0);
+        let untimed_syncs = has_syncs && !timed;
         println!(
             "| {} | {} | {} | {} | {} | {} | {} | {} / {} | {} | {} | {} | {} | {} / {} | {} | {} | {} |",
             rs[0].store,
@@ -89,11 +93,14 @@ pub fn print(dir: &Path) -> Result<(), String> {
                 ),
             ),
             num_range(&pick(&|r| r.syncs_per_s)),
-            dash(has_syncs, lat_f(&|r| &r.sync_duration, &|l| l.p99_us)),
-            dash(has_syncs, lat_f(&|r| &r.sync_duration, &|l| l.max_us)),
-            dash(has_syncs, ms_range(&pick(&|r| r.worst_append_overlapping_sync_us as f64))),
+            dash(timed, lat_f(&|r| &r.sync_duration, &|l| l.p99_us)),
+            dash(timed, lat_f(&|r| &r.sync_duration, &|l| l.max_us)),
+            dash(timed, ms_range(&pick(&|r| r.worst_append_overlapping_sync_us as f64))),
             // redb-immediate: every append contains its own commit, so none lies outside a sync.
-            dash(rs[0].store != "redb-immediate", ms_range(&pick(&|r| r.worst_append_not_overlapping_sync_us as f64))),
+            dash(
+                rs[0].store != "redb-immediate" && !untimed_syncs,
+                ms_range(&pick(&|r| r.worst_append_not_overlapping_sync_us as f64))
+            ),
             if periodic {
                 format!("{} / {}", lat_f(&|r| &r.exposure, &|l| l.p99_us), lat_f(&|r| &r.exposure, &|l| l.max_us))
             } else {

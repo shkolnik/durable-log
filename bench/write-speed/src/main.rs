@@ -136,9 +136,19 @@ fn run(a: Args) -> Result<(), String> {
     let warm_ns = now_ns() + WARMUP.as_nanos() as u64;
     let end_ns = warm_ns + Duration::from_secs(a.secs).as_nanos() as u64;
     let callers = if a.bursty { BURST_CALLERS } else { 1 };
-    let barrier_store = a.store == Kind::LogBarrier;
+    let barrier_store = a.store.has_barrier();
 
-    let (samples, bursts): (Vec<Sample>, Vec<(u64, u64)>) = rt.block_on(async {
+    let (samples, bursts, sync_counts) = rt.block_on(async {
+        // For a store that only counts its syncs: read the count at the start and the end of the measured window.
+        let counter_task = store.sync_count().map(|_| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_nanos(warm_ns.saturating_sub(now_ns()))).await;
+                let first = store.sync_count().unwrap_or(0);
+                tokio::time::sleep(Duration::from_nanos(end_ns.saturating_sub(now_ns()))).await;
+                (first, store.sync_count().unwrap_or(0))
+            })
+        });
         let mut tasks = Vec::new();
         for id in 0..callers {
             let (store, counter) = (store.clone(), counter.clone());
@@ -188,13 +198,17 @@ fn run(a: Args) -> Result<(), String> {
             all.extend(s);
             bursts.extend(b);
         }
-        Ok::<_, String>((all, bursts))
+        let sync_counts = match counter_task {
+            Some(t) => Some(t.await.map_err(|e| e.to_string())?),
+            None => None,
+        };
+        Ok::<_, String>((all, bursts, sync_counts))
     })?;
     drop(rt);
     let store = Arc::try_unwrap(store).map_err(|_| "store still shared".to_string())?;
     let syncs = store.close()?;
     let disk_bytes = dir_bytes(&a.dir);
-    let result = stats::summarize(
+    let mut result = stats::summarize(
         &a.cell,
         a.store.name(),
         if a.bursty { "bursty" } else { "max" },
@@ -206,6 +220,13 @@ fn run(a: Args) -> Result<(), String> {
         syncs,
         disk_bytes,
     );
+    if let Some((first, last)) = sync_counts {
+        // Counted, not timed: sync_duration, exposure and the overlap fields stay empty (n = 0 / 0) for this store.
+        result.syncs = last - first;
+        result.syncs_per_s = result.syncs as f64 / result.secs;
+        result.worst_append_overlapping_sync_us = 0;
+        result.worst_append_not_overlapping_sync_us = 0;
+    }
     let json = serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?;
     std::fs::write(&a.out, json + "\n").map_err(|e| format!("write {}: {e}", a.out.display()))?;
     std::fs::remove_dir_all(&a.dir).map_err(|e| format!("remove {}: {e}", a.dir.display()))?;
