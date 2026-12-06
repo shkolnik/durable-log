@@ -35,6 +35,7 @@ mod writer;
 pub mod testing;
 
 pub use error::{CorruptDetail, Error, FailCause, Result};
+pub use inspect::{InspectReport, SegmentReport, inspect};
 pub use journal::{Class, Info, Journal};
 pub use options::Options;
 pub use position::{Generation, Position};
@@ -45,5 +46,6 @@ pub use {
     clock::{Clock, Kick, TestClock, Wake},
     env::{TestEnv, ThreadGuard, ThreadTracker},
     failpoint::{FailAction, FailPoints},
+    inspect::inspect_with,
     storage::{Crash, LockGuard, OpenMode, SimOp, SimStorage, Storage, StorageFile},
 };

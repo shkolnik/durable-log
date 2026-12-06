@@ -1,1 +1,154 @@
-//! Filled in by a later gate; see the implementation plan.
+//! The read-only inspector (spec 14): no lock, read-only opens, every problem collected, never a write.
+
+use std::path::{Path, PathBuf};
+
+use crate::env::Env;
+use crate::error::{Error, Result};
+use crate::format::frame::{FRAME_HEAD, HeadParse, check_frame, frame_len, parse_head};
+use crate::format::header::{HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
+use crate::format::names::{GENERATIONS, REAP_DIR, SegName, parse_segment_name};
+use crate::position::{Generation, Position};
+use crate::recovery::{Mode, recover};
+use crate::storage::OpenMode;
+
+/// What the inspector found in a journal directory.
+#[derive(Clone, Debug)]
+pub struct InspectReport {
+    /// Every main and reap segment file, main first, in id order.
+    pub segments: Vec<SegmentReport>,
+    /// The generations table: each generation and its first seq.
+    pub generations: Vec<(Generation, u64)>,
+    /// The highest position certified durable on disk.
+    pub certified: Option<Position>,
+    /// The last record of the valid prefix.
+    pub last: Option<Position>,
+    /// Damage, leftovers and inconsistencies, one line each, with path and byte offset.
+    pub problems: Vec<String>,
+}
+
+/// One segment file.
+#[derive(Clone, Debug)]
+pub struct SegmentReport {
+    pub path: PathBuf,
+    /// `"main"` or `"reap"`.
+    pub kind: &'static str,
+    pub id: u64,
+    /// `"activated"`, `"beyond-prefix"` (activated, after the end of the valid prefix), `"spare"` or `"damaged"`.
+    pub state: &'static str,
+    /// Valid frames (main: in the valid prefix; reap: from the start of the segment).
+    pub frames: u64,
+    pub first: Option<Position>,
+    pub last: Option<Position>,
+}
+
+/// Reads the journal in `dir` without taking its lock or changing anything, and reports what it holds. It reads
+/// every segment, so it finds damage in old history that `open` does not read. Never prints record bytes.
+///
+/// Blocking: tokio callers wrap it in `spawn_blocking`.
+pub fn inspect(dir: impl AsRef<Path>) -> Result<InspectReport> {
+    inspect_env(dir.as_ref(), &Env::real())
+}
+
+/// `inspect` with a test environment. Feature `fault-injection` only; not a stable API.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub fn inspect_with(dir: impl AsRef<Path>, env: &crate::env::TestEnv) -> Result<InspectReport> {
+    inspect_env(dir.as_ref(), &Env::from(env))
+}
+
+fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
+    let storage = &*env.storage;
+    let gen_path = dir.join(GENERATIONS);
+    if !storage.exists(&gen_path).map_err(|source| Error::Io { path: gen_path.clone(), source })? {
+        return Err(Error::UnsupportedFormat { path: dir.to_path_buf(), detail: "no generations file".into() });
+    }
+    let rec = recover(env, dir, Mode::Inspect)?;
+    let mut segments: Vec<SegmentReport> = rec
+        .segments
+        .into_iter()
+        .map(|s| SegmentReport {
+            path: s.path,
+            kind: "main",
+            id: s.id,
+            state: s.state,
+            frames: s.frames,
+            first: s.first,
+            last: s.last,
+        })
+        .collect();
+    segments.extend(reap_segments(env, dir, rec.salt)?);
+    let certified = (rec.certified.certified_generation > 0)
+        .then(|| Position::new(Generation::new(rec.certified.certified_generation), rec.certified.certified_seq));
+    Ok(InspectReport {
+        segments,
+        generations: rec.generations.entries.iter().map(|e| (Generation::new(e.generation), e.first_seq)).collect(),
+        certified,
+        last: rec.last,
+        problems: rec.problems,
+    })
+}
+
+/// Reap segments: header state and the valid body frames from the start. Their checks against `ReapRef`s come with
+/// gate 5.
+fn reap_segments(env: &Env, dir: &Path, salt: u64) -> Result<Vec<SegmentReport>> {
+    let storage = &*env.storage;
+    let reap_dir = dir.join(REAP_DIR);
+    let io = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| Error::Io { path, source }
+    };
+    if !storage.exists(&reap_dir).map_err(io(&reap_dir))? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for name in storage.list(&reap_dir).map_err(io(&reap_dir))? {
+        let Some(SegName::Segment(id)) = parse_segment_name(&name) else {
+            continue;
+        };
+        let path = reap_dir.join(&name);
+        let file = storage.open(&path, OpenMode::Read).map_err(io(&path))?;
+        let size = file.len().map_err(io(&path))?;
+        let mut report = SegmentReport {
+            path: path.clone(),
+            kind: "reap",
+            id,
+            state: "damaged",
+            frames: 0,
+            first: None,
+            last: None,
+        };
+        if size >= HEADER_LEN {
+            let mut b = [0u8; HEADER_LEN as usize];
+            file.read_exact_at(&mut b, 0).map_err(io(&path))?;
+            if let HeaderParse::Valid(h) = SegmentHeader::decode(&b)
+                && h.kind == SegmentKind::Reap
+                && h.salt == salt
+            {
+                report.state = if h.activation.is_some() { "activated" } else { "spare" };
+            }
+        }
+        let mut off = HEADER_LEN;
+        while off + FRAME_HEAD as u64 <= size {
+            let mut head = [0u8; FRAME_HEAD];
+            file.read_exact_at(&mut head, off).map_err(io(&path))?;
+            let HeadParse::Frame { len, generation, seq, .. } = parse_head(&head, true) else {
+                break;
+            };
+            if u64::from(len) > size - off - FRAME_HEAD as u64 {
+                break;
+            }
+            let mut body = vec![0u8; len as usize];
+            file.read_exact_at(&mut body, off + FRAME_HEAD as u64).map_err(io(&path))?;
+            if !check_frame(salt, &head, &body) {
+                break;
+            }
+            let p = Position::new(Generation::new(generation), seq);
+            report.frames += 1;
+            report.first.get_or_insert(p);
+            report.last = Some(p);
+            off += frame_len(len as usize) as u64;
+        }
+        out.push(report);
+    }
+    Ok(out)
+}
