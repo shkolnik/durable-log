@@ -69,6 +69,8 @@ struct ExitSignal<'a> {
 impl Drop for ExitSignal<'_> {
     fn drop(&mut self) {
         self.shared.sync_done.store(true, Ordering::SeqCst);
+        // The reaper may wait in `Synced::wait_covers` for a frame this thread will never sync.
+        self.shared.synced.wake();
         self.writer.send(WriterMsg::Wake);
     }
 }
@@ -170,7 +172,7 @@ fn checkpoint(shared: &Shared, writer: &WriterHandle, position: Option<Position>
     }
     match rx.recv() {
         Ok(InternalReply::Written(_)) => true,
-        Ok(InternalReply::NoRoom) => {
+        Ok(InternalReply::NoRoom | InternalReply::Unchanged) => {
             shared.counters.skipped_checkpoints.fetch_add(1, Ordering::Relaxed);
             true
         }
@@ -212,17 +214,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use crate::clock::{Clock, Kick, TestClock, Wake};
+    use crate::clock::{Clock, JournalClock, Kick, SystemClock, TestClock, Wake};
     use crate::env::TestEnv;
     use crate::error::Error;
     use crate::failpoint::{FailAction, FailPoints};
     use crate::position::Generation;
-    use crate::state::{Book, Catalog, Counters, DirtyFile, DurableState, Lifecycle, Synced, Visible, WriterInbox};
+    use crate::state::{DirtyFile, Lifecycle, ReapBook, Visible, WriterInbox};
     use crate::storage::{OpenMode, SimOp, SimStorage};
 
     const HANG: Duration = Duration::from_secs(60);
@@ -290,28 +292,10 @@ mod tests {
     }
 
     fn new_shared() -> Arc<Shared> {
-        let visible = Visible { last: None, segment_id: 1, end_offset: 0 };
-        Arc::new(Shared {
-            lifecycle: Mutex::new(Lifecycle::Open),
-            durable: tokio::sync::watch::channel(DurableState::default()).0,
-            visible: tokio::sync::watch::channel(visible).0,
-            catalog: Mutex::new(Arc::new(Catalog::default())),
-            book: Mutex::new(Book {
-                files: Vec::new(),
-                visible_pos: None,
-                visible_at: FrameAt::default(),
-                unsynced_bytes: 0,
-            }),
-            sync_kick: Kick::new(),
-            synced: Synced::default(),
-            checkpoint_wanted: AtomicBool::new(false),
-            certify_wanted: AtomicBool::new(false),
-            offered: AtomicU64::new(0),
-            main_full: AtomicBool::new(false),
-            drained: AtomicBool::new(false),
-            sync_done: AtomicBool::new(false),
-            counters: Counters::default(),
-        })
+        let clock = Arc::new(JournalClock::new(Arc::new(SystemClock), 0));
+        let shared = Shared::new(clock, ReapBook::default());
+        shared.visible.send_replace(Visible { last: None, segment_id: 1, end_offset: 0 });
+        shared
     }
 
     impl Rig {

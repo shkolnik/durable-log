@@ -419,7 +419,8 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   1. A reap segment is expired when its `expires-at` has passed and it is not the active one. A segment that was
      never activated (a spare, or a dedicated segment whose append was cancelled) holds no body and counts as
      expired, except a dedicated segment still in preparation or held by a pending append.
-  2. Append a `Reaped { through: id }` frame for the highest id such that it and all lower ids are expired, and wait
+  2. Append a `Reaped { through: id }` frame for the highest activated id such that it and all lower ids are
+     expired (section 19, gate 5 unit A), and wait
      until that frame's offset is synced. The writer clamps `through` below the lowest reap id that is in
      preparation, held by a pending append, or not yet allocated, so it never covers a segment a body may still go
      into. If the writer replies "no room" (section 5.4), try again next pass. If the
@@ -752,3 +753,20 @@ later power loss brought the torn frame back. Step 7 now rewrites a segment befo
 before its `GenerationStart` does; the next open resumes that segment and writes `GenerationStart` G + 1 there. A
 walk entering that segment from its predecessor wanted exactly G and stopped, so the inspector reported `Corrupt`.
 At a segment boundary the walk now accepts a `GenerationStart` at least as high as the header's generation (8.4).
+
+**Gate 5 unit A (2026-12-06).** Settled while building the reaper (9):
+- `Reaped.through` is the highest *activated* segment that has expired with no unexpired one below it. Never-activated
+  ids below it are covered; ids above it are not. Covering every never-activated id would reap the idle spare, and
+  the preparer would remake it, on every pass.
+- Reap ids are activated in increasing order: the writer drops a spare whose id is at or below the newest activated
+  id (a spare made before a dedicated segment). Otherwise a spare activated late could hold a lower id than an
+  expired dedicated segment and delay its unlink past the bound.
+- The writer also clamps `through` below the lowest activated segment that has not expired, so no stale view of the
+  reaper's can cover a live segment. A clamped `through` that covers nothing new writes no frame (`Unchanged`).
+- An expired active segment needs no separate retire request: no new body fits its `expires-at`, so the reaper
+  covers it like any other, and the writer retires it when it writes the `Reaped` frame.
+- A dedicated segment's `expires-at` is its body's expiry.
+- The reap preparer runs only with a `reap_ttl`; the reaper always runs. A successful dedicated segment clears the
+  reap disk-full flag, as a queued spare does.
+- `Batch.next` is `After` the last record the batch passed, returned or skipped, so a batch of skipped records still
+  makes progress (10).

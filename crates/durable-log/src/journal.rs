@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::env::Env;
 use crate::error::{Error, FailCause, Result};
+use crate::format::frame::frame_len;
 use crate::format::generations::{Generations, PosClass};
+use crate::format::header::HEADER_LEN;
 use crate::options::Options;
 use crate::position::{Generation, Position};
-use crate::preparer::Preparer;
+use crate::preparer::{Preparer, SpareError};
 use crate::read::ReadState;
 use crate::state::{Lifecycle, Request, Shared, WriterHandle, WriterMsg};
 use crate::storage::LockGuard;
@@ -50,6 +52,8 @@ pub(crate) struct Inner {
     pub shared: Arc<Shared>,
     pub writer: WriterHandle,
     pub main_preparer: Arc<Preparer>,
+    /// Set when `Options::reap_ttl` is.
+    pub reap_preparer: Option<Arc<Preparer>>,
     /// The generations file as loaded or created at open; classifies earlier-generation positions.
     pub generations: Generations,
     /// The generation this open started.
@@ -62,7 +66,8 @@ pub(crate) struct Inner {
     pub fs_type: Option<String>,
     /// Fed by the threads as they exit; holds `LOCK` until the last one is gone. Every `close` waits on it.
     pub exits: Arc<ThreadExits>,
-    pub read: ReadState,
+    /// Shared with the reaper, which evicts handles of segments it removes.
+    pub read: Arc<ReadState>,
 }
 
 /// The journal threads' exits (spec 12). The last thread out sets `Closed` (unless the journal failed), releases
@@ -263,14 +268,22 @@ impl Inner {
             return Err(Error::TooLarge { len: record.len(), max });
         }
         self.shared.check_open()?;
+        let mut dedicated = None;
         if class == Class::Reapable {
-            if self.options.reap_ttl.is_none() {
+            let Some(reap) = self.reap_preparer.as_ref().filter(|_| self.options.reap_ttl.is_some()) else {
                 return Err(Error::NoReapTtl);
+            };
+            self.check_reap_space(reap)?;
+            // A body too large for a standard reap segment gets a dedicated one, made before acceptance (spec 6.1).
+            let body = frame_len(record.len()) as u64;
+            if body > self.options.reap_segment_size - HEADER_LEN {
+                let size = (HEADER_LEN + body).next_multiple_of(64 * 1024);
+                dedicated = match reap.request_sized(size).await {
+                    Ok(Ok(d)) => Some(d),
+                    Ok(Err(SpareError::DiskFull)) => return Err(Error::NoSpace),
+                    Ok(Err(SpareError::Stopped)) | Err(_) => return Err(self.refusal()),
+                };
             }
-            return Err(Error::UnsupportedFormat {
-                path: self.dir.clone(),
-                detail: "reapable records arrive in gate 5".into(),
-            });
         }
         self.check_space()?;
         // `max_record + 64 <= queue_bytes <= u32::MAX` (validated), so this fits.
@@ -284,7 +297,7 @@ impl Inner {
         self.shared.check_open()?;
         self.check_space()?;
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let request = Request { bytes: record, class, observer, reply, permit_bytes, dedicated: None };
+        let request = Request { bytes: record, class, observer, reply, permit_bytes, dedicated };
         // From here the writer owns the permits and gives them back after the write.
         permit.forget();
         if !self.writer.send(WriterMsg::Append(request)) {
@@ -319,6 +332,18 @@ impl Inner {
         Ok(())
     }
 
+    /// `check_space` for the reap side: the writer found no reap spare and the reap preparer still reports the disk
+    /// full.
+    fn check_reap_space(&self, reap: &Preparer) -> Result<()> {
+        if self.shared.reap_full.load(Ordering::SeqCst) {
+            if reap.disk_full() {
+                return Err(Error::NoSpace);
+            }
+            self.shared.reap_full.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
     /// `Failed` or `Closed`, whichever the lifecycle says (`Closed` while it still reads `Open`).
     fn refusal(&self) -> Error {
         match self.shared.check_open() {
@@ -338,6 +363,8 @@ impl Inner {
         self.writer.send(WriterMsg::Stop);
         // A writer waiting for a spare looks at the state again.
         self.writer.wake();
+        // The reaper exits at its next look.
+        self.shared.reaper_kick.kick();
     }
 }
 

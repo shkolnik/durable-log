@@ -1113,7 +1113,7 @@ Behavior (spec 9, 6.1):
 - `Checkpoint`, `GenerationStart` and `Reaped` carry `reaped_through`, `next_reap_id` and the clock reading.
 - Reads skip a `ReapRef` whose expiry `<= now_wall` or whose segment id `<= reaped_through`.
 
-- [ ] **Tests first:** `reapable_round_trip_until_expiry`; `body_synced_before_ref` (300 seeds of power loss: a
+- [x] **Tests first:** `reapable_round_trip_until_expiry`; `body_synced_before_ref` (300 seeds of power loss: a
   surviving `ReapRef` always has its body); `expired_hidden_within_ttl`; `segment_unlinked_after_bound`;
   `reaped_marker_synced_before_unlink` (hold `reaper.after_marker`, then `power_loss`: the `Reaped` frame is on disk
   and every reap file still exists); `pending_dedicated_segment_not_reaped` (hold `preparer.after_fill` on a
@@ -1127,7 +1127,11 @@ Behavior (spec 9, 6.1):
   several reaper passes, kill, reopen: expired records stay hidden); `clock_forward_jump_corrected_keeps_expiring`;
   `failed_journal_stops_reaping_and_reopen_reaps`; `secret_bytes_gone_from_all_files_after_reap` (requirement 31: the
   marker is in exactly one file before the bound and in no file's `read_disk` bytes after it).
-- [ ] FAIL, implement, PASS. Commit `Reapable records and the reaper`.
+- [x] FAIL, implement, PASS. Commit `Reapable records and the reaper`.
+- As built (spec 19, gate 5 unit A): N is the highest *activated* expired id, so an idle spare is not reaped on
+  every pass; reap ids are activated in order. With that, a dedicated segment in preparation always has an id above
+  N, so `pending_dedicated_segment_not_reaped` holds a standard spare's id across an ENOSPC retry below an expired
+  dedicated segment instead. `request_sized` hands back a `Dedicated` guard whose drop deletes the file.
 
 ### Unit B (after A): reap rules in recovery
 

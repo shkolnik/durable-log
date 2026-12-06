@@ -100,9 +100,9 @@ impl Fx {
         scan_main(&*self.sim.disk_snapshot(), dir()).unwrap()
     }
 
-    /// Waits until the sync and preparer threads are both parked on the clock.
+    /// Waits until the sync, preparer and reaper threads are all parked on the clock.
     fn wait_parked(&self) {
-        wait_for("the sync and preparer threads to park", || self.clock.sleepers() == 2);
+        wait_for("the sync, preparer and reaper threads to park", || self.clock.sleepers() == 3);
     }
 
     /// Closes, then waits for every journal thread to exit.
@@ -614,18 +614,21 @@ fn wait_durable_checks_the_position() {
 }
 
 #[test]
-fn reapable_is_refused_until_gate_5() {
+fn reapable_needs_a_ttl() {
     let fx = open(20, Options::default());
     assert!(matches!(fx.block(fx.journal.append(vec![1], Class::Reapable)), Err(Error::NoReapTtl)));
+    // Nothing was written for it, and the next record takes seq 1.
+    assert_eq!(fx.append(vec![2]).unwrap(), g1(1));
     fx.close().unwrap();
     let mut options = Options::default();
     options.reap_ttl = Some(Duration::from_secs(60));
     let (env, _sim, _clock) = TestEnv::sim(20);
     let j = Journal::open_with(DIR, options, &env).unwrap();
-    let r = rt().block_on(j.append(vec![1], Class::Reapable));
-    assert!(matches!(&r, Err(Error::UnsupportedFormat { detail, .. }) if detail.contains("gate 5")), "{r:?}");
-    // Nothing was written for it, and the next record takes seq 1.
-    assert_eq!(rt().block_on(j.append(vec![2], Class::Durable)).unwrap(), g1(1));
+    let r = rt().block_on(j.append(vec![1], Class::Reapable)).unwrap();
+    let d = rt().block_on(j.append(vec![2], Class::Durable)).unwrap();
+    assert!(r < d);
+    let read = j.read(durable_log::Start::After(r), durable_log::Limits::default()).unwrap();
+    assert_eq!(read.records.iter().map(|x| x.position).collect::<Vec<_>>(), vec![d]);
     rt().block_on(j.close()).unwrap();
     env.threads.wait_all_exited();
 }
