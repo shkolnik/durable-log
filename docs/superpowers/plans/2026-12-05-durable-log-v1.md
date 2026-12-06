@@ -964,6 +964,7 @@ names different bytes.
 | Skip the generations rewrite at open | `generations_failed_sync_then_reopen` |
 | Write the `Checkpoint` before its sync (in `sync.rs`) | `power_loss_witness` |
 | Zero only the chunks after E that read non-zero (review M1) | `failed_tail_zeroing_sync_then_power_loss_opens` |
+| Step 7 rewrites a predecessor only to its last frame | `failed_zeroing_sync_in_predecessor_then_power_loss_opens` |
 | Want exactly the header's generation at a boundary (review M2) | `generation_start_lost_after_spare_activation` |
 | Leave the step 5 scan's generation out of the maximum | `generation_seen_only_after_e_is_not_reused` |
 | Remove any non-activated segment in an unfinished create | `unfinished_create_never_removes_unknown_segments` |

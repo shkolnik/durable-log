@@ -327,7 +327,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
         if end.is_some() {
-            recovery_sync(env, dir, &segs, &cert, e_at, &walk.seg_ends)?;
+            recovery_sync(env, dir, &segs, &cert, e_at)?;
         }
         if let Err(e) = hit(&env.failpoints, "recovery.after_sync") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
@@ -467,8 +467,6 @@ struct Walk {
     refs: Vec<(FrameAt, ReapRef)>,
     /// `(generation, first seq)` of every `GenerationStart` met.
     gs_seen: Vec<(u64, u64)>,
-    /// Where the frames of each walked segment end.
-    seg_ends: Vec<(u64, u64)>,
     counts: BTreeMap<u64, Counts>,
 }
 
@@ -491,7 +489,6 @@ impl Walk {
             max_gen: 0,
             refs: Vec::new(),
             gs_seen: Vec::new(),
-            seg_ends: Vec::new(),
             counts: BTreeMap::new(),
         }
     }
@@ -512,7 +509,6 @@ impl Walk {
                 SegEnd::Clean(off) => (off, true),
                 SegEnd::Stop(off) => (off, false),
             };
-            self.seg_ends.push((id, off));
             if clean && let Some(next) = segs.get(&(id + 1)) {
                 // Zeros continue the prefix only if the next segment starts with the next seq (spec 8.4) and the
                 // rest of this one is zero.
@@ -744,21 +740,15 @@ fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Resul
 }
 
 /// Step 7: rewrite every byte range accepted above the certified position (frames, and the headers of segments in
-/// that range), then sync each main segment from the certified one to E's, and both directories. After a kill the
-/// dead process's pages may still be dirty; after a failed sync they may be clean but missing on disk. Only the
-/// rewrite makes the latter dirty again.
-fn recovery_sync(
-    env: &Env,
-    dir: &Path,
-    segs: &BTreeMap<u64, Seg>,
-    cert: &CheckpointState,
-    e: FrameAt,
-    seg_ends: &[(u64, u64)],
-) -> Result<()> {
+/// that range; a segment before E's is rewritten to its end, zeros included), then sync each main segment from the
+/// certified one to E's, and both directories. After a kill the dead process's pages may still be dirty; after a
+/// failed sync they may be clean but missing on disk. Only the rewrite makes the latter dirty again. The zeros after
+/// a predecessor's last frame can be such pages: an earlier open zeroed a torn frame there and its sync failed, so
+/// this open's walk read zeros and went on to the next segment (gate 3 re-review).
+fn recovery_sync(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, cert: &CheckpointState, e: FrameAt) -> Result<()> {
     let storage = &*env.storage;
     for seg in segs.values().filter(|s| s.id >= cert.segment_id && s.id <= e.segment_id) {
-        let end = seg_ends.iter().find(|(id, _)| *id == seg.id).map_or(HEADER_LEN, |(_, end)| *end);
-        let end = if seg.id == e.segment_id { e.end_offset } else { end };
+        let end = if seg.id == e.segment_id { e.end_offset } else { seg.size };
         let from = if seg.id == cert.segment_id { cert.end_offset.min(end) } else { 0 };
         if seg.id != cert.segment_id {
             rewrite(seg, 0, HEADER_LEN)?;

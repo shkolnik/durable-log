@@ -329,7 +329,8 @@ Open reads the frames written since the last certified position, so its time is 
 the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of appends), not to history
 (requirement 13). It also reads every main segment's 64-byte header to build the catalog: 3,200 small reads for
 100 GiB of history. Step 6 also writes zeros over the rest of E's segment on every open, so each open writes and
-syncs up to one segment (32 MiB by default; less the further E lies into its segment).
+syncs up to one segment (32 MiB by default; less the further E lies into its segment). Step 7 rewrites any segment
+before E's in the range to its end, so when E has crossed into a later segment an open writes up to one more.
 
 1. Take `LOCK` with `try_lock` (fail `Locked` at once) before reading or changing anything. Keep the handle until
    the journal is fully shut down.
@@ -375,10 +376,10 @@ syncs up to one segment (32 MiB by default; less the further E lies into its seg
    survives an open. After this, every byte after the last frame of every segment is zero again (section 5.2), and
    no stale frame survives anywhere.
 7. Recovery sync: rewrite in place every byte range recovery accepted above the certified position (frames, main and
-   reap segment headers in that range, and the reap body frames those `ReapRef`s point to), then `fdatasync` every
-   main segment from
-   the one holding the certified position to the one holding E, every reap segment referenced in that range, and
-   both directories. Two cases need this. After a process kill, the dead process's writes may still be dirty in the
+   reap segment headers in that range, and the reap body frames those `ReapRef`s point to; a main segment before
+   E's is rewritten to its end, zeros included), then `fdatasync` every main segment from the one holding the
+   certified position to the one holding E, every reap segment referenced in that range, and both directories. Two cases
+   need this. After a process kill, the dead process's writes may still be dirty in the
    page cache, and nothing else will ever sync them. After a failed `fdatasync` (section 7), the pages may be clean in
    the cache but missing on disk, and only a rewrite makes them dirty again. Without this step the new generation
    would certify on top of data that is not on disk. The rewrite is bounded by the unsynced data at the crash.
@@ -741,6 +742,11 @@ trigger, final pass) certifies; a kick after an internal frame only syncs (5.4, 
 zeros failed, the next open read zeros in the cache, skipped them, and certified a new generation on top of a stale
 tail still on disk; a power loss then made the journal refuse to open. Step 6 now writes zeros over the rest of E's
 segment on every open, at a cost of up to one segment write per open (8, 8.6).
+
+**Gate 3 re-review (2026-12-06).** The M1 fix covered E's segment only. When the torn frame was the last one in
+the segment before E's, the failed open zeroed it in the cache, the next open read zeros there and walked on into
+the next segment, and step 7 rewrote the predecessor only up to its last frame. The zeros never reached disk and a
+later power loss brought the torn frame back. Step 7 now rewrites a segment before E's to its end (8.7).
 
 **Gate 3 review M2 (2026-12-06).** An open can crash after a new spare's activation (generation G) reaches disk but
 before its `GenerationStart` does; the next open resumes that segment and writes `GenerationStart` G + 1 there. A

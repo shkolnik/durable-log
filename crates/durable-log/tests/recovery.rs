@@ -1130,3 +1130,45 @@ fn generation_start_in_new_spare_crash_sweep() {
         assert!(n > 10, "power loss {power_loss}: the reopen finished after only {n} storage calls");
     }
 }
+
+/// Gate 3 re-review: the torn frame is the last one in the segment before E's. Open 1 zeroes it in the cache and
+/// its sync fails. Open 2 reads zeros there, so its walk continues into the next segment and E moves there. Step 7
+/// must still write the predecessor's zeros to disk; otherwise a later power loss brings the torn frame back and the
+/// next open reads a `Checkpoint` in the next segment as lost certified data (`Corrupt`).
+#[test]
+fn failed_zeroing_sync_in_predecessor_then_power_loss_opens() {
+    for seed in 0..20u64 {
+        let mut fx = create(977 + seed, small_segments());
+        fx.append(vec![7u8; 480 * KIB]);
+        fx.append(vec![8u8; 480 * KIB]);
+        fx.append_durable(vec![3u8; 60_000]);
+        wait_for("checkpoint", || {
+            fx.frames().iter().filter(|f| f.segment == 1 && f.kind == ScannedKind::Checkpoint).count() >= 1
+        });
+        fx.append(vec![4u8; 100 * KIB]);
+        fx.kill();
+        let frames = fx.frames();
+        let c = frames.iter().rfind(|f| f.segment == 1).unwrap();
+        assert_eq!(c.kind, ScannedKind::Checkpoint, "segment 1 must end with the barrier's Checkpoint");
+        let c_off = c.offset;
+        assert!(frames.iter().any(|f| f.segment == 2 && f.kind == ScannedKind::Record));
+        // The disk after the power loss: everything is there except the last 8 bytes of that Checkpoint.
+        let h = fx.sim.open(&seg_path(1), durable_log::OpenMode::ReadWrite).unwrap();
+        h.write_all_at(&[0u8; 8], c_off + 80).unwrap();
+        h.sync_data().unwrap();
+        let h2 = fx.sim.open(&seg_path(2), durable_log::OpenMode::ReadWrite).unwrap();
+        h2.sync_data().unwrap();
+        drop((h, h2));
+        fx.sim.fail_next(SimOp::SyncData, "00000000000000000001.seg", std::io::ErrorKind::Other);
+        let res = fx.reopen(small_segments());
+        assert!(matches!(res, Err(Error::Io { .. })), "{:?}", res.err());
+        fx.journal = None;
+        fx.wait_threads();
+        fx.reopen(small_segments()).unwrap();
+        let q = fx.append_durable(record(1, 1));
+        fx.power_loss(seed);
+        fx.reopen(small_segments()).unwrap_or_else(|e| panic!("seed {seed}: reopen after power loss: {e}"));
+        assert!(fx.records().contains_key(&q), "seed {seed}: barrier record lost");
+        fx.close().unwrap();
+    }
+}
