@@ -465,7 +465,9 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   otherwise it is `Corrupt`, never a short or empty batch.
 - API: `read(start, limits) -> Batch { records, next }`, where `start` is `Start::Beginning`, `Start::At(Position)`
   or `Start::After(Position)`, `limits` caps records and bytes, and `next` is the cursor to continue from (it
-  advances past skipped gaps, so a reader always makes progress). `latest()` returns the last visible record.
+  advances past skipped gaps, so a reader always makes progress). `latest()` returns the last visible record a read
+  would return: it skips expired and reaped records like any read, and is `None` only when no visible record is left
+  (section 19, gate 5 unit C).
 - Followers: `follow(start)` returns a `Follower` whose `next_batch().await` returns the next records, waiting on the
   visible-state watch when caught up. A watch keeps only the newest value, so a slow follower never misses a wake-up;
   it reads more next time (requirement 4). The file reads behind `next_batch` run under `tokio::task::spawn_blocking`
@@ -785,3 +787,13 @@ At a segment boundary the walk now accepts a `GenerationStart` at least as high 
 - The inspector reports a reap segment covered by `reaped_through` that still exists as state `reaped`, not as a
   problem: a crash between the `Reaped` frame and the unlink leaves it legally.
 - Recovery does not check a `ReapRef`'s expiry against its segment's `expires-at`; the append path enforces it.
+
+**Gate 5 unit C (2026-12-06).** Settled while testing reads at gaps (10, 11):
+- `latest()` returned `None` when the last visible record was an expired reapable one, though earlier records were
+  readable. It now returns the last record a read would return. When the newest records are skipped, it walks back
+  one main segment at a time from the end, each segment whole, so its cost grows with that run of skipped records.
+  `None` means no visible record is left to read.
+- A start at an expired or reaped position, `At` or `After`, skips it like any other; only a lost or never-issued
+  position is an error. Skipped records do not count toward `max_records` or `max_bytes`, so one batch passes a
+  whole run of them, however long. A batch of only skipped records is empty and moves `next` past the run; a
+  follower then waits on the watch instead of reading again.
