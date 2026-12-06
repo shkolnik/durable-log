@@ -108,23 +108,25 @@ impl Follower {
     }
 
     /// Waits until the visible state changes after this follower's last read. No I/O. `Ok(true)`: there may be new
-    /// records (or the journal stopped; the next read tells). `Ok(false)`: the journal is closed or dropped, and
-    /// nothing was published since the last read. `Err(Failed)`: the journal failed, and nothing was published since
-    /// the last read; records already visible stay readable.
+    /// records (or the journal stopped; the next read tells). `Ok(false)`: every handle was dropped, or the journal
+    /// is closed and nothing was published since the last read. `Err(Failed)`: the journal failed, and nothing was
+    /// published since the last read; records already visible stay readable.
     ///
     /// With the default `tokio-rt` feature off, pair it with [`Follower::read_batch`].
     pub async fn changed(&mut self) -> Result<bool> {
-        match self.rx.has_changed() {
-            Ok(true) => return Ok(true),
-            Err(_) => return Ok(false),
-            Ok(false) => {}
-        }
         let end = {
-            // Checked before the wait: `Closed` and `Failed` are set before the watch is nudged, so a change after
-            // this check still wakes the wait. Nothing strong is held across it.
+            // With every handle dropped this follower cannot read, so that is the end, even if the journal's
+            // threads, which outlive the handles, published since.
             let Some(inner) = self.inner.upgrade() else {
                 return Ok(false);
             };
+            match self.rx.has_changed() {
+                Ok(true) => return Ok(true),
+                Err(_) => return Ok(false),
+                Ok(false) => {}
+            }
+            // Checked before the wait: `Closed` and `Failed` are set before the watch is nudged, so a change after
+            // this check still wakes the wait. Nothing strong is held across it.
             crate::failpoint::hit(&inner.env.failpoints, "follow.before_end_check")
                 .map_err(|source| Error::Io { path: inner.dir.clone(), source })?;
             end_of(&inner)

@@ -272,6 +272,32 @@ fn follower_does_not_keep_journal_alive() {
 }
 
 #[test]
+fn changed_is_false_once_every_handle_is_dropped() {
+    // The journal's threads can outlive its last handle, and a record they publish then changes the watch. A
+    // follower cannot read once the handles are gone, so `changed` still reports the end.
+    let fx = open(14);
+    fx.append_many(14, 2);
+    let mut idle = fx.journal.follow(Start::After(fx.journal.latest().unwrap().unwrap().position));
+    let mut follower = fx.journal.follow(Start::Beginning);
+    // The writer parks after it publishes the next record and before it replies.
+    fx.env.failpoints.set("writer.before_reply", FailAction::Hold, 0);
+    let j = fx.journal.clone();
+    let pending = fx.rt.spawn(async move { j.append(b"published".to_vec(), Class::Durable).await });
+    wait_held(&fx.env, "writer.before_reply");
+    // Drop every handle: the parked append's (by cancelling it) and the test's.
+    pending.abort();
+    assert!(fx.block(pending).unwrap_err().is_cancelled());
+    let Fx { env, rt, journal, .. } = fx;
+    drop(journal);
+    let changed = rt.block_on(async { tokio::time::timeout(HANG, idle.changed()).await.expect("hung") });
+    assert!(matches!(changed, Ok(false)), "{changed:?}");
+    let end = rt.block_on(async { tokio::time::timeout(HANG, follower.next_batch()).await.expect("hung") });
+    assert!(matches!(end, Ok(None)), "{end:?}");
+    env.failpoints.release("writer.before_reply");
+    bounded(move || env.threads.wait_all_exited());
+}
+
+#[test]
 fn follower_does_not_block_close() {
     let fx = open(7);
     let want = fx.append_many(7, 20);

@@ -1038,7 +1038,8 @@ or drop.
   `follower_does_not_keep_journal_alive`; `follower_does_not_block_close`. Review fixes:
   `record_published_before_close_is_returned` and `record_published_before_failure_is_returned` (hold
   `follow.before_end_check`; append, then close or fail; release: the record comes before the end);
-  `batch_published_after_failure_comes_on_a_later_call`.
+  `batch_published_after_failure_comes_on_a_later_call`; `changed_is_false_once_every_handle_is_dropped` (hold
+  `writer.before_reply` after a publish, drop every handle: `changed` is `Ok(false)`).
 - [ ] FAIL, implement, PASS. Commit `Followers`.
 
 ### Gate 4 teeth
@@ -1051,6 +1052,7 @@ or drop.
 | Handle cache never evicts | `handle_cache_is_bounded` |
 | `changed` ends on `Closed` without checking the watch again | `record_published_before_close_is_returned` |
 | `changed` ends on `Failed` without checking the watch again | `record_published_before_failure_is_returned` |
+| `changed` checks the watch before it sees every handle is gone | `changed_is_false_once_every_handle_is_dropped` |
 | A sync pass keeps its file handles until it returns | `handle_cache_is_bounded` (fails 215 of 960 loaded runs) |
 | A walk notes every record frame | `walk_notes_stay_within_the_index_spacing` |
 | A walk from an entry starts or extends an index list past a gap | `index_lists_have_no_holes` |
@@ -1263,7 +1265,10 @@ Gate 2 final review (2026-12-06), left open on purpose:
 
 Gate 4 review fixes (2026-12-06): `Follower::changed` reads the lifecycle, then checks the watch again, so a record
 published just before close or failure is returned before the end (new failure point `follow.before_end_check`);
-`Follower` documents how it ends and that read errors repeat at the same cursor. A sync pass drops its file handles
+`Follower` documents how it ends and that read errors repeat at the same cursor. The long run found
+`follower_does_not_keep_journal_alive` flaky (36 of 960 loaded runs, from before these fixes): a thread's captured
+state outlives its exit report, so the watch's sender could still be alive and changed. `changed` now returns
+`Ok(false)` first when every handle is gone. A sync pass drops its file handles
 before it publishes, so `handle_cache_is_bounded` reads a settled baseline. A walk keeps index notes at the index
 spacing; index lists start only from the segment start and grow only without gaps; a walk that reaches the visible
 end must have passed the last visible record. The new tests are in the gate 4 test lists and teeth table.
