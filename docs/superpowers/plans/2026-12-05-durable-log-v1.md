@@ -855,7 +855,8 @@ pub struct SegmentReport { pub path: PathBuf, pub kind: &'static str, pub id: u6
 Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recovery.after_validate`,
 `recovery.after_repair`, `recovery.after_sync`. Choices pinned here:
 - Unfinished create: only a journal dir with no `generations` file and no activated segment is an unfinished
-  create: remove what is there (a `generations.tmp`, spares) and initialize it fresh. A short `generations` cannot
+  create: remove what is there (a `generations.tmp`, valid spares, temp files) and initialize it fresh; any other
+  segment file there is `Corrupt` and nothing is removed. A short `generations` cannot
   come from a crash (it is created by temp file and rename), so it is `Corrupt`. A `generations.tmp` beside a valid
   `generations` is simply removed.
 - Step 2: `Generations::load` then `rewrite`; every header salt must match.
@@ -864,8 +865,8 @@ Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recover
 - Step 5 corruption scan: every 8-byte offset after E in E's segment and in every later segment, whatever its
   header; a head with valid magic and kind `Checkpoint`, a passing `check_frame`, and a certified position above E's
   position -> `Corrupt`.
-- Step 6: zero the non-zero 64 KiB chunks after E in E's segment, `sync_data`; remove every later main segment
-  (spares included) from the highest id down; `sync_dir(main/)`.
+- Step 6: write zeros over every byte after E in E's segment, whatever the cache shows, `sync_data`; remove every
+  later main segment (spares included) from the highest id down; `sync_dir(main/)`.
 - Step 7: rewrite (read, then `write_all_at` the same bytes) every accepted range above the certified offset and the
   headers in that range; `sync_data` each file; `sync_dir` both directories.
 - Step 9 (5.5): generation = max(table, highest seen) + 1; `append` the entry; write `GenerationStart`; `sync_data`;
@@ -962,6 +963,12 @@ names different bytes.
 | Reuse the table's generation | `generation_never_reused` |
 | Skip the generations rewrite at open | `generations_failed_sync_then_reopen` |
 | Write the `Checkpoint` before its sync (in `sync.rs`) | `power_loss_witness` |
+| Zero only the chunks after E that read non-zero (review M1) | `failed_tail_zeroing_sync_then_power_loss_opens` |
+| Step 7 rewrites a predecessor only to its last frame | `failed_zeroing_sync_in_predecessor_then_power_loss_opens` |
+| Want exactly the header's generation at a boundary (review M2) | `generation_start_lost_after_spare_activation` |
+| Leave the step 5 scan's generation out of the maximum | `generation_seen_only_after_e_is_not_reused` |
+| Remove any non-activated segment in an unfinished create | `unfinished_create_never_removes_unknown_segments` |
+| Take the lock before the foreign-directory check | `foreign_directory_gets_no_lock_file` |
 
 Long-run: `DLOG_SEEDS=20000 cargo test --release -p durable-log --features fault-injection --test crash_sim` and
 `cargo test --release -p durable-log --features fault-injection --test crash_process`.
@@ -1262,6 +1269,14 @@ Gate 2 final review (2026-12-06), left open on purpose:
   guard for that row is `internal_frame_kick_only_syncs`.
 - In the writer, one request sits on the stack between `pop_front` and `done.push_back`; a panic in `encode_main`
   there (allocation only) drops its sender before `Drop` fails the journal.
+
+Gate 3 review fixes (2026-12-06): step 6 writes zeros over the rest of E's segment on every open, not only over
+chunks that read non-zero (M1; spec 8.6); at a segment boundary the walk accepts a `GenerationStart` at least as
+high as the header's generation (M2; spec 8.4); new failure point `open.after_activate`; `crash_sim` calibration
+no longer asserts a timing-dependent call count (M3), prints how many phases crashed mid-workload, and replays
+crash points with `DLOG_CRASH_AT`; new `crash_during_reopen_witness`; an unfinished create removes only valid
+spares and temp files; a foreign directory is refused before `LOCK` is created; the inspector reports what it can
+without a usable `generations` file. The new guard tests are in the gate 3 teeth table.
 
 Gate 4 review fixes (2026-12-06): `Follower::changed` reads the lifecycle, then checks the watch again, so a record
 published just before close or failure is returned before the end (new failure point `follow.before_end_check`);

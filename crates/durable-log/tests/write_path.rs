@@ -543,8 +543,9 @@ fn concurrent_close(seed: u64, cancel_first: bool) {
     let disk = scan_main(&*sim.disk_snapshot(), dir()).unwrap();
     assert_eq!(records(&disk).last().unwrap().seq, seq(p));
     assert_eq!(certified(disk.last().unwrap()), (1, seq(p)));
-    let again = Journal::open_with(DIR, Options::default(), &env);
-    assert!(matches!(again, Err(Error::UnsupportedFormat { .. })), "{:?}", again.err());
+    // The lock is free: the journal reopens.
+    let again = Journal::open_with(DIR, Options::default(), &env).unwrap();
+    rt.block_on(again.close()).unwrap();
 }
 
 #[test]
@@ -572,8 +573,8 @@ fn drop_without_close_does_not_block() {
     let disk = scan_main(&*sim.disk_snapshot(), dir()).unwrap();
     assert_eq!(certified(disk.last().unwrap()), (1, seq(p)));
     // And they released the lock.
-    let again = Journal::open_with(DIR, Options::default(), &env);
-    assert!(matches!(again, Err(Error::UnsupportedFormat { .. })), "{:?}", again.err());
+    let again = Journal::open_with(DIR, Options::default(), &env).unwrap();
+    rt.block_on(again.close()).unwrap();
 }
 
 #[test]
@@ -582,15 +583,6 @@ fn second_open_is_locked() {
     let second = Journal::open_with(DIR, Options::default(), &fx.env);
     assert!(matches!(second, Err(Error::Locked)), "{:?}", second.err());
     fx.close().unwrap();
-}
-
-#[test]
-fn existing_journal_is_unsupported_until_gate_3() {
-    let fx = open(17, Options::default());
-    let env = fx.env.clone();
-    fx.close().unwrap();
-    let again = Journal::open_with(DIR, Options::default(), &env);
-    assert!(matches!(&again, Err(Error::UnsupportedFormat { detail, .. }) if detail.contains("gate 3")));
 }
 
 #[test]

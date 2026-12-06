@@ -328,7 +328,9 @@ When `Failed` is set:
 Open reads the frames written since the last certified position, so its time is proportional to the data unsynced at
 the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of appends), not to history
 (requirement 13). It also reads every main segment's 64-byte header to build the catalog: 3,200 small reads for
-100 GiB of history.
+100 GiB of history. Step 6 also writes zeros over the rest of E's segment on every open, so each open writes and
+syncs up to one segment (32 MiB by default; less the further E lies into its segment). Step 7 rewrites any segment
+before E's in the range to its end, so when E has crossed into a later segment an open writes up to one more.
 
 1. Take `LOCK` with `try_lock` (fail `Locked` at once) before reading or changing anything. Keep the handle until
    the journal is fully shut down.
@@ -344,7 +346,8 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
 4. Walk frames forward from the start of the segment holding that certified position, through the later activated
    segments. Frame lengths are bounded by the bytes left in the segment, not by the current `max_record` (the option
    may have shrunk since). A frame continues the valid prefix only if its CRC is valid, its generation equals the
-   current one (a `GenerationStart` raises it, and must be strictly higher), and, for `Record` and `ReapRef`, its seq
+   current one (a `GenerationStart` raises it, and must be strictly higher; one that opens a segment must also be at
+   least the generation in that segment's header), and, for `Record` and `ReapRef`, its seq
    is the previous seq + 1. Frames without a seq (`Checkpoint`, `Reaped`, `GenerationStart`) carry seq 0 and do not
    take part in the seq rule. Every `Checkpoint` and `GenerationStart` met raises the certified position,
    `next_reap_id` and the clock reading; every `Checkpoint`, `GenerationStart` and `Reaped` raises `reaped_through`.
@@ -363,17 +366,20 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
      are `Corrupt` at or below the certified position; above it they end the prefix.
    Apart from the table rewrite of step 2, nothing is changed before this step completes. Inspect mode skips the
    rewrite.
-6. Repair (skipped by the inspector): in E's segment, zero every 64 KiB chunk after E that holds a non-zero byte
-   (usually only the few chunks the lost tail touched), and fsync it. Unlink every later main segment, spares
+6. Repair (skipped by the inspector): in E's segment, write zeros over every byte after E, whatever the page cache
+   shows, and fsync it. Zeros in the cache prove nothing: after a failed fsync of an earlier open's zeros (section
+   7) the cache reads zeros that are not on disk, and a power loss would bring the stale tail back under certified
+   records of a later generation. The inspector only reports non-zero bytes there as a torn tail. Unlink every later
+   main segment, spares
    included, highest id first, then fsync `main/`; the preparer makes new spares. A spare's header says nothing about
    its body (an activated segment whose header page was lost reads as a spare but holds stale frames), so no spare
    survives an open. After this, every byte after the last frame of every segment is zero again (section 5.2), and
    no stale frame survives anywhere.
 7. Recovery sync: rewrite in place every byte range recovery accepted above the certified position (frames, main and
-   reap segment headers in that range, and the reap body frames those `ReapRef`s point to), then `fdatasync` every
-   main segment from
-   the one holding the certified position to the one holding E, every reap segment referenced in that range, and
-   both directories. Two cases need this. After a process kill, the dead process's writes may still be dirty in the
+   reap segment headers in that range, and the reap body frames those `ReapRef`s point to; a main segment before
+   E's is rewritten to its end, zeros included), then `fdatasync` every main segment from the one holding the
+   certified position to the one holding E, every reap segment referenced in that range, and both directories. Two cases
+   need this. After a process kill, the dead process's writes may still be dirty in the
    page cache, and nothing else will ever sync them. After a failed `fdatasync` (section 7), the pages may be clean in
    the cache but missing on disk, and only a rewrite makes them dirty again. Without this step the new generation
    would certify on top of data that is not on disk. The rewrite is bounded by the unsynced data at the crash.
@@ -566,7 +572,9 @@ lines); `serde` optional. File locking, positional I/O and `fdatasync` come from
 
 `inspect(dir)` takes no lock, opens files read-only, and reports per segment: header, frames, certified position,
 generations, reap references, leftover frames and every problem with segment, byte offset and position. It never
-prints payload bytes and never writes. It is used by tests and shipped as an example binary (`examples/inspect.rs`).
+prints payload bytes and never writes. If the `generations` file is damaged or missing, it reports that, takes the
+salt from the segment headers and reports the rest (open refuses such a journal). It is used by tests and shipped
+as an example binary (`examples/inspect.rs`).
 
 ## 15. Open questions for the owner
 
@@ -729,3 +737,18 @@ write, so it waits for the next open (section 7).
 **Gate 2 review M1 (2026-12-05).** Every sync woken by the writer's kick after a `Checkpoint` asked for another
 `Checkpoint` while appends kept coming, so syncs ran back to back. Now only a certify reason (tick, barrier, size
 trigger, final pass) certifies; a kick after an internal frame only syncs (5.4, 6.4).
+
+**Gate 3 review M1 (2026-12-06).** Step 6 zeroed only the chunks after E that read non-zero. If the sync of those
+zeros failed, the next open read zeros in the cache, skipped them, and certified a new generation on top of a stale
+tail still on disk; a power loss then made the journal refuse to open. Step 6 now writes zeros over the rest of E's
+segment on every open, at a cost of up to one segment write per open (8, 8.6).
+
+**Gate 3 re-review (2026-12-06).** The M1 fix covered E's segment only. When the torn frame was the last one in
+the segment before E's, the failed open zeroed it in the cache, the next open read zeros there and walked on into
+the next segment, and step 7 rewrote the predecessor only up to its last frame. The zeros never reached disk and a
+later power loss brought the torn frame back. Step 7 now rewrites a segment before E's to its end (8.7).
+
+**Gate 3 review M2 (2026-12-06).** An open can crash after a new spare's activation (generation G) reaches disk but
+before its `GenerationStart` does; the next open resumes that segment and writes `GenerationStart` G + 1 there. A
+walk entering that segment from its predecessor wanted exactly G and stopped, so the inspector reported `Corrupt`.
+At a segment boundary the walk now accepts a `GenerationStart` at least as high as the header's generation (8.4).

@@ -1,1 +1,802 @@
-//! Filled in by a later gate; see the implementation plan.
+//! Recovery (spec 8, steps 2-7; step 1 is the caller's lock, step 9 is in `open.rs`). The reap parts of steps 5, 7
+//! and 8 arrive in gate 5.
+//!
+//! In `Mode::Repair` nothing changes before step 6 except the table rewrite of step 2. In `Mode::Inspect` nothing
+//! changes at all, and every problem is collected instead of returned.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::env::Env;
+use crate::error::{CorruptDetail, Error, Result};
+use crate::failpoint::hit;
+use crate::format::frame::{
+    CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload, frame_len,
+    parse_head,
+};
+use crate::format::generations::Generations;
+use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
+use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
+use crate::position::{Generation, Position};
+use crate::state::{Catalog, FrameAt, SegMeta};
+use crate::storage::{OpenMode, StorageFile};
+
+/// Reads go through a window of this size, so reopening reads each segment in a few large reads.
+const CHUNK: usize = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    Repair,
+    Inspect,
+}
+
+/// What recovery found (and, in `Repair` mode, made durable).
+pub(crate) struct Recovered {
+    pub salt: u64,
+    pub generations: Generations,
+    /// Main segments 1 ..= E's segment, as readers see them.
+    pub catalog: Catalog,
+    /// The highest certified state found: position and frame end, plus the maxima of `reaped_through`,
+    /// `next_reap_id` and the clock reading.
+    pub certified: CheckpointState,
+    /// The last record in the valid prefix.
+    pub last: Option<Position>,
+    /// E, the end of the valid prefix. `{0, 0}` when no segment survives.
+    pub end: FrameAt,
+    pub next_main_id: u64,
+    /// `ReapRef`s accepted above the certified position (checked in gate 5).
+    pub reap_refs: Vec<ReapRef>,
+    /// Inspect mode only.
+    pub problems: Vec<String>,
+    /// The seq the next record gets.
+    pub next_seq: u64,
+    /// The highest generation in any frame or segment header read (spec 5.5).
+    pub max_generation: u64,
+    /// Inspect mode only: one entry per segment file.
+    pub segments: Vec<SegInfo>,
+}
+
+/// One segment as the inspector reports it.
+pub(crate) struct SegInfo {
+    pub path: PathBuf,
+    pub kind: SegmentKind,
+    pub id: u64,
+    pub state: &'static str,
+    pub frames: u64,
+    pub first: Option<Position>,
+    pub last: Option<Position>,
+}
+
+/// A main segment's header as read in step 3.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Head {
+    Active(Activation),
+    Spare,
+    /// Bad CRC, all zero, too short, or a wrong kind or id. Not a legal power-loss state.
+    Damaged,
+}
+
+struct Seg {
+    id: u64,
+    path: PathBuf,
+    file: Arc<dyn StorageFile>,
+    size: u64,
+    head: Head,
+}
+
+/// A read window over one file: a few large reads instead of one per frame.
+struct Window<'a> {
+    file: &'a dyn StorageFile,
+    size: u64,
+    start: u64,
+    buf: Vec<u8>,
+}
+
+impl<'a> Window<'a> {
+    fn new(file: &'a dyn StorageFile, size: u64) -> Window<'a> {
+        Window { file, size, start: 0, buf: Vec::new() }
+    }
+
+    /// `len` bytes at `off`; the caller keeps `off + len <= size`.
+    fn get(&mut self, off: u64, len: usize) -> io::Result<&[u8]> {
+        let end = off + len as u64;
+        if off < self.start || end > self.start + self.buf.len() as u64 {
+            let want = (len.max(CHUNK) as u64).min(self.size - off) as usize;
+            self.buf.resize(want, 0);
+            self.file.read_exact_at(&mut self.buf, off)?;
+            self.start = off;
+        }
+        let at = (off - self.start) as usize;
+        Ok(&self.buf[at..at + len])
+    }
+}
+
+/// Collects problems in inspect mode; returns them as errors in repair mode.
+struct Ctx {
+    mode: Mode,
+    problems: Vec<String>,
+}
+
+impl Ctx {
+    fn corrupt(&mut self, path: &Path, offset: u64, position: Option<Position>, detail: String) -> Result<()> {
+        let d = CorruptDetail { path: path.to_path_buf(), offset, position, detail };
+        match self.mode {
+            Mode::Repair => Err(Error::Corrupt(Box::new(d))),
+            Mode::Inspect => {
+                self.problems.push(Error::Corrupt(Box::new(d)).to_string());
+                Ok(())
+            }
+        }
+    }
+
+    fn unsupported(&mut self, path: &Path, detail: String) -> Result<()> {
+        let e = Error::UnsupportedFormat { path: path.to_path_buf(), detail };
+        match self.mode {
+            Mode::Repair => Err(e),
+            Mode::Inspect => {
+                self.problems.push(e.to_string());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn io_err(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
+    move |source| Error::Io { path: path.to_path_buf(), source }
+}
+
+fn position(generation: u64, seq: u64) -> Option<Position> {
+    (generation > 0).then(|| Position::new(Generation::new(generation), seq))
+}
+
+fn cert_pos(s: &CheckpointState) -> Option<Position> {
+    position(s.certified_generation, s.certified_seq)
+}
+
+fn cert_at(s: &CheckpointState) -> FrameAt {
+    FrameAt { segment_id: s.segment_id, end_offset: s.end_offset }
+}
+
+/// Raises `cert` by a `Checkpoint` or `GenerationStart` state (spec 8.4).
+fn raise(cert: &mut CheckpointState, s: &CheckpointState) {
+    if cert_at(s) > cert_at(cert) {
+        cert.certified_generation = s.certified_generation;
+        cert.certified_seq = s.certified_seq;
+        cert.segment_id = s.segment_id;
+        cert.end_offset = s.end_offset;
+    }
+    cert.reaped_through = cert.reaped_through.max(s.reaped_through);
+    cert.next_reap_id = cert.next_reap_id.max(s.next_reap_id);
+    cert.clock_reading = cert.clock_reading.max(s.clock_reading);
+}
+
+/// "Nothing certified": position (0, 0), where segment 1's frames begin.
+fn nothing_certified() -> CheckpointState {
+    CheckpointState { segment_id: 1, end_offset: HEADER_LEN, next_reap_id: 1, ..CheckpointState::default() }
+}
+
+/// Spec 8, steps 2-7, on a journal directory whose `generations` file exists. The caller holds the lock in repair
+/// mode.
+pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
+    let storage = &*env.storage;
+    let mut ctx = Ctx { mode, problems: Vec::new() };
+    // Step 2.
+    let gen_path = dir.join(GENERATIONS);
+    let generations = match Generations::load(storage, &gen_path) {
+        Ok(g) => g,
+        // The inspector reports what it can: the segment headers give the salt, and the table is empty.
+        Err(e) if mode == Mode::Inspect => match salt_from_headers(env, &dir.join(MAIN_DIR))? {
+            Some(salt) => {
+                ctx.problems.push(format!("{} is unusable: {e}", gen_path.display()));
+                Generations { salt, entries: Vec::new(), torn_tail: false }
+            }
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
+    if mode == Mode::Repair {
+        generations.rewrite(storage, &gen_path)?;
+    } else if generations.torn_tail {
+        ctx.problems.push(format!("{}: torn last entry (overwritten at the next open)", gen_path.display()));
+    }
+    let salt = generations.salt;
+
+    // Step 3: every main header.
+    let main_dir = dir.join(MAIN_DIR);
+    let segs = read_headers(env, &main_dir, salt, mode, &mut ctx)?;
+    let mut max_generation = generations.entries.last().map_or(0, |e| e.generation);
+    for s in segs.values() {
+        if let Head::Active(a) = s.head {
+            max_generation = max_generation.max(a.generation);
+        }
+    }
+
+    // The lower bound: the opening frame of the last activated segment, stepping back past damaged ones.
+    let mut cert = nothing_certified();
+    for s in segs.values().rev() {
+        if !matches!(s.head, Head::Active(_)) {
+            continue;
+        }
+        if let Some(state) = opening_state(s, salt, &mut ctx)? {
+            raise(&mut cert, &state);
+            break;
+        }
+    }
+    let lower_bound = cert;
+
+    // Step 4: the walk. The inspector starts at segment 1, so it checks all history.
+    let start = if mode == Mode::Inspect { 1 } else { cert.segment_id };
+    let mut walk = Walk::new(salt, cert);
+    let end = match segs.get(&start) {
+        Some(s) if matches!(s.head, Head::Active(_)) => Some(walk.run(&segs, start, &mut ctx)?),
+        _ => {
+            if cert_pos(&lower_bound).is_some() || start != 1 {
+                let path = main_dir.join(segment_name(start));
+                ctx.corrupt(
+                    &path,
+                    0,
+                    cert_pos(&lower_bound),
+                    "the certified segment is missing or not activated".into(),
+                )?;
+            }
+            None
+        }
+    };
+    max_generation = max_generation.max(walk.max_gen);
+    let cert = walk.cert;
+    let last = walk.last.or_else(|| cert_pos(&cert));
+
+    // Step 5.
+    if cert_pos(&cert).is_some() {
+        // Every segment up to the certified one must exist with an activated header.
+        for id in 1..=cert.segment_id {
+            match segs.get(&id) {
+                Some(s) if matches!(s.head, Head::Active(_)) => {}
+                Some(s) => ctx.corrupt(
+                    &s.path,
+                    0,
+                    cert_pos(&cert),
+                    "damaged or spare header at or below the certified position".into(),
+                )?,
+                None => ctx.corrupt(
+                    &main_dir.join(segment_name(id)),
+                    0,
+                    cert_pos(&cert),
+                    "missing segment at or below the certified position".into(),
+                )?,
+            }
+        }
+    }
+    let e_at = end.unwrap_or(FrameAt { segment_id: 0, end_offset: 0 });
+    if end.is_some() && e_at < cert_at(&cert) {
+        let path = main_dir.join(segment_name(e_at.segment_id));
+        ctx.corrupt(
+            &path,
+            e_at.end_offset,
+            last,
+            format!(
+                "the valid prefix ends below the certified position {}",
+                cert_pos(&cert).map_or("none".into(), |p| p.to_string())
+            ),
+        )?;
+    }
+    let scan = scan_after(&segs, e_at, salt, last, &mut ctx)?;
+    max_generation = max_generation.max(scan.max_gen);
+
+    if mode == Mode::Inspect {
+        if let Some(e) = end
+            && scan.torn_tail
+        {
+            ctx.problems.push(format!(
+                "{}: torn tail after offset {} (zeroed at the next open)",
+                main_dir.join(segment_name(e.segment_id)).display(),
+                e.end_offset
+            ));
+        }
+        for (g, first) in &walk.gs_seen {
+            if !generations.entries.iter().any(|e| e.generation == *g && e.first_seq == *first) {
+                ctx.problems.push(format!("GenerationStart g{g} (first seq {first}) has no matching table entry"));
+            }
+        }
+    }
+
+    let catalog = Catalog {
+        main: segs
+            .values()
+            .filter(|s| s.id <= e_at.segment_id)
+            .filter_map(|s| match s.head {
+                Head::Active(a) => {
+                    Some(SegMeta { id: s.id, generation: a.generation, first_seq: a.first_seq, size: s.size })
+                }
+                _ => None,
+            })
+            .collect(),
+    };
+    let reap_refs = walk.refs.iter().filter(|(at, _)| *at > cert_at(&cert)).map(|(_, r)| *r).collect();
+    let segments = if mode == Mode::Inspect { seg_infos(&segs, &walk, e_at) } else { Vec::new() };
+    let next_seq = walk.next_seq.unwrap_or(1);
+
+    if mode == Mode::Repair {
+        if let Err(e) = hit(&env.failpoints, "recovery.after_validate") {
+            return Err(Error::Io { path: dir.to_path_buf(), source: e });
+        }
+        repair(env, dir, &segs, e_at)?;
+        if let Err(e) = hit(&env.failpoints, "recovery.after_repair") {
+            return Err(Error::Io { path: dir.to_path_buf(), source: e });
+        }
+        if end.is_some() {
+            recovery_sync(env, dir, &segs, &cert, e_at)?;
+        }
+        if let Err(e) = hit(&env.failpoints, "recovery.after_sync") {
+            return Err(Error::Io { path: dir.to_path_buf(), source: e });
+        }
+    }
+
+    Ok(Recovered {
+        salt,
+        generations,
+        catalog,
+        certified: cert,
+        last,
+        end: e_at,
+        next_main_id: e_at.segment_id + 1,
+        reap_refs,
+        problems: ctx.problems,
+        next_seq,
+        max_generation,
+        segments,
+    })
+}
+
+/// Inspect mode without a usable `generations` file: the salt of the lowest-id main segment whose header is valid
+/// (a header's CRC is salted with the salt it carries). `None` if there is no such segment.
+fn salt_from_headers(env: &Env, main_dir: &Path) -> Result<Option<u64>> {
+    let storage = &*env.storage;
+    if !storage.exists(main_dir).map_err(io_err(main_dir))? {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = storage
+        .list(main_dir)
+        .map_err(io_err(main_dir))?
+        .iter()
+        .filter_map(|name| match parse_segment_name(name) {
+            Some(SegName::Segment(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    for id in ids {
+        let path = main_dir.join(segment_name(id));
+        let file = storage.open(&path, OpenMode::Read).map_err(io_err(&path))?;
+        if file.len().map_err(io_err(&path))? < HEADER_LEN {
+            continue;
+        }
+        let mut b = [0u8; HEADER_LEN as usize];
+        file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
+        if let HeaderParse::Valid(h) = SegmentHeader::decode(&b) {
+            return Ok(Some(h.salt));
+        }
+    }
+    Ok(None)
+}
+
+/// Step 3: lists `main/` and reads every header. A foreign salt is `Corrupt` and an unknown version
+/// `UnsupportedFormat` wherever they are; other damage is judged against the certified position later.
+fn read_headers(env: &Env, main_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ctx) -> Result<BTreeMap<u64, Seg>> {
+    let storage = &*env.storage;
+    let open_mode = if mode == Mode::Repair { OpenMode::ReadWrite } else { OpenMode::Read };
+    let mut segs = BTreeMap::new();
+    for name in storage.list(main_dir).map_err(io_err(main_dir))? {
+        let Some(SegName::Segment(id)) = parse_segment_name(&name) else {
+            continue;
+        };
+        let path = main_dir.join(&name);
+        let file = storage.open(&path, open_mode).map_err(io_err(&path))?;
+        let size = file.len().map_err(io_err(&path))?;
+        let mut head = Head::Damaged;
+        if size >= HEADER_LEN {
+            let mut b = [0u8; HEADER_LEN as usize];
+            file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
+            match SegmentHeader::decode(&b) {
+                HeaderParse::Valid(h) if h.salt != salt => {
+                    ctx.corrupt(&path, 0, None, format!("segment header salt {:#x} is not this journal's", h.salt))?;
+                }
+                HeaderParse::Valid(h) if h.kind == SegmentKind::Main && h.id == id => {
+                    head = h.activation.map_or(Head::Spare, Head::Active);
+                }
+                HeaderParse::UnsupportedVersion(v) => ctx.unsupported(&path, format!("segment format version {v}"))?,
+                _ => {}
+            }
+        }
+        segs.insert(id, Seg { id, path, file, size, head });
+    }
+    Ok(segs)
+}
+
+/// The state in a segment's opening frame (a `Checkpoint` or `GenerationStart`), if it is valid.
+fn opening_state(s: &Seg, salt: u64, ctx: &mut Ctx) -> Result<Option<CheckpointState>> {
+    let off = HEADER_LEN;
+    if off + FRAME_HEAD as u64 > s.size {
+        return Ok(None);
+    }
+    let mut w = Window::new(&*s.file, s.size);
+    let head: [u8; FRAME_HEAD] = w.get(off, FRAME_HEAD).map_err(io_err(&s.path))?.try_into().unwrap();
+    let HeadParse::Frame { kind, codec, len, .. } = parse_head(&head, false) else {
+        return Ok(None);
+    };
+    if u64::from(len) > s.size - off - FRAME_HEAD as u64 {
+        return Ok(None);
+    }
+    let payload = w.get(off + FRAME_HEAD as u64, len as usize).map_err(io_err(&s.path))?;
+    if !check_frame(salt, &head, payload) {
+        return Ok(None);
+    }
+    if codec != 0 {
+        ctx.unsupported(&s.path, format!("frame codec {codec} at offset {off}"))?;
+        return Ok(None);
+    }
+    match decode_payload(kind, payload) {
+        Some(Payload::Checkpoint(state)) => Ok(Some(state)),
+        Some(Payload::GenerationStart(g)) => Ok(Some(g.state)),
+        Some(_) => Ok(None),
+        None => {
+            ctx.unsupported(&s.path, format!("frame kind {kind} with {len} payload bytes at offset {off}"))?;
+            Ok(None)
+        }
+    }
+}
+
+/// Per-segment counts for the inspector.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    frames: u64,
+    first: Option<Position>,
+    last: Option<Position>,
+}
+
+/// The forward walk of step 4.
+struct Walk {
+    salt: u64,
+    cert: CheckpointState,
+    cur_gen: u64,
+    next_seq: Option<u64>,
+    last: Option<Position>,
+    max_gen: u64,
+    refs: Vec<(FrameAt, ReapRef)>,
+    /// `(generation, first seq)` of every `GenerationStart` met.
+    gs_seen: Vec<(u64, u64)>,
+    counts: BTreeMap<u64, Counts>,
+}
+
+/// How a segment's frames ended.
+enum SegEnd {
+    /// Zeros, or no room for another frame head: the prefix may continue in the next segment.
+    Clean(u64),
+    /// Something that is not a valid continuing frame.
+    Stop(u64),
+}
+
+impl Walk {
+    fn new(salt: u64, cert: CheckpointState) -> Walk {
+        Walk {
+            salt,
+            cert,
+            cur_gen: 0,
+            next_seq: None,
+            last: None,
+            max_gen: 0,
+            refs: Vec::new(),
+            gs_seen: Vec::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    /// Walks from the start of segment `start` (activated) through the later activated segments. Returns E.
+    fn run(&mut self, segs: &BTreeMap<u64, Seg>, start: u64, ctx: &mut Ctx) -> Result<FrameAt> {
+        let mut id = start;
+        let Head::Active(a) = segs[&start].head else { unreachable!("the caller checked") };
+        self.cur_gen = a.generation;
+        self.next_seq = Some(a.first_seq);
+        // The start segment may open with a `GenerationStart` of its own header's generation.
+        let mut need_gs: Option<u64> = None;
+        let mut first_of_walk = true;
+        loop {
+            let seg = &segs[&id];
+            let ended = self.segment(seg, &mut need_gs, &mut first_of_walk, ctx)?;
+            let (off, clean) = match ended {
+                SegEnd::Clean(off) => (off, true),
+                SegEnd::Stop(off) => (off, false),
+            };
+            if clean && let Some(next) = segs.get(&(id + 1)) {
+                // Zeros continue the prefix only if the next segment starts with the next seq (spec 8.4) and the
+                // rest of this one is zero.
+                if let Head::Active(a) = next.head
+                    && Some(a.first_seq) == self.next_seq
+                    && a.generation >= self.cur_gen
+                    && rest_is_zero(seg, off)?
+                {
+                    if a.generation > self.cur_gen {
+                        need_gs = Some(a.generation);
+                    }
+                    id += 1;
+                    continue;
+                }
+            }
+            return Ok(FrameAt { segment_id: id, end_offset: off });
+        }
+    }
+
+    /// One segment's frames from just after its header.
+    fn segment(
+        &mut self,
+        seg: &Seg,
+        need_gs: &mut Option<u64>,
+        first_of_walk: &mut bool,
+        ctx: &mut Ctx,
+    ) -> Result<SegEnd> {
+        let mut w = Window::new(&*seg.file, seg.size);
+        let mut off = HEADER_LEN;
+        loop {
+            if off + FRAME_HEAD as u64 > seg.size {
+                return Ok(SegEnd::Clean(off));
+            }
+            let head: [u8; FRAME_HEAD] = w.get(off, FRAME_HEAD).map_err(io_err(&seg.path))?.try_into().unwrap();
+            let (kind, codec, len, generation, seq) = match parse_head(&head, false) {
+                HeadParse::Zero => return Ok(SegEnd::Clean(off)),
+                HeadParse::Invalid => return Ok(SegEnd::Stop(off)),
+                HeadParse::Frame { kind, codec, len, generation, seq } => (kind, codec, len, generation, seq),
+            };
+            // Bounded by the bytes left in the segment, not by `max_record`.
+            if u64::from(len) > seg.size - off - FRAME_HEAD as u64 {
+                return Ok(SegEnd::Stop(off));
+            }
+            let payload = w.get(off + FRAME_HEAD as u64, len as usize).map_err(io_err(&seg.path))?;
+            if !check_frame(self.salt, &head, payload) {
+                return Ok(SegEnd::Stop(off));
+            }
+            // A valid CRC with an unknown codec, kind or size is a newer format, never a torn tail.
+            if codec != 0 {
+                ctx.unsupported(&seg.path, format!("frame codec {codec} at offset {off}"))?;
+                return Ok(SegEnd::Stop(off));
+            }
+            let Some(payload) = decode_payload(kind, payload) else {
+                ctx.unsupported(&seg.path, format!("frame kind {kind} with {len} payload bytes at offset {off}"))?;
+                return Ok(SegEnd::Stop(off));
+            };
+            self.max_gen = self.max_gen.max(generation);
+            let end = off + frame_len(len as usize) as u64;
+            let at = FrameAt { segment_id: seg.id, end_offset: end };
+            // The generation and seq rules.
+            let next_seq = self.next_seq.unwrap_or(1);
+            let ok = match payload {
+                Payload::GenerationStart(g) => {
+                    let higher = g.generation > self.cur_gen || (*first_of_walk && g.generation == self.cur_gen);
+                    generation == g.generation
+                        && g.first_seq == next_seq
+                        && higher
+                        // At least the generation in this segment's header, not exactly it: an open can crash
+                        // after activating a new spare for generation G but before its `GenerationStart` reaches
+                        // disk; the next open resumes that segment and writes G + 1 there.
+                        && need_gs.is_none_or(|want| want <= g.generation)
+                }
+                _ if need_gs.is_some() => false,
+                Payload::Record(_) | Payload::ReapRef(_) => generation == self.cur_gen && seq == next_seq,
+                _ => generation == self.cur_gen,
+            };
+            if !ok {
+                return Ok(SegEnd::Stop(off));
+            }
+            *first_of_walk = false;
+            let counts = self.counts.entry(seg.id).or_default();
+            counts.frames += 1;
+            match payload {
+                Payload::Record(_) | Payload::ReapRef(_) => {
+                    let p = Position::new(Generation::new(generation), seq);
+                    counts.first.get_or_insert(p);
+                    counts.last = Some(p);
+                    self.last = Some(p);
+                    self.next_seq = Some(seq + 1);
+                    if let Payload::ReapRef(r) = payload {
+                        self.refs.push((at, r));
+                    }
+                }
+                Payload::Checkpoint(s) => raise(&mut self.cert, &s),
+                Payload::Reaped(r) => {
+                    self.cert.reaped_through = self.cert.reaped_through.max(r.through);
+                    self.cert.clock_reading = self.cert.clock_reading.max(r.clock_reading);
+                }
+                Payload::GenerationStart(g) => {
+                    raise(&mut self.cert, &g.state);
+                    self.cur_gen = g.generation;
+                    *need_gs = None;
+                    self.gs_seen.push((g.generation, g.first_seq));
+                }
+            }
+            off = end;
+        }
+    }
+}
+
+/// Whether every byte of `seg` from `off` on is zero.
+fn rest_is_zero(seg: &Seg, off: u64) -> Result<bool> {
+    let mut w = Window::new(&*seg.file, seg.size);
+    let mut at = off;
+    while at < seg.size {
+        let n = (seg.size - at).min(CHUNK as u64) as usize;
+        if w.get(at, n).map_err(io_err(&seg.path))?.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        at += n as u64;
+    }
+    Ok(true)
+}
+
+/// What the step 5 scan found after E.
+struct Scan {
+    max_gen: u64,
+    /// A non-zero byte after E in E's segment. Only the inspector's report uses it: repair zeroes that range on
+    /// every open whatever it reads (step 6).
+    torn_tail: bool,
+}
+
+/// Step 5: every 8-byte offset after E in E's segment and in every later segment, whatever its header: a valid
+/// `Checkpoint` (or `GenerationStart`) naming a position above E means certified records were lost.
+fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Position>, ctx: &mut Ctx) -> Result<Scan> {
+    let mut scan = Scan { max_gen: 0, torn_tail: false };
+    for seg in segs.values().filter(|s| s.id >= e.segment_id) {
+        let from = if seg.id == e.segment_id { e.end_offset.max(HEADER_LEN) } else { HEADER_LEN };
+        let mut w = Window::new(&*seg.file, seg.size);
+        if seg.id == e.segment_id && ctx.mode == Mode::Inspect {
+            let mut at = from;
+            while at < seg.size && !scan.torn_tail {
+                let n = (seg.size - at).min(CHUNK as u64) as usize;
+                scan.torn_tail = w.get(at, n).map_err(io_err(&seg.path))?.iter().any(|&b| b != 0);
+                at += n as u64;
+            }
+        }
+        let mut off = from.next_multiple_of(8);
+        while off + FRAME_HEAD as u64 <= seg.size {
+            let at = off;
+            off += 8;
+            let head: [u8; FRAME_HEAD] = w.get(at, FRAME_HEAD).map_err(io_err(&seg.path))?.try_into().unwrap();
+            let HeadParse::Frame { kind, len, generation, .. } = parse_head(&head, false) else {
+                continue;
+            };
+            if u64::from(len) > seg.size - at - FRAME_HEAD as u64 {
+                continue;
+            }
+            let payload = w.get(at + FRAME_HEAD as u64, len as usize).map_err(io_err(&seg.path))?;
+            if !check_frame(salt, &head, payload) {
+                continue;
+            }
+            scan.max_gen = scan.max_gen.max(generation);
+            // Only a `Checkpoint` or `GenerationStart` can show lost certified records, so other kinds are skipped.
+            // An unknown kind (or size) is skipped too, not `UnsupportedFormat`: a newer writer's frame that
+            // continued the prefix would have stopped the walk at E, and the walk reports it there. One found after
+            // E lies in the lost tail, which step 6 zeroes; refusing to open over it would refuse a legal crash state.
+            let state = match decode_payload(kind, payload) {
+                Some(Payload::Checkpoint(s)) => s,
+                Some(Payload::GenerationStart(g)) if kind == FrameKind::GenerationStart as u8 => g.state,
+                _ => continue,
+            };
+            if cert_pos(&state) > last {
+                // Reported where the valid prefix ends: the damage lies there or before.
+                let (path, offset) = match segs.get(&e.segment_id) {
+                    Some(s) => (s.path.as_path(), e.end_offset),
+                    None => (seg.path.as_path(), at),
+                };
+                let detail = format!(
+                    "the valid prefix ends here but a Checkpoint in {} at offset {at} certifies {}",
+                    seg.path.display(),
+                    cert_pos(&state).map_or("nothing".into(), |p| p.to_string())
+                );
+                ctx.corrupt(path, offset, last, detail)?;
+            }
+        }
+    }
+    Ok(scan)
+}
+
+/// Step 6: zero everything after E in E's segment, unlink every later main segment (spares included) from the
+/// highest id down, remove leftover temp files and stale `generations.tmp`, then sync the directories.
+///
+/// The zeros are written whatever the page cache shows. After a failed sync of an earlier open's zeros, the cache
+/// reads zeros that are not on disk (spec 7); skipping "already zero" bytes would leave the stale tail on disk.
+fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Result<()> {
+    let storage = &*env.storage;
+    if let Some(seg) = segs.get(&e.segment_id) {
+        let zeros = vec![0u8; CHUNK];
+        let mut at = e.end_offset.max(HEADER_LEN);
+        while at < seg.size {
+            let n = (seg.size - at).min(CHUNK as u64) as usize;
+            seg.file.write_all_at(&zeros[..n], at).map_err(io_err(&seg.path))?;
+            at += n as u64;
+        }
+        seg.file.sync_data().map_err(io_err(&seg.path))?;
+    }
+    let main_dir = dir.join(MAIN_DIR);
+    for seg in segs.values().rev().filter(|s| s.id > e.segment_id) {
+        storage.remove_file(&seg.path).map_err(io_err(&seg.path))?;
+    }
+    for sub in [MAIN_DIR, REAP_DIR] {
+        let d = dir.join(sub);
+        for name in storage.list(&d).map_err(io_err(&d))? {
+            if let Some(SegName::Temp(_)) = parse_segment_name(&name) {
+                let p = d.join(&name);
+                storage.remove_file(&p).map_err(io_err(&p))?;
+            }
+        }
+    }
+    let tmp = dir.join(crate::open::GENERATIONS_TMP);
+    if storage.exists(&tmp).map_err(io_err(&tmp))? {
+        storage.remove_file(&tmp).map_err(io_err(&tmp))?;
+        storage.sync_dir(dir).map_err(io_err(dir))?;
+    }
+    storage.sync_dir(&main_dir).map_err(io_err(&main_dir))?;
+    let reap_dir = dir.join(REAP_DIR);
+    storage.sync_dir(&reap_dir).map_err(io_err(&reap_dir))
+}
+
+/// Step 7: rewrite every byte range accepted above the certified position (frames, and the headers of segments in
+/// that range; a segment before E's is rewritten to its end, zeros included), then sync each main segment from the
+/// certified one to E's, and both directories. After a kill the dead process's pages may still be dirty; after a
+/// failed sync they may be clean but missing on disk. Only the rewrite makes the latter dirty again. The zeros after
+/// a predecessor's last frame can be such pages: an earlier open zeroed a torn frame there and its sync failed, so
+/// this open's walk read zeros and went on to the next segment (gate 3 re-review).
+fn recovery_sync(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, cert: &CheckpointState, e: FrameAt) -> Result<()> {
+    let storage = &*env.storage;
+    for seg in segs.values().filter(|s| s.id >= cert.segment_id && s.id <= e.segment_id) {
+        let end = if seg.id == e.segment_id { e.end_offset } else { seg.size };
+        let from = if seg.id == cert.segment_id { cert.end_offset.min(end) } else { 0 };
+        if seg.id != cert.segment_id {
+            rewrite(seg, 0, HEADER_LEN)?;
+        }
+        rewrite(seg, from.max(HEADER_LEN), end)?;
+        seg.file.sync_data().map_err(io_err(&seg.path))?;
+    }
+    for sub in [MAIN_DIR, REAP_DIR] {
+        let d = dir.join(sub);
+        storage.sync_dir(&d).map_err(io_err(&d))?;
+    }
+    Ok(())
+}
+
+/// Reads `a..b` and writes the same bytes back, in chunks.
+fn rewrite(seg: &Seg, a: u64, b: u64) -> Result<()> {
+    let mut at = a;
+    let mut buf = Vec::new();
+    while at < b {
+        let n = (b - at).min(CHUNK as u64) as usize;
+        buf.resize(n, 0);
+        seg.file.read_exact_at(&mut buf, at).map_err(io_err(&seg.path))?;
+        seg.file.write_all_at(&buf, at).map_err(io_err(&seg.path))?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// The inspector's view of each main segment.
+fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt) -> Vec<SegInfo> {
+    segs.values()
+        .map(|s| {
+            let c = walk.counts.get(&s.id).copied().unwrap_or_default();
+            let state = match s.head {
+                Head::Active(_) if s.id <= e.segment_id => "activated",
+                Head::Active(_) => "beyond-prefix",
+                Head::Spare => "spare",
+                Head::Damaged => "damaged",
+            };
+            SegInfo {
+                path: s.path.clone(),
+                kind: SegmentKind::Main,
+                id: s.id,
+                state,
+                frames: c.frames,
+                first: c.first,
+                last: c.last,
+            }
+        })
+        .collect()
+}

@@ -82,3 +82,16 @@ fn open_read_only_dir_is_io_error() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// A non-empty directory that is not a journal: `UnsupportedFormat`, and nothing is created in it (no `LOCK`).
+#[test]
+fn open_on_a_foreign_directory_leaves_no_lock_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("journal");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), b"not a journal").unwrap();
+    let before = tree(tmp.path());
+    let r = Journal::open(&dir, Options::default());
+    assert!(matches!(r, Err(Error::UnsupportedFormat { .. })), "{:?}", r.err());
+    assert_eq!(tree(tmp.path()), before);
+}
