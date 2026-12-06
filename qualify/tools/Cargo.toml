@@ -1,0 +1,17 @@
+[package]
+name = "durable-log-qualify"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Filesystem qualification helpers for durable-log (see qualify/README.md)"
+
+[dependencies]
+durable-log = { path = "../../crates/durable-log", features = ["fault-injection"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
+# The shared witness (`crates/durable-log/tests/support`) uses rand for its record bytes.
+rand = "0.9"
+libc = "0.2"
+
+[lints]
+workspace = true
