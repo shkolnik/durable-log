@@ -481,7 +481,8 @@ returned, before `visible` is published), `writer.before_reply`, `writer.activat
 `reaper.before_dir_sync`, `recovery.after_validate`, `recovery.after_repair`, `recovery.after_sync`,
 `recovery.after_reap_cleanup`, `follow.after_read`, `follow.before_end_check` (in `changed`, between its first
 watch check and the lifecycle read; added by the gate 4 review fixes), `read.before_cache_insert` (between a
-reader's open of a reap segment and its cache insert; added by the gate 5 review fixes).
+reader's open of a reap segment and its cache insert; added by the gate 5 review fixes), `thread.start` (the first
+thing a journal thread does, after it already counts as live; added by the gate 5 review fixes).
 
 - [ ] **Tests first:** `journal_clock_never_goes_back`; `journal_clock_runs_after_forward_jump_corrected`;
   `kick_before_sleep_wakes`; `test_clock_advance_settles` (a thread sleeps in a loop counting wakes; after
@@ -1216,6 +1217,7 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 | A reader caches a handle on a reaped segment (review m4) | `reader_never_caches_a_reaped_segment` |
 | `latest` reads every candidate's body (review m5) | `latest_walk_back_reads_one_body` |
 | No check of a `ReapRef`'s expiry against `expires-at` (review m8) | `reapref_expiring_after_its_segment` |
+| Thread counted only once it starts (review fixes, crash_sim flake) | `spawned_thread_counts_before_it_starts` |
 
 Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 
@@ -1365,3 +1367,10 @@ tests: `pending_dedicated_segment_not_reaped`, `idle_journal_stops_checkpointing
 `reopen_clock_starts_after_reap_activation` and a fourth case in `bad_reap_header_is_corrupt` (reap_recovery);
 `latest_walk_back_reads_one_body` (read_gaps). `reaped_marker_synced_before_unlink` now waits for the last pass's
 `Checkpoint` to be synced before it arms its sync fault. The guard tests are in the gate 5 teeth table.
+One flake, root-caused: a release `crash_sim` run with `DLOG_REAPABLE=1` failed once in
+`crash_during_reopen_witness` ("inspect at the end": a torn tail after the last `GenerationStart`), and its replay
+passed. A journal thread entered the live-thread count only once it ran, so `wait_all_exited` could return before
+threads that had not started yet; they then wrote a `Checkpoint` while the inspector read. The new per-pass reaper
+`Checkpoint` made that visible. `Env::spawn` now counts the thread before the spawn. Seen by a diagnostic copy that
+delays each thread's start (journal writes after `stop` returned at seed 1; none with the fix), and guarded by
+`spawned_thread_counts_before_it_starts`.

@@ -858,3 +858,7 @@ The reviewer's M1 rule (start at the reading plus `reap_interval` only when the 
 asked, so a normal restart with a correct clock does not move journal time. The m3 rule adds a second case (the
 newest segment, above every named id) to the reviewer's: a spare allocated before the walk's starting checkpoint and
 torn while it is activated is a legal crash state in the simulator, and the reviewer's rule alone made it `Corrupt`.
+
+The test harness counted a journal thread as live only once it ran, so waiting for every thread to exit could
+return before threads that had not started; their writes then raced a later check. A thread now counts from
+before it is spawned.

@@ -504,7 +504,8 @@ fn preparer_error(shared: &Shared, main_dir: &Path) -> Error {
     Error::Io { path, source: io::Error::new(kind, cause.to_string()) }
 }
 
-/// Starts a journal thread. The wrapper owns the `ThreadGuard` (its drop calls `thread_done`), runs `body` under
+/// Starts a journal thread through `Env::spawn`, which counts it before it starts and drops its `ThreadGuard` (and
+/// so calls `thread_done`) after this wrapper returns. The wrapper runs `body` under
 /// `catch_unwind`, fails the journal on a panic or on a return while the journal is still open, wakes the writer
 /// (when given) so it sees that, then reports its exit to `exits` (the last one out releases the lock).
 fn spawn(
@@ -515,11 +516,9 @@ fn spawn(
     writer: Option<WriterHandle>,
     body: impl FnOnce() + Send + 'static,
 ) -> io::Result<()> {
-    let (threads, clock) = (env.threads.clone(), env.clock.clone());
     let (shared, exits) = (shared.clone(), exits.clone());
     let label = name.to_string();
-    std::thread::Builder::new().name(label.clone()).spawn(move || {
-        let guard = threads.enter(clock);
+    env.spawn(name, move || {
         if catch_unwind(AssertUnwindSafe(body)).is_err() {
             shared.fail(FailCause { what: format!("{label} thread panicked"), path: None, source: None });
         } else if matches!(*lock(&shared.lifecycle), Lifecycle::Open) {
@@ -529,7 +528,6 @@ fn spawn(
             writer.wake();
         }
         exits.exited();
-        drop(guard);
     })?;
     Ok(())
 }

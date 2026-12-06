@@ -1,9 +1,11 @@
 //! The environment a journal runs in: storage, clock, failure points, salt and a live-thread tracker.
 
+use std::io;
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use crate::clock::{Clock, SystemClock};
-use crate::failpoint::FailPoints;
+use crate::failpoint::{FailPoints, hit};
 use crate::storage::{RealStorage, Storage};
 
 #[derive(Clone)]
@@ -26,6 +28,21 @@ impl Env {
             salt: None,
             threads: Arc::new(ThreadTracker::default()),
         }
+    }
+
+    /// Spawns a journal thread named `name`. The thread counts as live from before the spawn: its `ThreadGuard` is
+    /// made here and moved into it, so `ThreadTracker::wait_all_exited` never returns while a thread that has not
+    /// started yet is still to run. The guard drops on the new thread when `body` returns or panics. Failure point
+    /// `thread.start` is the first thing the new thread does.
+    pub(crate) fn spawn(&self, name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+        let guard = self.threads.enter(self.clock.clone());
+        let failpoints = self.failpoints.clone();
+        std::thread::Builder::new().name(name.to_string()).spawn(move || {
+            let _guard = guard;
+            // Only `Hold` is meant here: it parks a thread that is spawned but has run nothing. An error is ignored.
+            let _ = hit(&failpoints, "thread.start");
+            body();
+        })
     }
 }
 
@@ -99,8 +116,10 @@ pub struct ThreadTracker {
 }
 
 impl ThreadTracker {
-    /// Every journal thread holds the returned guard for its whole life. Dropping it, also when the thread panics,
-    /// calls `clock.thread_done()`, so journal threads never call `thread_done` themselves.
+    /// Counts a thread as live until the returned guard drops. Every journal thread holds one for its whole life,
+    /// made before the thread is spawned (`Env::spawn`), so a thread that has not started yet already counts.
+    /// Dropping it, also when the thread panics, calls `clock.thread_done()`, so journal threads never call
+    /// `thread_done` themselves.
     pub fn enter(self: &Arc<Self>, clock: Arc<dyn Clock>) -> ThreadGuard {
         *self.live.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         ThreadGuard { tracker: self.clone(), clock }
@@ -120,7 +139,7 @@ impl ThreadTracker {
 }
 
 /// Dropping it tells the clock the thread is done (a test clock stops waiting for it), then marks the thread exited.
-/// Drop it on the thread that entered.
+/// Drop it on the thread it counts: `thread_done` acts on the thread that drops it.
 pub struct ThreadGuard {
     tracker: Arc<ThreadTracker>,
     clock: Arc<dyn Clock>,
@@ -149,6 +168,28 @@ mod tests {
         drop(guard);
         h.join().unwrap();
         assert_eq!(tracker.live(), 0);
+    }
+
+    /// A spawned thread counts as live before it runs anything, so `wait_all_exited` cannot return while it has
+    /// still to start (the gate 5 review fixes: a reaper `Checkpoint` landed while the crash driver's inspector
+    /// was reading, after `wait_all_exited` had returned before the journal's threads started).
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn spawned_thread_counts_before_it_starts() {
+        use crate::failpoint::FailAction;
+        let env = Env::real();
+        env.failpoints.set("thread.start", FailAction::Hold, 0);
+        let ran = Arc::new(Mutex::new(false));
+        let r = ran.clone();
+        let handle = env.spawn("test-thread", move || *r.lock().unwrap() = true).unwrap();
+        env.failpoints.wait_until_held("thread.start");
+        assert_eq!(env.threads.live(), 1, "a parked, not yet started thread must count as live");
+        assert!(!*ran.lock().unwrap());
+        env.failpoints.release("thread.start");
+        handle.join().unwrap();
+        env.threads.wait_all_exited();
+        assert!(*ran.lock().unwrap());
+        assert_eq!(env.threads.live(), 0);
     }
 
     #[cfg(feature = "fault-injection")]
