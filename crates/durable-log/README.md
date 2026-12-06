@@ -52,7 +52,8 @@ survives a crash of the writing process. It does not yet survive a power loss.
 Cancelling an `append` future while it waits for queue space leaves no trace. Once the record is accepted, the journal
 writes it even if the future is dropped. A refused append (too large, closed, journal already failed, disk full,
 observer panic) takes no position and runs no observer. An append whose own write fails returns `Error::Failed`
-after its observer ran with its position: treat a position an observer saw as acknowledged only once `append` returns `Ok`.
+after its observer ran with its position: treat a position an observer saw as acknowledged only once `append`
+returns `Ok`.
 
 ### Durability
 
