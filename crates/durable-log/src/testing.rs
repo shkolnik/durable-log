@@ -146,6 +146,44 @@ pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {
     book.files.iter().filter(|f| f.kind == crate::format::header::SegmentKind::Main).map(|f| (f.id, f.active)).collect()
 }
 
+/// A valid main frame for [`overwrite_main_frame`].
+#[derive(Clone, Copy, Debug)]
+pub enum TestFrame<'a> {
+    Record {
+        generation: u64,
+        seq: u64,
+        bytes: &'a [u8],
+    },
+    /// A `Checkpoint` with every field 0. Its frame is as long as a record frame with a 56-byte payload.
+    Checkpoint {
+        generation: u64,
+    },
+}
+
+/// Test damage that a CRC cannot catch: writes `frame`, encoded with the journal's salt, at `offset` in main
+/// segment `segment`, through `storage` (for `SimStorage`, into the page cache). Returns the frame's length.
+pub fn overwrite_main_frame(
+    storage: &dyn Storage,
+    dir: &Path,
+    segment: u64,
+    offset: u64,
+    frame: TestFrame<'_>,
+) -> std::io::Result<u64> {
+    use crate::format::frame::{CheckpointState, MainFrame, Payload, encode_main};
+    let salt = read_salt(storage, dir)?;
+    let frame = match frame {
+        TestFrame::Record { generation, seq, bytes } => MainFrame { generation, seq, payload: Payload::Record(bytes) },
+        TestFrame::Checkpoint { generation } => {
+            MainFrame { generation, seq: 0, payload: Payload::Checkpoint(CheckpointState::default()) }
+        }
+    };
+    let mut buf = Vec::new();
+    encode_main(salt, &frame, &mut buf);
+    let path = dir.join(MAIN_DIR).join(segment_name(segment));
+    storage.open(&path, OpenMode::ReadWrite)?.write_all_at(&buf, offset)?;
+    Ok(buf.len() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use durable_log::testing::{ScannedFrame, ScannedKind, scan_main};
+use durable_log::testing::{ScannedFrame, ScannedKind, TestFrame, overwrite_main_frame, scan_main};
 use durable_log::{
     Batch, Class, Error, FailAction, Journal, Limits, Options, Position, Record, SimOp, SimStorage, Start, TestEnv,
 };
@@ -326,6 +326,54 @@ fn corrupt_frame_in_old_segment_is_corrupt_on_read() {
     let last = big.last().unwrap();
     let tail = fx.journal.read(Start::At(last.0), Limits::default()).unwrap();
     assert_same(&tail.records, std::slice::from_ref(last));
+    fx.close().unwrap();
+}
+
+#[test]
+fn record_out_of_seq_order_is_corrupt() {
+    let fx = open(15, small_segments());
+    let want = fx.append_many(15, 20);
+    let victim = fx.cache_frames().into_iter().find(|f| f.kind == ScannedKind::Record && f.seq == 10).unwrap();
+    // A valid frame, checksum and all, with the wrong seq.
+    let frame = TestFrame::Record { generation: victim.generation, seq: 30, bytes: &victim.payload };
+    let len = overwrite_main_frame(&*fx.sim, dir(), victim.segment, victim.offset, frame).unwrap();
+    assert_eq!(len, frame_len(victim.payload.len()));
+    for start in [Start::Beginning, Start::At(want[9].0), Start::At(want[4].0), Start::After(want[8].0)] {
+        match fx.journal.read(start, Limits::default()) {
+            Err(Error::Corrupt(d)) => {
+                assert_eq!((d.path.as_path(), d.offset), (seg_path(victim.segment).as_path(), victim.offset));
+                assert!(d.detail.contains("expected"), "{start:?}: {}", d.detail);
+            }
+            other => panic!("{start:?}: expected Corrupt, got {:?}", other.map(|b| b.records.len())),
+        }
+    }
+    // Records before the damage still read when the batch stops before it.
+    assert_same(&fx.journal.read(Start::Beginning, limits(9, MIB)).unwrap().records, &want[..9]);
+    fx.close().unwrap();
+}
+
+#[test]
+fn frames_ending_before_the_last_visible_record_are_corrupt() {
+    let fx = open(16, small_segments());
+    let want = fx.append_many(16, 5);
+    let last = fx.append(vec![7; 56]);
+    let victim = fx.cache_frames().into_iter().find(|f| f.kind == ScannedKind::Record && f.seq == 6).unwrap();
+    // The last visible record's frame becomes a valid `Checkpoint` of the same length: the frames now end one
+    // record early, with nothing else wrong.
+    let frame = TestFrame::Checkpoint { generation: victim.generation };
+    let len = overwrite_main_frame(&*fx.sim, dir(), victim.segment, victim.offset, frame).unwrap();
+    assert_eq!(len, frame_len(56));
+    for start in [Start::Beginning, Start::At(last), Start::After(want[4].0)] {
+        match fx.journal.read(start, Limits::default()) {
+            Err(Error::Corrupt(d)) => {
+                assert_eq!((d.path.as_path(), d.position), (seg_path(victim.segment).as_path(), Some(last)));
+            }
+            other => panic!("{start:?}: expected Corrupt, got {:?}", other.map(|b| b.records.len())),
+        }
+    }
+    assert!(matches!(fx.journal.latest(), Err(Error::Corrupt(_))));
+    // A batch that stops before the visible end does not reach the check.
+    assert_same(&fx.journal.read(Start::Beginning, limits(5, MIB)).unwrap().records, &want);
     fx.close().unwrap();
 }
 

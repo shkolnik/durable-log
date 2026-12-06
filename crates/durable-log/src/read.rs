@@ -148,7 +148,16 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         let sealed = seg.id < visible.segment_id;
         let limit = if sealed { seg.size } else { visible.end_offset };
         let end = walk.segment(seg, sealed, limit, offset, expected, generation)?;
-        if walk.done || !sealed {
+        if walk.done {
+            break;
+        }
+        if !sealed {
+            // The walk reached the visible end: its frames must end just after the last visible record.
+            if end.next_seq != last.seq() + 1 {
+                let detail =
+                    format!("the frames end before seq {}, but the last visible record is {last}", end.next_seq);
+                return Err(corrupt(&seg_path(inner, seg.id), end.offset, Some(last), detail));
+            }
             break;
         }
         // The end of a sealed segment: the next segment's first seq must continue its frames.
@@ -235,7 +244,7 @@ impl Walk<'_> {
         let file = inner.read.handle(inner, seg.id, &path)?;
         let mut reader = ChunkReader { file: &*file, path: &path, limit, buf: Vec::new(), at: 0 };
         let salt = inner.generations.salt;
-        let mut noted = Vec::new();
+        let mut notes = Notes::new(offset, inner.read.index_tail(seg.id));
         let result = loop {
             if offset + FRAME_HEAD as u64 > limit {
                 if sealed || offset == limit {
@@ -292,7 +301,7 @@ impl Walk<'_> {
                             format!("seq {seq} where {expected} was expected"),
                         ));
                     }
-                    noted.push((seq, offset));
+                    notes.see(seq, offset);
                     if seq >= self.target {
                         if seq == self.target
                             && let Some(want) = self.expect_at
@@ -337,7 +346,7 @@ impl Walk<'_> {
             }
             offset += flen;
         };
-        inner.read.index_note(seg.id, &noted);
+        inner.read.index_note(seg.id, &notes);
         result
     }
 }
@@ -421,10 +430,38 @@ impl ReadState {
         }
     }
 
-    /// Record frames a walk passed, in order: `(seq, offset)`.
-    fn index_note(&self, id: u64, seen: &[(u64, u64)]) {
-        if !seen.is_empty() {
-            lock(&self.index).note(id, seen);
+    /// The offset of the last index entry for segment `id`, if it has any.
+    fn index_tail(&self, id: u64) -> Option<u64> {
+        lock(&self.index).segments.iter().find(|(k, _)| *k == id).and_then(|(_, e)| e.last()).map(|e| e.1)
+    }
+
+    /// Record frames one walk noted.
+    fn index_note(&self, id: u64, notes: &Notes) {
+        if !notes.seen.is_empty() {
+            lock(&self.index).note(id, notes.start, &notes.seen);
+        }
+    }
+}
+
+/// Record frames one walk passed, `(seq, offset)`, at least [`CHUNK`] apart and past the index's last entry for the
+/// segment when the walk began. So a walk from `start` to `limit` holds at most `(limit - start) / CHUNK + 1` of
+/// them, however small its records.
+struct Notes {
+    /// Where the walk began: the segment start or an index entry.
+    start: u64,
+    last: Option<u64>,
+    seen: Vec<(u64, u64)>,
+}
+
+impl Notes {
+    fn new(start: u64, index_tail: Option<u64>) -> Notes {
+        Notes { start, last: index_tail, seen: Vec::new() }
+    }
+
+    fn see(&mut self, seq: u64, offset: u64) {
+        if self.last.is_none_or(|last| offset >= last + CHUNK) {
+            self.seen.push((seq, offset));
+            self.last = Some(offset);
         }
     }
 }
@@ -458,9 +495,17 @@ impl HandleCache {
     }
 }
 
-/// Per main segment, the start of a record frame about every 64 KiB, `(seq, offset)` (16 bytes each, 8 KiB for a
-/// full 32 MiB segment), built as reads walk the segment. Kept for the `cap` most recently used segments
-/// (`index_cache_segments`), so its memory is bounded by `cap * segment_size / 64 KiB * 16` bytes.
+/// Per main segment, the start of a record frame about every 64 KiB, `(seq, offset)`, built as reads walk the
+/// segment. Entries are at least 64 KiB apart, so a segment has at most `segment_size / 64 KiB + 1` of them (16
+/// bytes each; 513 for a 32 MiB segment, about 8 KiB). Its `Vec` may hold up to twice that capacity. Kept for the
+/// `cap` most recently used segments (`index_cache_segments`), so the index holds at most
+/// `cap * (segment_size / 64 KiB + 1)` entries.
+///
+/// A segment's entries start at the segment start and have no holes: only a walk that began at the segment start
+/// starts a list, and only a walk that began at or before the list's last entry extends it.
+///
+/// With a segment's index evicted, or `index_cache_segments = 0`, a read in it walks from the segment start again,
+/// on every batch.
 pub(crate) struct SparseIndex {
     cap: usize,
     segments: Vec<(u64, Vec<(u64, u64)>)>,
@@ -476,14 +521,20 @@ impl SparseIndex {
         found
     }
 
-    /// Adds entries past the last one, at least [`CHUNK`] apart. Every walk starts at the segment start or at an
-    /// entry, so each record frame it passed is a valid place to resume.
-    fn note(&mut self, id: u64, seen: &[(u64, u64)]) {
+    /// Adds entries past the last one, at least [`CHUNK`] apart, from a walk that began at `start`. Every walk starts
+    /// at the segment start or at an entry, so each record frame it passed is a valid place to resume.
+    ///
+    /// A walk can begin at an entry of a list that was evicted since. Its frames are added only when the list it
+    /// would join has no gap before them: a new list needs a walk from the segment start, and an existing list a
+    /// walk that began at or before its last entry.
+    fn note(&mut self, id: u64, start: u64, seen: &[(u64, u64)]) {
         if self.cap == 0 {
             return;
         }
         let i = match self.segments.iter().position(|(k, _)| *k == id) {
+            Some(i) if self.segments[i].1.last().is_some_and(|&(_, last)| start > last) => return,
             Some(i) => i,
+            None if start != HEADER_LEN => return,
             None => {
                 self.segments.push((id, Vec::new()));
                 self.segments.len() - 1
@@ -511,24 +562,71 @@ mod tests {
     fn sparse_index_spacing_and_lru() {
         let mut index = SparseIndex { cap: 2, segments: Vec::new() };
         let seen: Vec<(u64, u64)> = (0..2000).map(|i| (i + 1, 64 + i * 128)).collect();
-        index.note(1, &seen);
+        index.note(1, HEADER_LEN, &seen);
         let entries = &index.segments[0].1;
         assert_eq!(entries[0], (1, 64));
         assert!(entries.windows(2).all(|w| w[1].1 - w[0].1 >= CHUNK && w[1].1 - w[0].1 < CHUNK + 128));
         // A later walk over the same frames adds nothing.
         let before = entries.clone();
-        index.note(1, &seen[100..]);
+        index.note(1, seen[100].1, &seen[100..]);
         assert_eq!(index.segments[0].1, before);
         assert_eq!(index.lookup(1, 1), Some((1, 64)));
         let (seq, offset) = index.lookup(1, 1500).unwrap();
         assert!(seq <= 1500 && 64 + (1500 - 1) * 128 - offset < CHUNK);
         assert_eq!(index.lookup(1, 0), None);
-        index.note(2, &seen[..1]);
-        index.note(3, &seen[..1]);
+        index.note(2, HEADER_LEN, &seen[..1]);
+        index.note(3, HEADER_LEN, &seen[..1]);
         assert_eq!(index.lookup(1, 5), None, "the least recently used segment was dropped");
         assert!(index.lookup(3, 5).is_some());
         let mut off = SparseIndex { cap: 0, segments: Vec::new() };
-        off.note(1, &seen);
+        off.note(1, HEADER_LEN, &seen);
         assert!(off.segments.is_empty());
+    }
+
+    #[test]
+    fn walk_notes_stay_within_the_index_spacing() {
+        // A cold walk over a full 32 MiB segment of the smallest frames (32 bytes): about a million frames.
+        let limit = 32u64 << 20;
+        let frames = (HEADER_LEN..limit).step_by(32).zip(1u64..);
+        let mut notes = Notes::new(HEADER_LEN, None);
+        for (offset, seq) in frames.clone() {
+            notes.see(seq, offset);
+        }
+        let bound = (limit - HEADER_LEN) / CHUNK + 1;
+        assert!(notes.seen.len() as u64 <= bound, "{} notes, bound {bound}", notes.seen.len());
+        assert_eq!(notes.seen[0], (1, HEADER_LEN));
+        assert!(notes.seen.windows(2).all(|w| w[1].1 - w[0].1 == CHUNK));
+        // Past an index entry already in place: nothing within 64 KiB of it.
+        let tail = HEADER_LEN + 10 * CHUNK;
+        let mut notes = Notes::new(HEADER_LEN, Some(tail));
+        for (offset, seq) in frames {
+            notes.see(seq, offset);
+        }
+        assert_eq!(notes.seen[0].1, tail + CHUNK);
+        assert!(notes.seen.len() as u64 <= bound - 10);
+    }
+
+    #[test]
+    fn index_lists_have_no_holes() {
+        let mut index = SparseIndex { cap: 4, segments: Vec::new() };
+        let seen: Vec<(u64, u64)> = (0..4000).map(|i| (i + 1, HEADER_LEN + i * 128)).collect();
+        // A walk that resumed at an entry of an evicted list: it does not start a new list.
+        let mid = 2000;
+        index.note(1, seen[mid].1, &seen[mid..]);
+        assert_eq!(index.lookup(1, 4000), None, "a list started mid-segment");
+        // A walk from the segment start covers part of the segment.
+        index.note(1, HEADER_LEN, &seen[..1000]);
+        let last = *index.segments.last().unwrap().1.last().unwrap();
+        assert!(last.1 < seen[mid].1);
+        // A walk that began past the last entry does not extend the list.
+        index.note(1, seen[mid].1, &seen[mid..]);
+        assert_eq!(index.lookup(1, 4000), Some(last), "frames added after a hole");
+        // A walk from the last entry does.
+        let from = seen.iter().position(|&s| s == last).unwrap();
+        index.note(1, last.1, &seen[from..]);
+        let entries = &index.segments.last().unwrap().1;
+        assert_eq!(entries[0], (1, HEADER_LEN));
+        assert!(entries.windows(2).all(|w| w[1].1 - w[0].1 < CHUNK + 128));
+        assert!(entries.last().unwrap().1 + CHUNK + 128 > seen[3999].1);
     }
 }
