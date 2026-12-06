@@ -213,8 +213,8 @@ activated segments and no `generations` file is `Corrupt`.
 - Once admitted, the request is accepted: the writer will finish it even if the caller's future is dropped
   (requirement 23). The result is then discarded.
 - Refusals before acceptance consume no position and run no observer: record larger than `max_record`, journal
-  closed, journal failed, reapable record when no TTL is configured, and `NoSpace` while the journal's `full` flag is
-  set (section 6.3).
+  closed, journal failed, reapable record when no TTL is configured, and `NoSpace` while the journal's `full` flag
+  for the kind it needs is set (section 6.3).
 - A reapable record too large for a standard reap segment waits, before acceptance, for its dedicated segment to be
   prepared (section 9), so it never holds up the appends queued behind it. That wait ends with `NoSpace` if the
   preparer reports the disk full, and with `Closed` or `Failed` if the journal closes or fails. If the caller cancels
@@ -328,10 +328,12 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
 2. Load `generations` (salt, table) and rewrite the whole table in place, then `fdatasync` it (after a failed sync
    the table's pages may be clean in the cache but missing on disk; the table is small). Every segment header read
    later must carry this salt; a different salt is `Corrupt`.
-3. List `main/` and read every header (nothing is changed until step 6). Find the last activated segment (valid
-   header, non-zero activation); its first frame is a `Checkpoint`. If that frame is damaged, step back one segment
-   at a time; the first valid one gives a lower bound on the certified position. A header with a bad CRC is not a
-   legal power-loss state (activation is a single-sector overwrite of a synced header).
+3. List `main/` and read every header (nothing but the table rewrite of step 2 is changed until step 6).
+   Find the last activated segment (valid header, non-zero activation); its first frame is a `Checkpoint`. If that
+   frame is damaged, step back one segment at a time; the first valid one gives a lower bound on the certified
+   position. A header with a bad CRC is not a legal power-loss state (activation is a single-sector overwrite of a
+   synced header). Decode order: header CRC first, then version; a frame with a valid CRC and an unknown kind or
+   version is `UnsupportedFormat`.
 4. Walk frames forward from the start of the segment holding that certified position, through the later activated
    segments. Frame lengths are bounded by the bytes left in the segment, not by the current `max_record` (the option
    may have shrunk since). A frame continues the valid prefix only if its CRC is valid, its generation equals the
@@ -352,7 +354,8 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
      that still reads as spare) ends the valid prefix there.
    - Missing ids, damaged headers, spare headers between activated segments, and non-zero bytes that are not frames
      are `Corrupt` at or below the certified position; above it they end the prefix.
-   Nothing is changed before this step completes.
+   Apart from the table rewrite of step 2, nothing is changed before this step completes. Inspect mode skips the
+   rewrite.
 6. Repair (skipped by the inspector): in E's segment, zero every 64 KiB chunk after E that holds a non-zero byte
    (usually only the few chunks the lost tail touched), and fsync it. Unlink every later main segment, spares
    included, highest id first, then fsync `main/`; the preparer makes new spares. A spare's header says nothing about
@@ -368,9 +371,10 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
    the cache but missing on disk, and only a rewrite makes them dirty again. Without this step the new generation
    would certify on top of data that is not on disk. The rewrite is bounded by the unsynced data at the crash.
 8. Reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker
-   and the unlink, or the unlink was not durable), and those whose header was never activated, except any segment an
-   accepted `ReapRef` names; fsync `reap/`. No reap segment is resumed: the writer activates a new one for the next
-   reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id
+   and the unlink, or the unlink was not durable), and those whose header was never activated (no accepted
+   `ReapRef` can name one: 8.5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a stale
+   body is a secret to delete); fsync `reap/`. No reap segment is resumed: the writer activates a new one for the
+   next reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id
    named by any walked ReapRef + 1)`.
 9. Start the new generation (section 5.5), then the threads: preparer, writer, sync, reaper. The reaper runs a pass
    at once (section 9).
@@ -401,9 +405,11 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   journal is idle:
   1. A reap segment is expired when its `expires-at` has passed and it is not the active one. A segment that was
      never activated (a spare, or a dedicated segment whose append was cancelled) holds no body and counts as
-     expired.
+     expired, except a dedicated segment still in preparation or held by a pending append.
   2. Append a `Reaped { through: id }` frame for the highest id such that it and all lower ids are expired, and wait
-     until that frame's offset is synced. If the writer replies "no room" (section 5.4), try again next pass. If the
+     until that frame's offset is synced. The writer clamps `through` below the lowest reap id that is in
+     preparation, held by a pending append, or not yet allocated, so it never covers a segment a body may still go
+     into. If the writer replies "no room" (section 5.4), try again next pass. If the
      id covers the current spare, the writer drops it and the preparer makes a new spare with a higher id.
   3. Unlink those segments, then fsync `reap/`.
   Readers that still hold an unlinked segment open keep its blocks until they release it (section 10).
@@ -521,7 +527,8 @@ any executor; the crate starts no runtime. Blocking methods document that tokio 
 `spawn_blocking`.
 
 Errors: `Locked`, `Closed`, `Failed(cause)` (sticky), `NoSpace`, `TooLarge`, `NoReapTtl`, `ObserverPanicked`,
-`PositionLost`, `UnknownPosition`, `Corrupt { .. }`, `UnsupportedFormat { .. }`, `InvalidOptions`, `Io`.
+`PositionLost`, `UnknownPosition`, `Corrupt { .. }`, `UnsupportedFormat { .. }`, `InvalidOptions`,
+`InvalidPosition`, `Io`.
 
 Options with defaults: `sync_interval` 100 ms, `sync_trigger_bytes` 10 MiB, `segment_size` 32 MiB,
 `reap_segment_size` 1 MiB, `max_record` 16 MiB, `queue_bytes` 32 MiB, `max_batch_bytes` 1 MiB, `reap_ttl` none,
@@ -533,7 +540,8 @@ derived, `reap_interval` 30 s, `spare_segments` 1, `open_files` 32, `index_cache
 Memory: about `queue_bytes + 2 * max(max_batch_bytes, max_record) + index_cache_segments * 8 KiB + 32 B per segment
 + 16 B per generation`, plus caller-chosen read batch limits: about 65 MiB at the defaults when a 16 MiB record is in
 flight, a few MiB when records are small. Lower `max_record` and `queue_bytes` for small machines (requirement 20).
-Disk for an empty journal: two main segments (active and spare, 64 MiB) and two reap segments (2 MiB).
+Disk for an empty journal: two main segments (active and spare, 64 MiB) and one reap spare (1 MiB); reap
+segments are activated lazily (section 9).
 
 Dependencies: `tokio` (feature `sync`, plus `rt` for `spawn_blocking` under the default `tokio-rt` feature) and a
 CRC-32C implementation (a small crate or a table of about 40
@@ -694,6 +702,11 @@ section 4 item 2 asks.
 truncated (5.5); header salt checked (8.2); recovery bounds frame lengths by the bytes left (8.4); internal frames use
 a priority slot with replies, and the sync thread waits for the `Checkpoint` reply before publishing (6.1, 6.4);
 `close` does every sync on the sync thread (12); `queue_bytes <= u32::MAX` (13).
+
+**Diff check of revision 4 (2026-12-05).** A never-activated dedicated segment counted as expired could be reaped
+while its append was pending: the writer now clamps `through` below any reap id in preparation, pending or not yet
+allocated (9). The 8.8 exception for named spare-header segments was vacuous and is dropped. Also: the table rewrite
+is the one change before step 6; decode order; `InvalidPosition`; per-kind `full` at admission; empty-journal disk.
 
 Not taken: "keep reaping while failed". Reaping needs a durable `Reaped` frame first, which a failed journal cannot
 write, so it waits for the next open (section 7).

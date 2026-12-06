@@ -1030,8 +1030,8 @@ does every claim say measured or inferred?
 **Files:** `crates/durable-log/README.md`, crate docs in `src/lib.rs` (contract: visibility, durability, best-effort
 power-loss window, positions and generations, reapable bound as a target, filesystems, `Locked` after a bare drop),
 `.github/workflows/ci.yml` (a release job running `DLOG_SEEDS=2000` of `crash_sim`),
-`docs/results/phase1-durable-log.md` (each MUST and SHOULD with the test or measurement that shows it, measured vs inferred; line counts vs the
-1,800-2,600 / 2,800-4,200 estimate; open owner decisions).
+`docs/results/phase1-durable-log.md` (each MUST and SHOULD with the test or measurement that shows it, measured vs
+inferred; line counts vs the 1,800-2,600 / 2,800-4,200 estimate; open owner decisions).
 
 - [ ] Write; `RUSTDOCFLAGS=-D warnings cargo doc --no-deps -p durable-log` and `actionlint` pass. Commit.
 
