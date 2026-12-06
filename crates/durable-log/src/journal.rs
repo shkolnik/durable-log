@@ -60,12 +60,58 @@ pub(crate) struct Inner {
     pub env: Env,
     pub dir: PathBuf,
     pub fs_type: Option<String>,
-    /// One per thread; each sends its outcome as it exits. `close` takes and awaits them.
-    pub exits: Mutex<Vec<tokio::sync::oneshot::Receiver<Result<()>>>>,
-    /// Held until `close` drops it, or the threads exit after the last handle drops: the writer and sync threads
-    /// hold clones of the `Arc`.
-    pub lock: Arc<Mutex<Option<Box<dyn LockGuard>>>>,
+    /// Fed by the threads as they exit; holds `LOCK` until the last one is gone. Every `close` waits on it.
+    pub exits: Arc<ThreadExits>,
     pub read: ReadState,
+}
+
+/// The journal threads' exits (spec 12). The last thread out sets `Closed` (unless the journal failed), releases
+/// `LOCK`, wakes barrier and internal waiters, and only then marks the journal stopped. Every `close`, however many
+/// run and whether or not an earlier one was cancelled, waits for that mark.
+pub(crate) struct ThreadExits {
+    live: Mutex<usize>,
+    shared: Arc<Shared>,
+    lock: Mutex<Option<Box<dyn LockGuard>>>,
+    stopped: tokio::sync::watch::Sender<bool>,
+}
+
+impl ThreadExits {
+    /// `threads` journal threads are about to start; each calls `exited` once.
+    pub fn new(threads: usize, shared: Arc<Shared>, lock: Box<dyn LockGuard>) -> Arc<ThreadExits> {
+        Arc::new(ThreadExits {
+            live: Mutex::new(threads),
+            shared,
+            lock: Mutex::new(Some(lock)),
+            stopped: tokio::sync::watch::channel(false).0,
+        })
+    }
+
+    /// One thread is gone (or never started). The last call releases the lock and marks the journal stopped.
+    pub fn exited(&self) {
+        {
+            let mut live = lock(&self.live);
+            *live = live.saturating_sub(1);
+            if *live > 0 {
+                return;
+            }
+        }
+        {
+            let mut lifecycle = lock(&self.shared.lifecycle);
+            if matches!(*lifecycle, Lifecycle::Open | Lifecycle::Closing) {
+                *lifecycle = Lifecycle::Closed;
+            }
+        }
+        drop(lock(&self.lock).take());
+        self.shared.wake_waiters();
+        self.stopped.send_replace(true);
+    }
+
+    /// Waits until every thread exited and the lock is released. Cancel-safe.
+    async fn wait_stopped(&self) {
+        let mut rx = self.stopped.subscribe();
+        // The sender lives as long as `self`, so this only returns once the mark is set.
+        let _ = rx.wait_for(|stopped| *stopped).await;
+    }
 }
 
 impl Journal {
@@ -172,31 +218,17 @@ impl Journal {
 
     /// Drains accepted appends, certifies them on disk, stops the threads and releases the lock (spec 12).
     ///
-    /// Returns the journal's failure, if it failed. Other clones of this handle get `Closed` from then on.
+    /// Returns the journal's failure, if it failed. Other clones of this handle get `Closed` from then on. Every
+    /// `close` on any clone returns only once the threads have exited and the lock is released, also when an earlier
+    /// `close` was cancelled.
     pub async fn close(self) -> Result<()> {
         let inner = &self.inner;
         inner.begin_close();
-        let exits = std::mem::take(&mut *lock(&inner.exits));
-        let mut first = None;
-        for exit in exits {
-            // A thread that vanished without a word: its guard failed the journal, read below.
-            if let Ok(Err(e)) = exit.await {
-                first.get_or_insert(e);
-            }
+        inner.exits.wait_stopped().await;
+        match inner.shared.failed() {
+            Some(cause) => Err(Error::Failed(cause)),
+            None => Ok(()),
         }
-        {
-            let mut lifecycle = lock(&inner.shared.lifecycle);
-            if !matches!(*lifecycle, Lifecycle::Failed(_)) {
-                *lifecycle = Lifecycle::Closed;
-            }
-        }
-        // Barrier waiters re-check the lifecycle.
-        inner.shared.durable.send_modify(|_| {});
-        drop(lock(&inner.lock).take());
-        if let Some(cause) = inner.shared.failed() {
-            return Err(Error::Failed(cause));
-        }
-        first.map_or(Ok(()), Err)
     }
 }
 

@@ -288,9 +288,16 @@ impl Shared {
                 d.failed = Some(cause);
             }
         });
+        self.wake_waiters();
+        self.sync_kick.kick();
+    }
+
+    /// Wakes barrier and internal waiters so they re-read the lifecycle (after `Closed` or `Failed` is set).
+    pub fn wake_waiters(&self) {
+        self.durable.send_modify(|_| {});
+        self.visible.send_modify(|_| {});
         drop(lock(&self.synced.files));
         self.synced.changed.notify_all();
-        self.sync_kick.kick();
     }
 
     /// Wakes the sync thread for a pass that certifies (capture, sync, `Checkpoint`, publish). The flag is set before

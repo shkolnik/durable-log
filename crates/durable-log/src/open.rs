@@ -13,7 +13,7 @@ use crate::format::frame::{CheckpointState, GenerationStart, MainFrame, Payload,
 use crate::format::generations::{GenEntry, Generations};
 use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
 use crate::format::names::{GENERATIONS, LOCK, MAIN_DIR, REAP_DIR, segment_name};
-use crate::journal::{Inner, Journal};
+use crate::journal::{Inner, Journal, ThreadExits};
 use crate::options::Options;
 use crate::position::Generation;
 use crate::preparer::{Preparer, SpareError};
@@ -169,7 +169,8 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
 
     let admission = Arc::new(tokio::sync::Semaphore::new(options.queue_bytes));
     let (writer, inbox) = WriterHandle::new();
-    let lock_holder = Arc::new(Mutex::new(Some(lock_guard)));
+    // Two threads: the writer (which joins the preparer as it exits) and the sync thread.
+    let exits = ThreadExits::new(2, shared.clone(), lock_guard);
     let setup = WriterSetup {
         inbox,
         main_preparer: preparer.clone(),
@@ -185,27 +186,25 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
         max_batch_bytes: options.max_batch_bytes,
         sync_trigger_bytes: options.sync_trigger_bytes,
     };
-    let writer_exit = {
+    {
         let (shared2, env2) = (shared.clone(), env.clone());
-        spawn("durable-log-writer", &env, &shared, &lock_holder, None, move || run_writer(shared2, env2, setup))
-            .map_err(io_err(dir))?
-    };
+        spawn("durable-log-writer", &env, &shared, &exits, None, move || run_writer(shared2, env2, setup))
+            .map_err(io_err(dir))?;
+    }
     let sync_opts = SyncOpts { interval: options.sync_interval, trigger_bytes: options.sync_trigger_bytes };
-    let sync_exit = {
+    {
         let (shared2, env2, writer2) = (shared.clone(), env.clone(), writer.clone());
-        let spawned = spawn("durable-log-sync", &env, &shared, &lock_holder, Some(writer.clone()), move || {
+        let spawned = spawn("durable-log-sync", &env, &shared, &exits, Some(writer.clone()), move || {
             run_sync(shared2, env2, sync_opts, writer2)
         });
-        match spawned {
-            Ok(exit) => exit,
-            Err(e) => {
-                // The writer is running: fail the journal so it exits.
-                shared.fail(FailCause { what: "spawn the sync thread".into(), path: None, source: None });
-                writer.wake();
-                return Err(Error::Io { path: dir.to_path_buf(), source: e });
-            }
+        if let Err(e) = spawned {
+            // The writer is running: fail the journal so it exits. The sync thread never started.
+            shared.fail(FailCause { what: "spawn the sync thread".into(), path: None, source: None });
+            exits.exited();
+            writer.wake();
+            return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
-    };
+    }
 
     let read = ReadState::new(&options);
     Ok(Journal {
@@ -220,8 +219,7 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
             env,
             dir: dir.to_path_buf(),
             fs_type,
-            exits: Mutex::new(vec![writer_exit, sync_exit]),
-            lock: lock_holder,
+            exits,
             read,
         }),
     })
@@ -263,19 +261,17 @@ fn preparer_error(shared: &Shared, main_dir: &Path) -> Error {
 
 /// Starts a journal thread. The wrapper owns the `ThreadGuard` (its drop calls `thread_done`), runs `body` under
 /// `catch_unwind`, fails the journal on a panic or on a return while the journal is still open, wakes the writer
-/// (when given) so it sees that, sends the thread's outcome on the returned channel, and holds a clone of the lock
-/// holder until then.
+/// (when given) so it sees that, then reports its exit to `exits` (the last one out releases the lock).
 fn spawn(
     name: &str,
     env: &Env,
     shared: &Arc<Shared>,
-    lock_holder: &Arc<Mutex<Option<Box<dyn LockGuard>>>>,
+    exits: &Arc<ThreadExits>,
     writer: Option<WriterHandle>,
     body: impl FnOnce() + Send + 'static,
-) -> io::Result<tokio::sync::oneshot::Receiver<Result<()>>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
+) -> io::Result<()> {
     let (threads, clock) = (env.threads.clone(), env.clock.clone());
-    let (shared, lock_holder) = (shared.clone(), lock_holder.clone());
+    let (shared, exits) = (shared.clone(), exits.clone());
     let label = name.to_string();
     std::thread::Builder::new().name(label.clone()).spawn(move || {
         let guard = threads.enter(clock);
@@ -287,15 +283,10 @@ fn spawn(
         if let Some(writer) = writer {
             writer.wake();
         }
-        let outcome = match shared.failed() {
-            Some(cause) => Err(Error::Failed(cause)),
-            None => Ok(()),
-        };
-        let _ = tx.send(outcome);
-        drop(lock_holder);
+        exits.exited();
         drop(guard);
     })?;
-    Ok(rx)
+    Ok(())
 }
 
 #[cfg(all(test, feature = "fault-injection"))]

@@ -5,7 +5,9 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -496,6 +498,56 @@ fn close_drains_and_certifies() {
     let final_frame = disk.last().unwrap();
     assert_eq!(certified(final_frame), (1, seq(last)), "the final Checkpoint is not on disk: {final_frame:?}");
     assert_eq!(records(&disk).last().unwrap().seq, seq(last));
+}
+
+/// Polls `f` once with a waker that does nothing. A close that returns early is `Ready` on its first poll.
+fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Gate 2 review M2: two clones close while the final sync is held. Neither returns, and `LOCK` stays held, until
+/// the threads exit. With `cancel_first`, the first close future is dropped after one poll.
+fn concurrent_close(seed: u64, cancel_first: bool) {
+    let fx = open_armed(seed, Options::default(), |env| env.failpoints.set("sync.after_capture", FailAction::Hold, 0));
+    let p = fx.append(record(seed, 0)).unwrap();
+    let Fx { env, sim, rt, journal, .. } = fx;
+    let second_handle = journal.clone();
+    let mut first = Some(Box::pin(journal.close()));
+    assert!(poll_once(first.as_mut().unwrap().as_mut()).is_pending(), "close returned before the threads stopped");
+    if cancel_first {
+        first = None;
+    }
+    // Nothing synced before close, so the final pass is the first to reach this point.
+    env.failpoints.wait_until_held("sync.after_capture");
+    let mut second = Box::pin(second_handle.close());
+    assert!(poll_once(second.as_mut()).is_pending(), "a second close returned while the final sync runs");
+    let reopen = Journal::open_with(DIR, Options::default(), &env);
+    assert!(matches!(reopen, Err(Error::Locked)), "the lock was released early: {:?}", reopen.err());
+    env.failpoints.release("sync.after_capture");
+    let block = |f: Pin<Box<dyn Future<Output = durable_log::Result<()>>>>| {
+        rt.block_on(async { tokio::time::timeout(HANG, f).await.expect("close hung") })
+    };
+    block(second).unwrap();
+    if !cancel_first {
+        block(first.take().unwrap()).unwrap();
+    }
+    let threads = env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    let disk = scan_main(&*sim.disk_snapshot(), dir()).unwrap();
+    assert_eq!(records(&disk).last().unwrap().seq, seq(p));
+    assert_eq!(certified(disk.last().unwrap()), (1, seq(p)));
+    let again = Journal::open_with(DIR, Options::default(), &env);
+    assert!(matches!(again, Err(Error::UnsupportedFormat { .. })), "{:?}", again.err());
+}
+
+#[test]
+fn concurrent_close_waits_for_threads() {
+    concurrent_close(24, false);
+}
+
+#[test]
+fn cancelled_close_does_not_release_early() {
+    concurrent_close(25, true);
 }
 
 #[test]
