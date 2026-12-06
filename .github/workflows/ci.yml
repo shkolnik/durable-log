@@ -117,6 +117,36 @@ jobs:
           file "$bin"
           file "$bin" | grep -qE 'statically linked|static-pie linked'
 
+  # The seeded crash simulation (process kill, power loss, crash during reopen) with more seeds than the debug test
+  # job runs, in release so it stays within a few minutes. A failure prints its replay command (DLOG_SEED and
+  # DLOG_CRASH_AT); it is a defect to root-cause, never a flake to retry.
+  crash-sim:
+    name: crash_sim (release, 2000 seeds)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: .github/scripts/retry.sh -- rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release
+      - name: Fetch dependencies
+        run: .github/scripts/retry.sh -- cargo fetch --locked
+      - name: Build the crash simulation
+        run: cargo test --release -p durable-log --features fault-injection --locked --test crash_sim --no-run
+      - name: crash_sim, durable records
+        env:
+          DLOG_SEEDS: "2000"
+        run: cargo test --release -p durable-log --features fault-injection --locked --test crash_sim
+      - name: crash_sim, with reapable records
+        env:
+          DLOG_SEEDS: "2000"
+          DLOG_REAPABLE: "1"
+        run: cargo test --release -p durable-log --features fault-injection --locked --test crash_sim
+
   deny:
     name: cargo deny (advisories, licenses, sources)
     runs-on: ubuntu-24.04
@@ -141,7 +171,7 @@ jobs:
   ci-green:
     name: ci-green
     if: always()
-    needs: [lint, test, deny]
+    needs: [lint, test, crash-sim, deny]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

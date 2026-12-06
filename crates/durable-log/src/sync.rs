@@ -428,7 +428,7 @@ mod tests {
             {
                 // As the spawn wrapper does: the guard calls `thread_done` as it drops.
                 let _guard = env.threads.enter(env.clock.clone());
-                run_sync(shared, env, SyncOpts { interval: INTERVAL, trigger_bytes: 10 << 20 }, writer);
+                run_sync(shared, env, SyncOpts { interval: INTERVAL }, writer);
             }
             let _ = events.send(Event::Exited);
         })
