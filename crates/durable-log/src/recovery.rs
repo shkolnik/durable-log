@@ -51,6 +51,8 @@ pub(crate) struct Recovered {
     pub reap_next_id: u64,
     /// The activated reap segments that survive step 8 (ids above `reaped_through`), with their `expires-at`.
     pub reap_activated: BTreeMap<u64, i64>,
+    /// The highest `activated_at` among `reap_activated`, or 0: a journal clock reading too (spec 9).
+    pub reap_clock: i64,
     /// Inspect mode only.
     pub problems: Vec<String>,
     /// The seq the next record gets.
@@ -367,21 +369,24 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     // Step 8's plan: which reap segments go, and which stay in the reap book.
     let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
     let reap_next_id = reap.max_id.max(named) + 1;
+    let newest_active = reap.segs.iter().rev().find(|(_, s)| matches!(s.head, ReapHead::Active(_))).map(|(&id, _)| id);
     let mut reap_delete = Vec::new();
     let mut reap_activated = BTreeMap::new();
+    let mut reap_clock = 0;
     for (&id, s) in &reap.segs {
         match s.head {
             // Intentionally deleted: whatever the file holds, it goes.
             _ if id <= cert.reaped_through => reap_delete.push(id),
             ReapHead::Active(a) => {
                 reap_activated.insert(id, a.expires_at);
+                reap_clock = reap_clock.max(a.activated_at);
             }
             // No accepted `ReapRef` names it (the checks above end the prefix before one that does), and a stale
             // body in it is a secret to delete.
             ReapHead::Spare => reap_delete.push(id),
-            // A torn activation: reap ids are activated in order and the `ReapRef`s come after the activation, so
-            // a header torn by a crash has an id above every id a `ReapRef` names.
-            ReapHead::Damaged(why) if id > named && why != FOREIGN_SALT => {
+            ReapHead::Damaged(why)
+                if why != FOREIGN_SALT && torn_activation(id, &walk, &lower_bound, newest_active) =>
+            {
                 if mode == Mode::Inspect {
                     ctx.problems.push(format!("{}: {why} (deleted at the next open)", s.path.display()));
                 }
@@ -420,6 +425,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         next_main_id: e_at.segment_id + 1,
         reap_next_id,
         reap_activated,
+        reap_clock,
         problems: ctx.problems,
         next_seq,
         max_generation,
@@ -559,13 +565,20 @@ fn check_refs(reap: &ReapDir, walk: &Walk, salt: u64, ctx: &mut Ctx) -> Result<O
     Ok(None)
 }
 
-/// Why `at`'s body is not where its `ReapRef` says, or `None` if it is.
+/// Why `at`'s body is not where its `ReapRef` says, or its expiry is past its segment's `expires-at` (the writer
+/// never puts a body there, spec 9), or `None` if neither.
 fn check_ref(reap: &ReapDir, at: &RefAt, salt: u64) -> Result<Option<String>> {
     let r = &at.r;
     let Some(seg) = reap.segs.get(&r.reap_id) else {
         return Ok(Some(format!("reap segment {} is missing", r.reap_id)));
     };
     match seg.head {
+        ReapHead::Active(a) if a.expires_at != 0 && r.expiry > a.expires_at => {
+            return Ok(Some(format!(
+                "the ReapRef expires after its segment (expiry {}, expires-at {})",
+                r.expiry, a.expires_at
+            )));
+        }
         ReapHead::Active(a) if a.expires_at != 0 => {}
         ReapHead::Active(_) => return Ok(Some("the reap header has no expires-at".into())),
         ReapHead::Spare => return Ok(Some("the reap header was never activated".into())),
@@ -592,6 +605,23 @@ fn check_ref(reap: &ReapDir, at: &RefAt, salt: u64) -> Result<Option<String>> {
         return Ok(Some("bad reap body checksum".into()));
     }
     Ok(None)
+}
+
+/// Step 8: whether reap segment `id`, whose header does not parse, can only be a torn activation, so deleting it
+/// loses nothing (spec 8.8). No walked `ReapRef` may name it, and either:
+/// - its id is at or above the `next_reap_id` of `start`, the checkpoint the walk starts from: it was allocated
+///   after that checkpoint was written, so every `ReapRef` that could name it comes later, and the walk met none; or
+/// - its id is above every id a walked `ReapRef` names, and no reap segment with a higher id has a valid activated
+///   header: it is the newest reap segment, as one whose activation a crash cut is. Standard spares are activated
+///   in increasing order; a spare made before a later activated id is dropped, never activated.
+///
+/// Anything else is `Corrupt`.
+fn torn_activation(id: u64, walk: &Walk, start: &CheckpointState, newest_active: Option<u64>) -> bool {
+    if walk.refs.iter().any(|r| r.r.reap_id == id) {
+        return false;
+    }
+    let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
+    id >= start.next_reap_id || (id > named && newest_active.is_none_or(|n| n < id))
 }
 
 /// Step 8: unlink the reap segments `delete` names (covered by `reaped_through`, never activated, or with a torn

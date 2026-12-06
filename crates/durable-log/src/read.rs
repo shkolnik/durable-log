@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{CorruptDetail, Error, Result};
+use crate::failpoint::hit;
 use crate::format::frame::{
     FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload, parse_head,
 };
@@ -117,6 +118,7 @@ fn latest_unskipped(inner: &Inner) -> Result<Option<Record>> {
         max_records: usize::MAX,
         max_bytes: usize::MAX,
         keep_last: true,
+        candidate: None,
         durable: shared.durable.borrow().durable,
         done: false,
         last_seen: None,
@@ -125,10 +127,16 @@ fn latest_unskipped(inner: &Inner) -> Result<Option<Record>> {
     for (i, &seg) in segments.iter().enumerate().rev() {
         let sealed = seg.id < visible.segment_id;
         let limit = if sealed { seg.size } else { visible.end_offset };
-        let end = walk.segment(seg, sealed, limit, HEADER_LEN, seg.first_seq, Some(seg.generation))?;
-        check_segment_end(inner, segments, i, sealed, &end, last)?;
-        if let Some(record) = walk.records.pop() {
-            return Ok(Some(record));
+        loop {
+            walk.candidate = None;
+            let end = walk.segment(seg, sealed, limit, HEADER_LEN, seg.first_seq, Some(seg.generation))?;
+            check_segment_end(inner, segments, i, sealed, &end, last)?;
+            let Some(candidate) = walk.candidate.take() else { break };
+            if let Some(record) = walk.read_candidate(seg, candidate)? {
+                return Ok(Some(record));
+            }
+            // Its segment was reaped after the walk noted it: walk again, which now skips it.
+            walk.now = shared.journal_clock.now_wall();
         }
     }
     Ok(None)
@@ -220,6 +228,7 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         max_records,
         max_bytes: limits.max_bytes,
         keep_last: false,
+        candidate: None,
         durable,
         done: false,
         last_seen: None,
@@ -274,6 +283,16 @@ struct SegEnd {
     next_seq: u64,
 }
 
+/// For `latest`: the last record a read would return in a segment, noted without its body. Its frame passed the
+/// walk's checks.
+#[derive(Clone, Copy)]
+enum Candidate {
+    /// A `Record`; its bytes are `len` bytes at `offset` in the segment.
+    Record { at: Position, offset: u64, len: u32 },
+    /// A `ReapRef` that was neither expired nor reaped when the walk passed it.
+    Reap { at: Position, r: ReapRef },
+}
+
 /// One batch's walk over frames.
 struct Walk<'a> {
     inner: &'a Inner,
@@ -285,8 +304,10 @@ struct Walk<'a> {
     expect_at: Option<Position>,
     max_records: usize,
     max_bytes: usize,
-    /// For `latest`: keep only the last record returned, with no limits.
+    /// For `latest`: note only the last record a read would return, in `candidate`, without its body and with no
+    /// limits.
     keep_last: bool,
+    candidate: Option<Candidate>,
     durable: Option<Position>,
     /// The limits are reached.
     done: bool,
@@ -386,6 +407,20 @@ impl Walk<'_> {
                             ));
                         }
                         let record = match decoded {
+                            // `latest`: note the frame; only the last one's body is read, at the end.
+                            _ if self.keep_last => {
+                                match decoded {
+                                    Payload::Record(_) => {
+                                        let offset = offset + FRAME_HEAD as u64;
+                                        self.candidate = Some(Candidate::Record { at, offset, len });
+                                    }
+                                    Payload::ReapRef(r) if !self.skipped(&r) => {
+                                        self.candidate = Some(Candidate::Reap { at, r });
+                                    }
+                                    _ => {}
+                                }
+                                None
+                            }
                             Payload::Record(bytes) => Some((Class::Durable, bytes.to_vec())),
                             Payload::ReapRef(r) => match self.reap_body(&r, at) {
                                 Ok(body) => body.map(|b| (Class::Reapable, b)),
@@ -397,10 +432,6 @@ impl Walk<'_> {
                             // Expired or reaped (spec 10): skipped, not counted toward the limits.
                             None => self.last_seen = Some(at),
                             Some((class, bytes)) => {
-                                if self.keep_last {
-                                    self.records.clear();
-                                    self.bytes = 0;
-                                }
                                 if !self.records.is_empty() && self.bytes + bytes.len() > self.max_bytes {
                                     self.done = true;
                                     break Ok(SegEnd { offset, next_seq: expected });
@@ -436,12 +467,36 @@ impl Walk<'_> {
         result
     }
 
+    /// A reapable record a read skips: expired, or its segment is reaped (spec 10).
+    fn skipped(&self, r: &ReapRef) -> bool {
+        r.expiry <= self.now || r.reap_id <= lock(&self.inner.shared.reap).reaped_through
+    }
+
+    /// The record `latest` noted in segment `seg`, now with its body; `None` if its reap segment was reaped since.
+    fn read_candidate(&self, seg: SegMeta, candidate: Candidate) -> Result<Option<Record>> {
+        let (at, class, bytes) = match candidate {
+            Candidate::Record { at, offset, len } => {
+                let inner = self.inner;
+                let path = seg_path(inner, seg.id);
+                let file = inner.read.handle(inner, SegmentKind::Main, seg.id, &path)?;
+                let mut bytes = vec![0u8; len as usize];
+                file.read_exact_at(&mut bytes, offset).map_err(|source| Error::Io { path, source })?;
+                (at, Class::Durable, bytes)
+            }
+            Candidate::Reap { at, r } => match self.reap_body(&r, at)? {
+                Some(bytes) => (at, Class::Reapable, bytes),
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(Record { position: at, class, bytes, durable: Some(at) <= self.durable }))
+    }
+
     /// The body of a reapable record, or `None` when it is expired or its segment is reaped (spec 10). A missing or
     /// bad body is `Corrupt` unless a `Reaped` frame covers its segment by the time it is found.
     fn reap_body(&self, r: &ReapRef, at: Position) -> Result<Option<Vec<u8>>> {
         let inner = self.inner;
         let covered = || r.reap_id <= lock(&inner.shared.reap).reaped_through;
-        if r.expiry <= self.now || covered() {
+        if self.skipped(r) {
             return Ok(None);
         }
         let path = inner.dir.join(REAP_DIR).join(segment_name(r.reap_id));
@@ -558,7 +613,24 @@ impl ReadState {
             .storage
             .open(path, OpenMode::Read)
             .map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
-        Ok(lock(&self.handles).insert(id, file))
+        if kind != SegmentKind::Reap {
+            return Ok(lock(&self.handles).insert(id, file));
+        }
+        hit(&inner.env.failpoints, "read.before_cache_insert")
+            .map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
+        // The reaper raises `reaped_through` before it unlinks, then evicts. A segment covered by now may be gone
+        // already, after its eviction: its handle is used for this batch only, never cached (spec 10).
+        let mut handles = lock(&self.handles);
+        if id.1 <= lock(&inner.shared.reap).reaped_through {
+            return Ok(file);
+        }
+        Ok(handles.insert(id, file))
+    }
+
+    /// The ids of `kind` whose handles the cache holds.
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn cached(&self, kind: SegmentKind) -> Vec<u64> {
+        lock(&self.handles).files.iter().filter(|(k, _)| k.0 == kind).map(|(k, _)| k.1).collect()
     }
 
     /// Where to start looking for `target` in `seg`: `(offset, seq of the record there, generation)`. The segment

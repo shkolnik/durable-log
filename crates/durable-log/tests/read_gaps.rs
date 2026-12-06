@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use durable_log::testing::{ScannedKind, scan_main};
 use durable_log::{
-    Batch, Class, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimStorage, Start, Storage,
+    Batch, Class, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimOp, SimStorage, Start, Storage,
     TestClock, TestEnv,
 };
 
@@ -81,8 +81,12 @@ struct Fx {
 
 /// Opens a new journal and waits until the first spares are ready and every clock thread is parked.
 fn open(seed: u64) -> Fx {
+    open_with(seed, options())
+}
+
+fn open_with(seed: u64, options: Options) -> Fx {
     let (env, sim, clock) = TestEnv::sim(seed);
-    let journal = Journal::open_with(DIR, options(), &env).expect("open");
+    let journal = Journal::open_with(DIR, options, &env).expect("open");
     let fx = Fx { env, sim, clock, rt: rt(), journal: Some(journal) };
     wait_for("the spares", || {
         fx.sim.exists(&Path::new(DIR).join("main").join(format!("{:020}.seg", 2))).unwrap()
@@ -176,9 +180,13 @@ impl Fx {
     }
 
     fn reopen(&mut self) {
+        self.reopen_with(options());
+    }
+
+    fn reopen_with(&mut self, options: Options) {
         assert!(self.journal.is_none());
         self.env = self.env.after_crash(&self.sim);
-        self.journal = Some(Journal::open_with(DIR, options(), &self.env).expect("reopen"));
+        self.journal = Some(Journal::open_with(DIR, options, &self.env).expect("reopen"));
     }
 }
 
@@ -428,5 +436,30 @@ fn expired_tail_of_an_earlier_generation() {
     assert_eq!(d2.generation().get(), 2);
     assert_eq!(positions(&fx.follow_first(Start::At(r1)).unwrap().expect("a batch")), vec![d2]);
     assert_eq!(fx.j().latest().unwrap().unwrap().position, d2);
+    fx.close();
+}
+
+/// `latest` walking back reads only the body it returns (spec 10). After a reopen with a shorter TTL, many live
+/// reapable records lie before an expired one at the end; the walk notes candidates and reads one body at the end.
+#[test]
+fn latest_walk_back_reads_one_body() {
+    const LIVE: u64 = 40;
+    let mut long = options();
+    long.reap_ttl = Some(Duration::from_secs(3600));
+    let mut fx = open_with(7, long);
+    let live: Vec<Position> = (0..LIVE).map(|i| fx.reap(10 + i)).collect();
+    let journal = fx.journal.take().unwrap();
+    fx.block(journal.close()).expect("close");
+    fx.wait_threads();
+    fx.reopen();
+    fx.wait_sleepers();
+    let expiring = fx.reap(100);
+    assert_eq!(fx.j().latest().unwrap().unwrap().position, expiring);
+    fx.step(TTL);
+    let reads = fx.sim.op_count(SimOp::Read);
+    let latest = fx.j().latest().unwrap().unwrap();
+    let used = fx.sim.op_count(SimOp::Read) - reads;
+    assert_eq!((latest.position, latest.bytes), (live[LIVE as usize - 1], bytes(10 + LIVE - 1, 50)));
+    assert!(used < LIVE, "latest made {used} reads for {LIVE} live records before the expired one");
     fx.close();
 }

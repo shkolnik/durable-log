@@ -481,12 +481,8 @@ impl Preparer {
             spares: spares.max(1),
             on_failure,
         };
-        let threads = env.threads.clone();
-        let clock = env.clock.clone();
-        let handle = std::thread::Builder::new()
-            .name("durable-log-preparer".into())
-            .spawn(move || {
-                let _guard = threads.enter(clock);
+        let handle = env
+            .spawn("durable-log-preparer", move || {
                 if catch_unwind(AssertUnwindSafe(|| job.run(next_id))).is_err() {
                     (job.on_failure)(FailCause { what: "preparer thread panicked".into(), path: None, source: None });
                 }
