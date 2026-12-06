@@ -470,8 +470,35 @@ fn zero_and_max_size_read_back() {
     ];
     let too_large = fx.block(fx.journal.append(vec![0; max + 1], Class::Durable));
     assert!(matches!(too_large, Err(Error::TooLarge { .. })));
-    // One record per batch: the large ones exceed the default byte limit alone.
     assert_same(&fx.read_all(Start::Beginning, Limits::default()), &want);
-    assert_same(&fx.read_all(Start::Beginning, limits(1, 1)), &want);
+    // A byte limit below every record: one record per batch, the empty ones included.
+    assert_same(&fx.read_all(Start::Beginning, limits(1000, 0)), &want);
     fx.close().unwrap();
+}
+
+/// The same reads through real files and the system clock.
+#[test]
+fn reads_on_real_storage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let journal = Journal::open(tmp.path().join("j"), small_segments()).unwrap();
+    let rt = rt();
+    let mut want = Vec::new();
+    for i in 0..200u64 {
+        let bytes = if i % 40 == 39 { vec![i as u8; 300 * KIB] } else { record(14, i) };
+        let p = rt.block_on(journal.append(bytes.clone(), Class::Durable)).unwrap();
+        want.push((p, bytes));
+    }
+    let mut got = Vec::new();
+    let mut cursor = Start::Beginning;
+    loop {
+        let batch = journal.read(cursor, limits(64, MIB)).unwrap();
+        if batch.records.is_empty() {
+            break;
+        }
+        cursor = batch.next;
+        got.extend(batch.records);
+    }
+    assert_same(&got, &want);
+    assert_eq!(journal.latest().unwrap().unwrap().position, want[199].0);
+    rt.block_on(journal.close()).unwrap();
 }

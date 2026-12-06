@@ -113,7 +113,8 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
     let Some(last) = visible.last else {
         return Ok(empty);
     };
-    let segments: Vec<SegMeta> = catalog.main.iter().filter(|s| s.id <= visible.segment_id).copied().collect();
+    // Ids increase along the catalog, and first seqs never decrease.
+    let segments = &catalog.main[..catalog.main.partition_point(|s| s.id <= visible.segment_id)];
     let Some(first) = segments.first() else {
         return Ok(empty);
     };
@@ -122,7 +123,7 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         return Ok(empty);
     }
     // The last segment whose first seq is at or below the target holds it.
-    let Some(mut i) = segments.iter().rposition(|s| s.first_seq <= target) else {
+    let Some(mut i) = segments.partition_point(|s| s.first_seq <= target).checked_sub(1) else {
         return Err(Error::UnknownPosition(Position::new(Generation::new(first.generation), target)));
     };
 
