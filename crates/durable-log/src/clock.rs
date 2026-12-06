@@ -65,12 +65,22 @@ impl Kick {
             // Taking the lock orders this after a sleeper's flag check: it is either waiting or will see the flag.
             // A thread parked on this kick stops counting as a sleeper now, not when it next gets the lock, so a test
             // that waits for `sleepers()` never mistakes a kicked thread for a parked one.
+            //
+            // Invariant: a kick takes a thread out of `sleepers` only while the flag that thread will consume is
+            // still set, checked under the clock lock (clock lock, then kick lock: the order `sleep_until` uses).
+            // Between setting the flag above and this point, another wake-up (a kick on another `Kick`, or a spurious
+            // one) may let the sleeper take the flag, return and park again on this kick; removing it then would wake
+            // it with no flag, out of `sleepers`, and it would report `Deadline` though time never moved. So a parked
+            // thread missing from `sleepers` either has a flag to take or was woken by `advance` (its deadline
+            // passed). Kicks never touch `woken`.
             let mut test = lock(&shared.state);
-            let me = self as *const Kick as usize;
-            let kicked: Vec<_> = test.parked_on.iter().filter(|(_, k)| **k == me).map(|(id, _)| *id).collect();
-            for id in kicked {
-                test.parked_on.remove(&id);
-                test.sleepers.remove(&id);
+            if lock(&self.state).kicked {
+                let me = self as *const Kick as usize;
+                let kicked: Vec<_> = test.parked_on.iter().filter(|(_, k)| **k == me).map(|(id, _)| *id).collect();
+                for id in kicked {
+                    test.parked_on.remove(&id);
+                    test.sleepers.remove(&id);
+                }
             }
             drop(test);
             shared.wake.notify_all();
@@ -384,6 +394,49 @@ mod tests {
             assert_eq!(rx.recv_timeout(HANG).expect("hung"), Wake::Kicked);
             again_tx.send(()).unwrap();
         }
+    }
+
+    /// Gate 2 re-review MJ2: a thread that took its kick through another kick's wake-up and parked again on the same
+    /// kick must not be pulled out of `sleepers` by the first kick's late removal. It would wake with no flag and
+    /// report `Deadline` though the clock never moved.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn late_kick_removal_never_reports_a_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const WAKES: usize = 20_000;
+        let clock = TestClock::new(0);
+        let (k1, k2) = (Arc::new(Kick::new()), Arc::new(Kick::new()));
+        // Registers the clock on `k2`, so its kicks wake the clock's sleepers too.
+        k2.kick();
+        assert_eq!(clock.sleep_until(Duration::from_secs(3600), &k2), Wake::Kicked);
+        let stop = Arc::new(AtomicBool::new(false));
+        let kicker = |k: &Arc<Kick>| {
+            let (k, s) = (k.clone(), stop.clone());
+            thread::spawn(move || {
+                while !s.load(Ordering::SeqCst) {
+                    k.kick();
+                }
+            })
+        };
+        let kickers = [kicker(&k1), kicker(&k2)];
+        let (c, k, s) = (clock.clone(), k1.clone(), stop.clone());
+        let sleeper = thread::spawn(move || {
+            let mut deadline_after = None;
+            for i in 0..WAKES {
+                if c.sleep_until(Duration::from_secs(3600), &k) == Wake::Deadline {
+                    deadline_after = Some(i);
+                    break;
+                }
+            }
+            s.store(true, Ordering::SeqCst);
+            deadline_after
+        });
+        let deadline_after = run_bounded(move || sleeper.join().unwrap());
+        for k in kickers {
+            k.join().unwrap();
+        }
+        assert_eq!(deadline_after, None, "Deadline though the clock never moved");
+        assert_eq!(clock.now(), Duration::ZERO);
     }
 
     #[cfg(feature = "fault-injection")]
