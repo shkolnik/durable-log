@@ -187,11 +187,10 @@ impl Writer {
         batch
     }
 
-    /// Replies and gives the request's admission bytes back.
+    /// Gives the request's admission bytes back, then replies, so a caller that has its reply sees the bytes free.
     fn finish(&self, req: Request, result: Result<Position>) {
-        let permits = req.permit_bytes as usize;
+        self.admission.add_permits(req.permit_bytes as usize);
         let _ = req.reply.send(result);
-        self.admission.add_permits(permits);
     }
 
     fn failed_error(&self) -> Error {
