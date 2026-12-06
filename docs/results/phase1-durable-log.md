@@ -1,8 +1,7 @@
 # Phase 1: the durable-log crate
 
-Date: 2026-12-06. Status: gates 1-5 merged; gate 6 in progress. This file is gate 6 unit C. The benchmark (unit A)
-and filesystem qualification (unit B) sections are placeholders until those units report. The gate 6 review has not
-run yet.
+Date: 2026-12-06. Status: gates 1-5 merged; gate 6 units A, B and C merged, with the benchmark and filesystem
+qualification results filled in. The gate 6 review has not run yet.
 
 "Measured" means a test or a run that was executed and seen to pass. "Inferred" means it follows from the design or
 the code, but no test or run shows it directly. Tests named below pass on the commit of this file with
@@ -10,11 +9,11 @@ the code, but no test or run shows it directly. Tests named below pass on the co
 
 ## Answer
 
-The crate implements every MUST of `docs/requirements.md` except one that waits for a measurement: requirement 18
-(quiet-machine latency) needs the gate 6 benchmark. Of the 20 MUST items, 14 are met with measured evidence, 5 are
-met with measured evidence plus a part that is inferred, and 1 is pending. Of the 13 SHOULD items, 7 are measured, 4
-are partly inferred, and 2 (latency and throughput under load) are pending the benchmark. Nothing is known to be
-unmet. The gaps are listed below.
+The crate implements every MUST of `docs/requirements.md`. Of the 20 MUST items, 15 are met with measured evidence
+and 5 with measured evidence plus a part that is inferred. Of the 13 SHOULD items, 9 are measured and 4 are partly
+inferred. One SHOULD is met only in one reading: under CPU + fsync load, plain appends have p99 13 ms, but with 1 in
+50 appends waiting on a barrier the p99 of all appends is 137 ms (owner decision 8 below). Filesystem qualification
+passed on ext4, XFS and overlayfs in a QEMU guest, including replay to 2,377 flush points. The gaps are listed below.
 
 The contract, in plain words, is the crate's README (`crates/durable-log/README.md`), which is also the rustdoc
 front page. Its example runs as a doc test.
@@ -39,7 +38,7 @@ part is counted on its own. The summary comes first; the evidence for each item 
 | 13 | MUST | Reopen quickly after an unclean shutdown | Measured (operation counts); time inferred |
 | 14 | MUST | Fail loud below the certified position | Measured |
 | 15 | MUST | Sync off the append path | Measured in parts; end to end inferred |
-| 18 | MUST | Quiet-machine latency in low ms | Pending: gate 6 unit A |
+| 18 | MUST | Quiet-machine latency in low ms | Measured |
 | 21 | MUST | Tokio writers and readers; no fsync on a worker | Measured; no-fsync part inferred |
 | 22 | MUST | Refuse a second process | Measured in-process; cross-process inferred |
 | 23 | MUST | Cancellation never reorders or orphans | Measured |
@@ -49,8 +48,8 @@ part is counted on its own. The summary comes first; the evidence for each item 
 | 8 | SHOULD | Bounded range and latest reads with a cursor | Measured |
 | 12 | SHOULD | Bound and state the power-loss window | Stated; measured on the Phase 0 prototype only |
 | 13 | SHOULD | Open time does not scale with history | Measured, with a limit |
-| 16 | SHOULD | p99 at or under about 100 ms under load | Pending: gate 6 unit A |
-| 17 | SHOULD | At least 100 appends/s under load | Pending: gate 6 unit A |
+| 16 | SHOULD | p99 at or under about 100 ms under load | Measured: met for plain appends; not with barriers |
+| 17 | SHOULD | At least 100 appends/s under load | Measured |
 | 19 | SHOULD | Reader cost proportional to new records | Measured (lookups); followers inferred |
 | 20 | SHOULD | Explicit memory bound, small machines | Inferred |
 | 26 | SHOULD | Pure Rust, few deps, permissive licenses | Measured |
@@ -113,7 +112,8 @@ unmet. SHOULD (13): 7 measured (8, 13, 19, 26, 27, 28, 31); 4 partly inferred (1
     `journal.rs`). `barrier_not_held_by_spare_fill`; `publishes_only_captured_prefix` (the writer goes on while a
     sync is held, with a stub writer); `sync_passes_do_not_chain_under_steady_appends`. No end-to-end test appends
     while a real sync is held. Phase 0 measured the design on a prototype.
-18. Quiet latency. Pending: gate 6 unit A. Phase 0 prototype, not the crate: bursty p99 0.32 ms on a quiet machine.
+18. Quiet latency. Gate 6 benchmark, quiet cell: plain appends p99 0.29 ms (same as the no-sync control), barrier
+    appends p50 1.85 ms, p99 2.89 ms. See "Benchmark".
 21. Tokio. `observer_runs_in_order_before_reply` (50 concurrent tasks), `cancelled_appends_keep_order`, the follower
     tests. Async methods await only `tokio::sync` primitives; `Follower::next_batch` reads under `spawn_blocking`;
     every fsync runs on the sync, preparer or reaper thread, or in `open`, which is documented as blocking (code).
@@ -139,9 +139,10 @@ unmet. SHOULD (13): 7 measured (8, 13, 19, 26, 27, 28, 31); 4 partly inferred (1
    unbounded run of skipped records (spec 10).
 12. Power-loss window. Stated as best effort in the README (owner decision 3). `size_trigger_syncs_without_tick`,
     `missed_ticks_skipped`. The window was measured only on the Phase 0 prototype: 0.4-0.7 s under heavy fsync
-    load. The crate's window is pending gate 6 unit A (the benchmark reports exposure).
-16, 17. Latency and throughput under load. Pending: gate 6 unit A. Phase 0 prototype with a pre-filled file: p99
-    1.5-1.9 ms, 841 appends/s.
+    load. The crate does not report sync durations, so the gate 6 benchmark could not measure its window (see
+    "Benchmark"; inferred to match the prototype).
+16, 17. Latency and throughput under load. Gate 6 benchmark, CPU + fsync cell: plain appends p99 13.1 ms (no-sync
+    control 11.7 ms); all appends, barriers included, p99 137 ms; 518 appends/s. See "Benchmark" and owner decision 8.
 19. Reader cost. `index_bounds_lookup_reads` (reads per lookup), `sparse_index_spacing_and_lru`. A follower at the
     tail reads from its cursor and needs no index (code).
 20. Memory. The bound is stated in the README and spec 13: about 65 MiB at peak at the defaults with a 16 MiB record
@@ -177,8 +178,9 @@ unmet. SHOULD (13): 7 measured (8, 13, 19, 26, 27, 28, 31); 4 partly inferred (1
 
 ## Benchmark
 
-**Pending: gate 6 unit A.** The coordinator fills this section from the unit A results. Commands (plan, gate 6 unit
-A), from the repository root:
+Measured 2026-12-06 with the Phase 0 harness on one machine: `quiet` and `cpu-fsync` cells, bursty mode, 30 s per run,
+3 runs per store. Stores run in rotating order within each repetition. Raw JSON, the generated tables and the run
+metadata are in `docs/results/phase1-data/bench/`. Commands, from the repository root:
 
 ```sh
 CELLS="quiet cpu-fsync" MODES=bursty STORES="durable-log-crate durable-log-nosync durable-log-prewritten" \
@@ -186,26 +188,76 @@ CELLS="quiet cpu-fsync" MODES=bursty STORES="durable-log-crate durable-log-nosyn
 target/release/write-speed report target/bench-results/g6
 ```
 
-Acceptance (spec 16): append p99 under CPU + fsync load within 2x of `durable-log-nosync` from the same run, and at
-or under 100 ms, with 32 MiB segments so that rollovers and the preparer run during the measurement. Report also the
-barrier latency, syncs per second, the worst append during a sync, and the exposure (the crate's real power-loss
-window). Raw results go under `docs/results/phase1-data/bench/`.
+`durable-log-crate` is the real crate with default options (32 MiB segments, 100 ms sync interval, 10 MiB size
+trigger) and, like Phase 0's `durable-log-barrier`, 1 append in 50 calls `append_durable`. The two other stores are
+the Phase 0 controls: `durable-log-nosync` never syncs, and `durable-log-prewritten` is the Phase 0 prototype with a
+pre-filled file. Values are the median of 3 runs, with [min-max]; latencies in ms (measured).
+
+| Cell | Store | appends/s | p99, all appends | p99, non-barrier | non-barrier max | barrier p50 / p99 | sync passes/s |
+|---|---|---|---|---|---|---|---|
+| quiet | nosync | 923 | 0.289 | 0.289 | 0.497 | - | 0 |
+| quiet | prewritten | 926 | 0.301 | 0.301 | 0.483 | - | 10 |
+| quiet | crate | 920 | 1.85 [1.77-1.90] | 0.293 [0.287-0.300] | 0.708 | 1.85 / 2.89 | 56 |
+| cpu-fsync | nosync | 822 | 11.7 [3.75-20.0] | 11.7 [3.75-20.0] | 167 | - | 0 |
+| cpu-fsync | prewritten | 825 | 14.4 [13.1-15.6] | 14.4 [13.1-15.6] | 138 | - | 7 |
+| cpu-fsync | crate | 518 [512-747] | 137 [42.6-147] | 13.1 [3.55-18.2] | 87.0 | 137 / 363 | 12 |
+
+**Acceptance (spec 16): append p99 under CPU + fsync load within 2x of the no-sync control and at or under 100 ms.**
+
+- **Plain appends: met (measured).** Non-barrier p99 is 13.1 ms against the control's 11.7 ms in the same run, 1.1x,
+  and under 100 ms. The worst plain append (87 ms) is below the control's (167 ms).
+- **All appends, barriers included: not met (measured).** The all-appends p99 is 137 ms. Barrier appends are 2% of
+  appends, more than the 1% tail, so the p99 falls among them. Each waits for a real `fdatasync`, and under this
+  load one takes 100-400 ms (Phase 0 measured the same on the prototype). This is the cost of the barrier, not a
+  stall of the append path.
+- Which reading the spec means is an owner decision (listed below). The coordinator's reading: the comparison is
+  like for like only for plain appends, because the control has no barriers.
+
+**Other results (measured unless marked).**
+
+- Quiet (requirement 18): plain appends p99 0.29 ms, the same as the no-sync control; barrier appends p50 1.85 ms,
+  p99 2.89 ms.
+- Throughput under load (requirement 17): 518 appends/s median, at least 100 by a wide margin. It is lower than the
+  controls (822) because the workload is closed-loop: each caller waits for its barrier append before it goes on
+  (inferred from the barrier latency; the plain-append latency is the same as the controls').
+- One run of three was faster (747 appends/s, all-appends p99 42.6 ms), so the fsync load varies between runs.
+- Barrier latency under load: p50 137 ms, p99 363 ms, max 466 ms. Compare the consumer's current journal: one
+  fsynced commit per record, p50 195 ms, p99 1,085 ms, about 12 per action. With the crate only the records that
+  must survive a power loss wait, and one fsync covers all records before them.
+- Sync passes per second count passes that synced a file. Each barrier causes about two (the certifying pass, then
+  a short pass that syncs its `Checkpoint`), so the count is above the timer's 10/s.
+- Not measured for the crate: sync durations and the exposure (the real power-loss window). The crate exposes a
+  sync pass count only (`Info::syncs`), so these columns are empty for it. The window stays as Phase 0 measured it on
+  the prototype: 0.4-0.7 s under heavy fsync load (inferred to carry over; same sync design).
 
 ## Filesystem qualification
 
-**Pending: gate 6 unit B.** The coordinator fills this section from the unit B results, and replaces the marker in
-the README's "Filesystems" section. Commands (plan, gate 6 unit B; the scripts run inside a QEMU guest, owner
-decision 7):
+Measured 2026-12-06 in a QEMU system guest under KVM (owner decision 7). The guest boots the host's distribution
+kernel with its modules and a small initramfs; the test is root inside the guest, and the host needs no root and
+no Docker. Scripts and how to run them: `qualify/README.md`. Outputs: `docs/results/phase1-data/qualify/`.
 
-```sh
-qualify/overlayfs.sh      # overlay filesystem as Docker mounts it: real-storage tests and crash_process; prints fs_type
-qualify/xfs-loop.sh       # XFS and ext4 on a virtual disk: crash_process and stable-pages behavior
-qualify/dm-log-writes.sh  # replay to every flush point on ext4 and XFS; open and check the witness at each
-```
+| Script | What it shows | Result (measured) |
+|---|---|---|
+| `qualify/overlayfs.sh` | Overlay mounted as Docker's overlay2 does (statfs magic `0x794c7630`, `fs_type` `overlay`). Real-storage tests, `crash_process` plain and reapable, witness-checked workloads; a journal in a lower layer opens through the overlay and is copied up. | All pass |
+| `qualify/xfs-loop.sh` | `crash_process` plain and reapable on ext4 and XFS; append latency with the block queue's stable-pages flag off and on. | All pass; stable pages raise p99 about 1.5x and p99.9 about 2x, and add 120-160 ms stalls on XFS |
+| `qualify/dm-log-writes.sh` | The journal's filesystem on a dm-log-writes target; a Rust tool replays the block log to every flush or FUA point, opens the journal twice there and checks the witness (barrier and certified-durable records present and identical). | 1,205 flush points on ext4 and 1,172 on XFS, 6 workloads each (half reapable), 0 failures |
+| `qualify/guest-kill.sh` | The host kills QEMU at a random time mid-workload (journal disk `cache=none`); a second boot checks the witness under power-loss rules. | 20 of 20 on ext4, 20 of 20 on XFS |
 
-See `qualify/README.md` once unit B lands for the exact arguments. Outputs go under
-`docs/results/phase1-data/qualify/`. tmpfs is restart-only storage and is documented as such; copy-on-write
-filesystems are not qualified.
+Seeded bugs (`teeth.txt`), each put back by hand and then reverted:
+
+- No `fdatasync` at all, or main segments never synced: caught by the replay and the kill tests on both filesystems.
+- The preparer skips its directory fsync after a rename: caught only by the replay on ext4 (12 failed points), not
+  on XFS and not by 8 kills. The kill test cannot replace the block-level replay.
+
+Limits:
+
+- The replay follows write order and stops only at flush or FUA points. Reordering inside a disk cache is covered only
+  by the simulated disk (gate 3).
+- The QEMU kill keeps completed writes in order: it adds random timing and torn in-flight writes, not reordering.
+- Overlay power loss is inferred from ext4 and XFS below it; the overlay script checks process kills and copy-up.
+- Guest timing is not hardware timing. On ext4, 3-4 stalls of 130-150 ms per 10 s run appear with stable pages off
+  and on; the cause was not found (inferred: ext4 journal commits on the throttled virtual disk).
+- tmpfs is restart-only storage; copy-on-write filesystems are not qualified.
 
 ## Size
 
@@ -299,12 +351,20 @@ Still open:
 4. **Every open writes up to one segment of zeros.** A gate 3 review fix zeroes the rest of the active segment on
    every open (up to 32 MiB, synced) so that a failed sync can never bring a stale tail back. A service that
    restarts often, or a small machine, pays that each time. Options: accept; or a smaller default `segment_size`.
-   My lean: accept, and measure open time in unit B.
+   My lean: accept. Open time was not measured in gate 6.
 5. **One read batch can pass an unbounded run of skipped records** (accepted for v1 by the gate 5 review). Confirm.
 6. **How the consumer gets the crate.** The first consumer uses it through Cargo only. Options: publish 0.1.0 on
    crates.io; or a git dependency pinned to a tag. My lean: a git tag until the gate 6 results are in, then
    crates.io.
-7. **Adopt in the first consumer** once the gate 6 benchmark and qualification results are in.
+7. **Adopt in the first consumer** now that the gate 6 benchmark and qualification results are in.
+8. **What the load acceptance measures.** Spec 16 asks for append p99 under CPU + fsync load within 2x of the no-sync
+   control and at or under 100 ms. Plain appends meet it (13.1 ms against 11.7 ms). All appends together do not
+   (137 ms), because the benchmark makes 2% of appends wait on a barrier, and each waits for an `fdatasync` that
+   takes 100-400 ms under this load. Options: accept, reading the target as plain appends (the control has no
+   barriers); or count barriers in, which no design with real fsyncs meets at this barrier rate. My lean: accept.
+9. **Sync timing in `Info`.** The crate reports a count of sync passes, not their durations, so the benchmark cannot
+   measure the crate's real power-loss window. Options: add a total and a maximum sync time to `Info` (small, public
+   API); or leave it. My lean: add it in a follow-up.
 
 Engineering items left open by the gate reviews, with no owner decision needed: the journal's own handle count with
 tiny segments (gate 4); only the current segment's handle is pinned per batch (gate 4); `UnknownPosition` below the

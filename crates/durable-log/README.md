@@ -170,8 +170,8 @@ worker.
 
 Linux only. Static musl builds for x86-64 and aarch64 are tested in CI.
 
-- ext4, XFS and Docker overlayfs: to be qualified. Pending: gate 6 unit B (filesystem qualification).
-  <!-- Gate 6 unit B: replace this item with the qualification result. -->
+- ext4, XFS and Docker overlayfs: qualified in a QEMU guest. Replay of a block log to every flush point, whole-VM
+  kills and process kills all passed; see `docs/results/phase1-durable-log.md` and `qualify/README.md`.
 - tmpfs: restart-only storage. Records survive a process restart, not a reboot.
 - Copy-on-write or compressing filesystems (btrfs, ZFS): not qualified. They can return `ENOSPC` on the append path,
   which fails the journal.
