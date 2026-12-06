@@ -90,10 +90,11 @@ pub struct ThreadTracker {
 }
 
 impl ThreadTracker {
-    /// Every journal thread holds the returned guard for its whole life.
-    pub fn enter(self: &Arc<Self>) -> ThreadGuard {
+    /// Every journal thread holds the returned guard for its whole life. Dropping it, also when the thread panics,
+    /// calls `clock.thread_done()`, so journal threads never call `thread_done` themselves.
+    pub fn enter(self: &Arc<Self>, clock: Arc<dyn Clock>) -> ThreadGuard {
         *self.live.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        ThreadGuard { tracker: self.clone() }
+        ThreadGuard { tracker: self.clone(), clock }
     }
 
     pub fn live(&self) -> usize {
@@ -109,13 +110,16 @@ impl ThreadTracker {
     }
 }
 
-/// Dropping it marks the thread exited.
+/// Dropping it tells the clock the thread is done (a test clock stops waiting for it), then marks the thread exited.
+/// Drop it on the thread that entered.
 pub struct ThreadGuard {
     tracker: Arc<ThreadTracker>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Drop for ThreadGuard {
     fn drop(&mut self) {
+        self.clock.thread_done();
         let mut live = self.tracker.live.lock().unwrap_or_else(|e| e.into_inner());
         *live -= 1;
         self.tracker.changed.notify_all();
@@ -129,12 +133,45 @@ mod tests {
     #[test]
     fn tracker_counts_and_waits() {
         let tracker = Arc::new(ThreadTracker::default());
-        let guard = tracker.enter();
+        let guard = tracker.enter(Arc::new(SystemClock));
         assert_eq!(tracker.live(), 1);
         let t = tracker.clone();
         let h = std::thread::spawn(move || t.wait_all_exited());
         drop(guard);
         h.join().unwrap();
         assert_eq!(tracker.live(), 0);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn guard_settles_a_thread_that_panics_after_waking() {
+        use crate::clock::{Kick, TestClock};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        // Hang guard only: turns a hang into a failure. Never a timing assertion.
+        const HANG: Duration = Duration::from_secs(60);
+
+        let clock = TestClock::new(0);
+        let tracker = Arc::new(ThreadTracker::default());
+        let (c, t) = (clock.clone(), tracker.clone());
+        let worker = thread::spawn(move || {
+            let _guard = t.enter(c.clone());
+            c.sleep_until(Duration::from_millis(100), &Kick::new());
+            panic!("a journal thread dies after waking");
+        });
+        while clock.sleepers() == 0 {
+            thread::yield_now();
+        }
+        // `advance` waits for the woken thread; the guard's drop must settle it.
+        let (tx, rx) = mpsc::channel();
+        let c = clock.clone();
+        thread::spawn(move || {
+            c.advance(Duration::from_millis(100));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(HANG).expect("advance hung on a dead thread");
+        assert!(worker.join().is_err());
+        tracker.wait_all_exited();
     }
 }

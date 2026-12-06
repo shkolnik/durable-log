@@ -9,7 +9,7 @@ pub trait Clock: Send + Sync + 'static {
     /// Monotonic, arbitrary origin.
     fn now(&self) -> Duration;
     fn sleep_until(&self, deadline: Duration, kick: &Kick) -> Wake;
-    /// Called by a journal thread as it exits.
+    /// Called as a journal thread exits, by the thread's `ThreadGuard` drop (also on panic).
     fn thread_done(&self) {}
 }
 
@@ -124,7 +124,7 @@ struct TestState {
     mono: Duration,
     /// Parked threads and their deadlines.
     sleepers: std::collections::HashMap<std::thread::ThreadId, Duration>,
-    /// Threads woken by `advance` that have not yet slept again or called `thread_done`.
+    /// Threads woken by `advance` that have not yet parked again or called `thread_done`.
     woken: std::collections::HashSet<std::thread::ThreadId>,
 }
 
@@ -140,9 +140,10 @@ impl Kick {
 
 /// A clock tests move by hand. Feature `fault-injection` only.
 ///
-/// Idle-wait rule: a thread woken by `advance` must call `sleep_until` again or `thread_done` without first
-/// blocking on anything that waits for time. `advance` returns only when every thread it woke has done so, so a
-/// test sees the effects of each tick before it goes on. Waiting for work or for a reply already on its way is fine.
+/// Idle-wait rule: a thread woken by `advance` must get back to parking in `sleep_until`, or exit (its
+/// `ThreadGuard` calls `thread_done`), without first blocking on anything that waits for time. `advance` returns
+/// only when every thread it woke has parked again or is done, so a test sees the effects of each tick (several ticks
+/// if the step covers them) before it goes on. Waiting for work or for a reply already on its way is fine.
 #[cfg(feature = "fault-injection")]
 pub struct TestClock {
     shared: Arc<TestShared>,
@@ -164,8 +165,8 @@ impl TestClock {
             }),
         })
     }
-    /// Wakes sleepers whose deadline passed and returns only when each woken thread has called `sleep_until` again
-    /// or `thread_done`.
+    /// Wakes sleepers whose deadline passed and returns only when each woken thread has parked in `sleep_until`
+    /// again or called `thread_done`. Calls that return at once (a passed deadline or a pending kick) do not count.
     pub fn advance(&self, d: Duration) {
         let shared = &self.shared;
         let mut state = lock(&shared.state);
@@ -202,14 +203,16 @@ impl Clock for TestClock {
         let shared = &self.shared;
         let me = std::thread::current().id();
         let mut state = lock(&shared.state);
-        if state.woken.remove(&me) {
-            shared.settled.notify_all();
-        }
+        // A thread `advance` woke stays in `woken` through calls that return at once (a pending kick or a passed
+        // deadline): it is still running that tick. It settles only when it parks or calls `thread_done`.
         if kick.take_or_register(shared) {
             return Wake::Kicked;
         }
         if state.mono >= deadline {
             return Wake::Deadline;
+        }
+        if state.woken.remove(&me) {
+            shared.settled.notify_all();
         }
         state.sleepers.insert(me, deadline);
         loop {
@@ -423,5 +426,77 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         assert_eq!(jc.now_wall(), 103_000_000_000);
         assert!(jc.behind());
+    }
+
+    /// A 100 ms ticker that counts wakes and yields a while before each count, so a test thread released too early
+    /// would see a stale count.
+    #[cfg(feature = "fault-injection")]
+    fn spawn_ticker(
+        clock: &Arc<TestClock>,
+        interval: Duration,
+    ) -> (Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicBool>, Arc<Kick>, thread::JoinHandle<()>)
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let wakes = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let kick = Arc::new(Kick::new());
+        let (c, w, s, k) = (clock.clone(), wakes.clone(), stop.clone(), kick.clone());
+        let worker = thread::spawn(move || {
+            let mut next = c.now() + interval;
+            while !s.load(Ordering::SeqCst) {
+                if c.sleep_until(next, &k) == Wake::Deadline {
+                    for _ in 0..100 {
+                        thread::yield_now();
+                    }
+                    w.fetch_add(1, Ordering::SeqCst);
+                    next += interval;
+                }
+            }
+            c.thread_done();
+        });
+        while clock.sleepers() == 0 {
+            thread::yield_now();
+        }
+        (wakes, stop, kick, worker)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn advance_settles_across_multiple_ticks() {
+        use std::sync::atomic::Ordering;
+        let interval = Duration::from_millis(100);
+        let clock = TestClock::new(0);
+        let (wakes, stop, kick, worker) = spawn_ticker(&clock, interval);
+        // 250 ms covers two ticks: the second deadline has passed when the thread asks for it, so that call returns
+        // at once. `advance` must wait until the thread parks for the third.
+        clock.advance(Duration::from_millis(250));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(clock.sleepers(), 1);
+        clock.advance(Duration::from_millis(250));
+        assert_eq!(wakes.load(Ordering::SeqCst), 5);
+        assert_eq!(clock.sleepers(), 1);
+        stop.store(true, Ordering::SeqCst);
+        kick.kick();
+        assert!(run_bounded(move || worker.join().is_ok()));
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn immediate_return_stays_woken() {
+        let clock = TestClock::new(0);
+        let me = thread::current().id();
+        let kick = Kick::new();
+        lock(&clock.shared.state).mono = Duration::from_secs(1);
+        // Deadline already passed.
+        lock(&clock.shared.state).woken.insert(me);
+        assert_eq!(clock.sleep_until(Duration::from_millis(500), &kick), Wake::Deadline);
+        assert!(lock(&clock.shared.state).woken.contains(&me), "left the woken set without parking");
+        // A pending kick.
+        kick.kick();
+        assert_eq!(clock.sleep_until(Duration::from_secs(5), &kick), Wake::Kicked);
+        assert!(lock(&clock.shared.state).woken.contains(&me), "left the woken set without parking");
+        // thread_done settles it.
+        clock.thread_done();
+        assert!(lock(&clock.shared.state).woken.is_empty());
     }
 }
