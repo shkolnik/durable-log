@@ -513,9 +513,11 @@ any append be acknowledged, certified or published out of order, and can any wai
 
 ### Unit 0 (first, alone): shared signatures
 
-Commit, with `todo!()` bodies where behavior is involved: every type in unit B's Produces block (`src/state.rs`),
-`Spare`, `SpareError`, `ReadyWait` and the `Preparer` signatures (`src/preparer.rs`), `Class` (`src/journal.rs`),
-and `src/read.rs` holding only `pub(crate) struct ReadState;` with `ReadState::new(&Options)`. `Inner` gets a field
+Commit, with `todo!()` bodies where behavior is involved: every type in unit B's Produces block (`src/state.rs`)
+and `run_sync` (`src/sync.rs`), `Spare`, `SpareError`, `ReadyWait` and the `Preparer` signatures
+(`src/preparer.rs`), unit C's public API with `Info`, `Inner` and `Journal::open`/`open_with` delegating to
+`open_journal` (`src/journal.rs`, `src/open.rs`), `WriterSetup` and `run_writer` (`src/writer.rs`), and
+`src/read.rs` holding only `pub(crate) struct ReadState;` with `ReadState::new(&Options)`. `Inner` gets a field
 `read: ReadState`, so G4 fills `read.rs` without touching `journal.rs`. Commit `Write path signatures`.
 
 ### Unit A (parallel): preparer
@@ -533,7 +535,7 @@ pub(crate) enum ReadyWait { Ready, Kicked, DiskFull, Stopped }
 pub(crate) struct Preparer { /* Mutex<State> + Condvar, thread handle */ }
 impl Preparer {
     pub fn start(env: &Env, dir: &Path, kind: SegmentKind, salt: u64, next_id: u64, size: u64, spares: usize,
-                 on_failure: Arc<dyn Fn(FailCause) + Send + Sync>) -> Preparer;
+                 on_failure: Arc<dyn Fn(FailCause) + Send + Sync>) -> Preparer;   // allow(too_many_arguments)
     pub fn take(&self) -> Result<Spare, SpareError>;     // blocks until a spare is ready, or DiskFull
     pub fn try_take(&self) -> Option<Spare>;
     pub fn wait_ready(&self, kick: &Kick) -> ReadyWait;  // blocks until one of the outcomes below
@@ -589,7 +591,10 @@ pub(crate) struct Request { pub bytes: Vec<u8>, pub class: Class, pub observer: 
     pub dedicated: Option<Spare> }                       // dedicated: G5 large reap bodies
 pub(crate) struct WriterHandle { tx: std::sync::mpsc::Sender<WriterMsg>, slots: Arc<Mutex<InternalSlots>>,
                                  kick: Arc<Kick> }       // the Kick the writer passes to Preparer::wait_ready
+pub(crate) struct WriterInbox { pub rx: Receiver<WriterMsg>, pub slots: Arc<Mutex<InternalSlots>>,
+                                pub kick: Arc<Kick> }   // the writer's half
 impl WriterHandle {
+    pub fn new() -> (WriterHandle, WriterInbox);         // connected pair; WriterHandle is Clone
     pub fn internal(&self, req: InternalReq) -> bool;    // false if a request of that kind is already pending;
                                                          // fills the slot, sends Wake and kicks `kick`
     pub fn send(&self, msg: WriterMsg) -> bool;          // false if the writer is gone
@@ -603,6 +608,9 @@ pub(crate) struct Shared {
     pub sync_kick: Kick,
     pub synced: Synced,                                  // std Mutex + Condvar: internal waiters are std threads
     pub checkpoint_wanted: AtomicBool,                   // reaper: "write a Checkpoint even if durable is unchanged"
+    pub main_full: AtomicBool,                           // preparer reported disk full; admission -> NoSpace
+    pub drained: AtomicBool,                             // close step 2: writer drained; then kicks sync_kick
+    pub sync_done: AtomicBool,                           // close step 3: final sync pass done; then sends Wake
     pub counters: Counters,                              // atomics: syncs, appends, spare_waits, skipped_checkpoints
 }
 pub(crate) struct Synced { /* Mutex<Vec<(SegmentKind, u64, u64)>> (kind, id, synced offset) + Condvar */ }
@@ -661,7 +669,13 @@ impl Journal {
 }
 pub struct Info { pub generation: Generation, pub fs_type: Option<String>, pub spare_waits: u64, pub syncs: u64,
                   pub appends: u64, pub skipped_checkpoints: u64 }
-pub(crate) struct Inner { /* Shared, WriterHandle, Preparer(s), Generations, options, env, thread joins, lock */ }
+pub(crate) struct Inner { shared, writer, main_preparer: Arc<Preparer>, generations, generation, admission:
+    Arc<Semaphore>, options, env, dir, fs_type, exits: Mutex<Vec<oneshot::Receiver<Result<()>>>>,
+    lock: Mutex<Option<Box<dyn LockGuard>>>, read: ReadState }
+pub(crate) struct WriterSetup { inbox: WriterInbox, main_preparer, admission, journal_clock, main_dir, salt,
+    generation, next_seq, active: Spare, end_offset, certified: CheckpointState, max_batch_bytes,
+    sync_trigger_bytes }                                // in writer.rs
+pub(crate) fn run_writer(shared: Arc<Shared>, env: Env, setup: WriterSetup);   // in writer.rs
 pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Journal>;   // in open.rs
 ```
 
@@ -694,17 +708,18 @@ Behavior:
   `UnknownPosition` when `p` is above the last issued seq. Wired here so G3 does not edit `journal.rs`.
 - `close` (spec 12), in this order:
   1. Set `Closing` (new appends get `Closed`); `send(Stop)`.
-  2. The writer drains the queue, then signals "drained" to the sync thread (a flag in `Shared` plus a kick) and
+  2. The writer drains the queue, then sets `Shared::drained` and kicks `sync_kick` and
      keeps serving the internal slots.
   3. The sync thread, seeing "drained", runs its final pass: sync, `Checkpoint` request, sync again so the
-     `Checkpoint` is on disk, then sets "sync done" and exits.
-  4. The writer, seeing "sync done" with empty slots, exits.
+     `Checkpoint` is on disk, then sets `Shared::sync_done`, sends `Wake` and exits.
+  4. The writer, seeing `sync_done` with empty slots, exits.
   5. Each thread sends on a oneshot as it exits; `close` awaits them all, then drops `LOCK`. The first error is the
      result.
 - `Drop` of the last handle: set `Closing`, `send(Stop)`, return. Threads finish on their own; `ThreadTracker` sees
   them exit.
 - Every thread body runs under `catch_unwind`; panic or early return -> `shared.fail`; the thread's `ThreadGuard`
-  then calls `thread_done()` as it drops.
+  then calls `thread_done()` as it drops. The spawn wrapper in `open.rs` owns the guard, the `catch_unwind`
+  and the exit oneshot, so `run_writer` and `run_sync` take no exit sender.
 
 - [ ] **Tests first** (`tests/write_path.rs`, `TestEnv::sim(seed)`; records come from `support::record(seed, i)`
   once G3 adds it; until then a local helper):
@@ -1163,3 +1178,9 @@ the `fault-injection` re-exports, per-file feature gates and `serde_json`; unit 
 `ReadyWait` and the writer's kick; `CheckpointReq` filled by the writer; `checkpoint_wanted` for the reaper;
 `Synced` on a std condvar; `close` written step by step; `wait_durable` uses `classify` from G2; the unreachable
 checkpoint test moved into the writer's unit tests; the torn reap header test asserts deletion; minors applied.
+
+G2 unit 0 (2026-12-05) committed the signatures and aligned the plan with them: `Shared` gains `main_full`,
+`drained` and `sync_done` (the flags unit C's admission and `close` steps already named); `WriterHandle::new`
+returns a `WriterInbox` (the writer's half; `WriterHandle` is `Clone`); `Inner` fields and `run_writer(shared, env,
+WriterSetup)` are listed; the spawn wrapper in `open.rs` owns each thread's guard, `catch_unwind` and exit oneshot;
+`Preparer::start` keeps its eight arguments under `allow(clippy::too_many_arguments)`.
