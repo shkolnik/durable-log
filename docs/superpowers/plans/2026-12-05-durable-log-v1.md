@@ -863,7 +863,7 @@ Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recover
 - Step 5 corruption scan: every 8-byte offset after E in E's segment and in every later segment, whatever its
   header; a head with valid magic and kind `Checkpoint`, a passing `check_frame`, and a certified position above E's
   position -> `Corrupt`.
-- Step 6: zero the non-zero 64 KiB chunks after E in E's segment, `sync_data`; remove every later main segment
+- Step 6: write zeros over every byte after E in E's segment, whatever the cache shows, `sync_data`; remove every later main segment
   (spares included) from the highest id down; `sync_dir(main/)`.
 - Step 7: rewrite (read, then `write_all_at` the same bytes) every accepted range above the certified offset and the
   headers in that range; `sync_data` each file; `sync_dir` both directories.

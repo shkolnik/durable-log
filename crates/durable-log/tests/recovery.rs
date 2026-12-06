@@ -871,3 +871,38 @@ fn real_storage_reopen_and_inspect() {
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert_eq!(report.generations.len(), 2);
 }
+
+/// Gate 3 review M1. A torn tail is on disk; the first open's sync of the zeroed tail fails, so the zeros are clean
+/// in the cache but missing on disk. The second open must still write and sync the zeros: otherwise a power loss
+/// after the new generation rolled over and certified a barrier brings the stale tail back, and the next open reads
+/// it as lost certified data (`Corrupt`).
+#[test]
+fn failed_tail_zeroing_sync_then_power_loss_opens() {
+    for seed in 0..20u64 {
+        let mut fx = create(950 + seed, small_segments());
+        fx.append_durable(record(1, 0));
+        fx.append(vec![7u8; 480 * KIB]);
+        fx.append(vec![8u8; 480 * KIB]);
+        fx.kill();
+        // As a power loss could leave the disk: everything written reached it except one sector of record 2.
+        let x1 = fx.frames().iter().find(|f| f.kind == ScannedKind::Record && f.seq == 2).unwrap().offset;
+        let h = fx.sim.open(&seg_path(1), durable_log::OpenMode::ReadWrite).unwrap();
+        h.write_all_at(&[0u8; 512], (x1 / 512 + 2) * 512).unwrap();
+        h.sync_data().unwrap();
+        drop(h);
+        fx.sim.fail_next(SimOp::SyncData, "00000000000000000001.seg", std::io::ErrorKind::Other);
+        let r = fx.reopen(small_segments());
+        assert!(matches!(r, Err(Error::Io { .. })), "seed {seed}: {:?}", r.err());
+        fx.journal = None;
+        fx.wait_threads();
+        fx.reopen(small_segments()).unwrap();
+        fx.append(vec![9u8; 480 * KIB]);
+        fx.append(vec![10u8; 200 * KIB]);
+        fx.append(vec![11u8; 480 * KIB]);
+        let p = fx.append_durable(record(1, 1));
+        fx.power_loss(seed);
+        fx.reopen(small_segments()).unwrap_or_else(|e| panic!("seed {seed}: reopen after power loss: {e}"));
+        assert!(fx.records().contains_key(&p), "seed {seed}: barrier record lost");
+        fx.close().unwrap();
+    }
+}
