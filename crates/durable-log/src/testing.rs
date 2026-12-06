@@ -132,6 +132,13 @@ pub fn queue_free_bytes(journal: &crate::Journal) -> usize {
     journal.inner.admission.available_permits()
 }
 
+/// A check, callable from any thread and at any time, of the journal's first failure cause (`None` while not
+/// failed). It holds the journal's shared state, not a `Journal`.
+pub fn failure_check(journal: &crate::Journal) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+    let shared = journal.inner.shared.clone();
+    move || shared.failed().map(|cause| cause.what.clone())
+}
+
 /// The main segment ids the writer's bookkeeping still tracks, with whether each is the active one. A rolled-over
 /// segment leaves once it is fully synced.
 pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {

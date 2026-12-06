@@ -1,6 +1,7 @@
 //! The writer thread (spec 6.2 and 6.3): admission order, seq assignment, observers, one positional write per file,
 //! visible publish, replies, rollover and the internal slots.
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -89,6 +90,11 @@ pub(crate) struct Writer {
     drained: bool,
     /// In `wait_for_spare`: internal frames do not take a spare of their own.
     waiting_for_spare: bool,
+    /// The batch in hand: requests not yet encoded. Kept here, not on the stack, so that on a panic `Drop` fails the
+    /// journal before they are answered or dropped.
+    batch: VecDeque<Request>,
+    /// Requests encoded into the pending write and not yet answered, with their positions.
+    done: VecDeque<(Request, Position)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -119,6 +125,8 @@ impl Writer {
             stopping: false,
             drained: false,
             waiting_for_spare: false,
+            batch: VecDeque::new(),
+            done: VecDeque::new(),
         }
     }
 
@@ -152,8 +160,8 @@ impl Writer {
             WriterMsg::Stop => self.stopping = true,
             WriterMsg::Append(req) if self.drained => self.finish(req, Err(Error::Closed)),
             WriterMsg::Append(req) => {
-                let batch = self.collect(req);
-                self.process_batch(batch);
+                self.collect(req);
+                self.process_batch();
             }
         }
     }
@@ -169,22 +177,21 @@ impl Writer {
         self.shared.sync_kick.kick();
     }
 
-    /// The first request plus whatever is queued behind it, up to `max_batch_bytes`.
-    fn collect(&mut self, first: Request) -> Vec<Request> {
+    /// Fills `batch` with the first request plus whatever is queued behind it, up to `max_batch_bytes`.
+    fn collect(&mut self, first: Request) {
         let mut bytes = first.bytes.len();
-        let mut batch = vec![first];
+        self.batch.push_back(first);
         while bytes < self.max_batch_bytes {
             match self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 Some(WriterMsg::Append(req)) => {
                     bytes += req.bytes.len();
-                    batch.push(req);
+                    self.batch.push_back(req);
                 }
                 Some(WriterMsg::Stop) => self.stopping = true,
                 Some(WriterMsg::Wake) => {}
                 None => break,
             }
         }
-        batch
     }
 
     /// Gives the request's admission bytes back, then replies, so a caller that has its reply sees the bytes free.
@@ -210,44 +217,35 @@ impl Writer {
         self.main_dir.join(segment_name(self.active.id))
     }
 
-    fn process_batch(&mut self, batch: Vec<Request>) {
+    /// Writes out `batch`. Each request stays in `batch` until its frame is encoded, then in `done` until it is
+    /// answered, so a panic on the way leaves every one of them to `Drop`, which fails the journal first.
+    fn process_batch(&mut self) {
         if self.shared.failed().is_some() {
-            for req in batch {
-                self.finish(req, Err(self.failed_error()));
-            }
+            self.refuse_batch(Writer::failed_error);
             return;
         }
         let mut buf = Vec::new();
-        let mut done: Vec<(Request, Position)> = Vec::new();
-        let mut rest = batch.into_iter();
-        while let Some(mut req) = rest.next() {
-            let len = frame_len(req.bytes.len()) as u64;
+        while let Some(len) = self.batch.front().map(|req| frame_len(req.bytes.len()) as u64) {
             if self.end + buf.len() as u64 + len > self.active.size - RESERVED_TAIL {
                 // Write out the batch so far before waiting for a spare (spec 6.2 step 1).
-                let rolled = if self.flush(&mut buf, &mut done) { self.rollover() } else { Err(Roll::Failed) };
+                let rolled = if self.flush(&mut buf) { self.rollover() } else { Err(Roll::Failed) };
                 match rolled {
                     Ok(()) => {}
                     Err(Roll::DiskFull) => {
                         self.shared.main_full.store(true, Ordering::SeqCst);
-                        self.finish(req, Err(Error::NoSpace));
-                        for r in rest {
-                            self.finish(r, Err(Error::NoSpace));
-                        }
+                        self.refuse_batch(|_| Error::NoSpace);
                         self.refuse_queued_nospace();
                         return;
                     }
                     Err(Roll::Failed) => {
-                        self.finish(req, Err(self.failed_error()));
-                        for r in rest {
-                            self.finish(r, Err(self.failed_error()));
-                        }
+                        self.refuse_batch(Writer::failed_error);
                         return;
                     }
                 }
                 debug_assert!(self.end + len <= self.active.size - RESERVED_TAIL, "max_record <= segment_size / 2");
             }
             let position = Position::new(Generation::new(self.generation), self.next_seq);
-            if let Some(observer) = req.observer.take() {
+            if let Some(observer) = self.batch.front_mut().and_then(|req| req.observer.take()) {
                 // Before the call: the observer may hand its position to a barrier at once.
                 // Only this thread stores `offered`, so the old value can be put back as is.
                 let before = self.shared.offered.fetch_max(position.seq(), Ordering::SeqCst);
@@ -255,17 +253,34 @@ impl Writer {
                     // Nothing is written yet: refuse it and keep the seq for the next request. The position is not
                     // issued, so a barrier on it must see it unknown, not wait for the next record to take the seq.
                     self.shared.offered.store(before, Ordering::SeqCst);
-                    self.finish(req, Err(Error::ObserverPanicked));
+                    if let Some(req) = self.batch.pop_front() {
+                        self.finish(req, Err(Error::ObserverPanicked));
+                    }
                     continue;
                 }
             }
             self.next_seq += 1;
-            let frame =
-                MainFrame { generation: self.generation, seq: position.seq(), payload: Payload::Record(&req.bytes) };
-            encode_main(self.salt, &frame, &mut buf);
-            done.push((req, position));
+            if let Some(req) = self.batch.pop_front() {
+                let frame = MainFrame {
+                    generation: self.generation,
+                    seq: position.seq(),
+                    payload: Payload::Record(&req.bytes),
+                };
+                encode_main(self.salt, &frame, &mut buf);
+                self.done.push_back((req, position));
+            }
         }
-        self.flush(&mut buf, &mut done);
+        self.flush(&mut buf);
+    }
+
+    /// Answers every request of the batch, written or not, with the error `refusal` gives.
+    fn refuse_batch(&mut self, refusal: fn(&Writer) -> Error) {
+        while let Some((req, _)) = self.done.pop_front() {
+            self.finish(req, Err(refusal(self)));
+        }
+        while let Some(req) = self.batch.pop_front() {
+            self.finish(req, Err(refusal(self)));
+        }
     }
 
     /// Every request already accepted behind a `NoSpace` gets `NoSpace` too (spec 6.2 step 1).
@@ -281,20 +296,13 @@ impl Writer {
 
     /// One positional write for the encoded frames, then the visible publish and the replies (spec 6.2 steps 5-6).
     /// False if the journal failed; every request in `done` then got the error.
-    fn flush(&mut self, buf: &mut Vec<u8>, done: &mut Vec<(Request, Position)>) -> bool {
-        let Some(&(_, last)) = done.last() else {
+    fn flush(&mut self, buf: &mut Vec<u8>) -> bool {
+        let Some(&(_, last)) = self.done.back() else {
             return true;
         };
         if let Err(e) = self.active.file.write_all_at(buf, self.end) {
-            let err = self.fail_io("write", self.active_path(), e);
-            let cause = match err {
-                Error::Failed(cause) => Some(cause),
-                _ => None,
-            };
-            for (req, _) in done.drain(..) {
-                let e = cause.clone().map_or(Error::Closed, Error::Failed);
-                self.finish(req, Err(e));
-            }
+            self.fail_io("write", self.active_path(), e);
+            self.refuse_done();
             buf.clear();
             return false;
         }
@@ -317,23 +325,23 @@ impl Writer {
             segment_id: at.segment_id,
             end_offset: at.end_offset,
         });
-        self.shared.counters.appends.fetch_add(done.len() as u64, Ordering::Relaxed);
+        self.shared.counters.appends.fetch_add(self.done.len() as u64, Ordering::Relaxed);
         if let Err(e) = hit(&self.env.failpoints, "writer.before_reply") {
-            let err = self.fail_io("before reply", self.active_path(), e);
-            let cause = match err {
-                Error::Failed(cause) => Some(cause),
-                _ => None,
-            };
-            for (req, _) in done.drain(..) {
-                let e = cause.clone().map_or(Error::Closed, Error::Failed);
-                self.finish(req, Err(e));
-            }
+            self.fail_io("before reply", self.active_path(), e);
+            self.refuse_done();
             return false;
         }
-        for (req, position) in done.drain(..) {
+        while let Some((req, position)) = self.done.pop_front() {
             self.finish(req, Ok(position));
         }
         true
+    }
+
+    /// After a failed write: every request in `done` gets the journal's failure.
+    fn refuse_done(&mut self) {
+        while let Some((req, _)) = self.done.pop_front() {
+            self.finish(req, Err(self.failed_error()));
+        }
     }
 
     /// Sets the active file's written offset in the book.
@@ -540,6 +548,9 @@ impl Drop for Writer {
         if std::thread::panicking() {
             self.shared.fail(FailCause { what: "writer thread panicked".into(), path: None, source: None });
         }
+        // A batch left in hand by a panic: answered after the failure above, so its callers see the panic as the
+        // cause, never a lost reply channel on a journal that still looks open.
+        self.refuse_batch(Writer::failed_error);
         if let Some(rx) = self.rx.take() {
             while let Ok(msg) = rx.try_recv() {
                 if let WriterMsg::Append(req) = msg {
