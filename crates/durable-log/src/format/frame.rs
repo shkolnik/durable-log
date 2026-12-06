@@ -13,8 +13,7 @@ pub(crate) const REAP_MAGIC: u16 = 0xD1A7;
 
 /// `align8(FRAME_HEAD + payload_len)`
 pub(crate) fn frame_len(payload_len: usize) -> usize {
-    let _ = payload_len;
-    todo!("G1 unit B")
+    (FRAME_HEAD + payload_len).next_multiple_of(8)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,29 +88,299 @@ pub(crate) enum HeadParse {
 
 /// Appends the frame and its zero padding to `out`.
 pub(crate) fn encode_main(salt: u64, frame: &MainFrame<'_>, out: &mut Vec<u8>) {
-    let _ = (salt, frame, out);
-    todo!("G1 unit B")
+    let mut fixed = Vec::new();
+    let (kind, payload): (FrameKind, &[u8]) = match frame.payload {
+        Payload::Record(bytes) => (FrameKind::Record, bytes),
+        Payload::ReapRef(r) => {
+            put_u64s(&mut fixed, &[r.reap_id, r.offset]);
+            fixed.extend_from_slice(&r.len.to_le_bytes());
+            put_u64s(&mut fixed, &[r.expiry as u64]);
+            (FrameKind::ReapRef, &fixed)
+        }
+        Payload::Checkpoint(s) => {
+            put_state(&mut fixed, &s);
+            (FrameKind::Checkpoint, &fixed)
+        }
+        Payload::Reaped(r) => {
+            put_u64s(&mut fixed, &[r.through, r.clock_reading as u64]);
+            (FrameKind::Reaped, &fixed)
+        }
+        Payload::GenerationStart(g) => {
+            put_u64s(&mut fixed, &[g.generation, g.first_seq, g.prev_generation, g.prev_last_seq]);
+            put_state(&mut fixed, &g.state);
+            (FrameKind::GenerationStart, &fixed)
+        }
+    };
+    let head = head_bytes(MAIN_MAGIC, [kind as u8, 0], payload.len(), frame.generation, frame.seq);
+    write_frame(salt, head, payload, out);
 }
 
 pub(crate) fn encode_reap_body(salt: u64, generation: u64, seq: u64, body: &[u8], out: &mut Vec<u8>) {
-    let _ = (salt, generation, seq, body, out);
-    todo!("G1 unit B")
+    let head = head_bytes(REAP_MAGIC, [0, 0], body.len(), generation, seq);
+    write_frame(salt, head, body, out);
 }
 
 /// Checks the magic only; any kind passes through, so a frame with a valid CRC and an unknown kind can be reported as
 /// `UnsupportedFormat`. Callers bound `len` by the bytes left in the segment before reading the payload.
 pub(crate) fn parse_head(head: &[u8; FRAME_HEAD], expect_reap: bool) -> HeadParse {
-    let _ = (head, expect_reap);
-    todo!("G1 unit B")
+    if head.iter().all(|&b| b == 0) {
+        return HeadParse::Zero;
+    }
+    let magic = u16::from_le_bytes([head[0], head[1]]);
+    if magic != if expect_reap { REAP_MAGIC } else { MAIN_MAGIC } {
+        return HeadParse::Invalid;
+    }
+    HeadParse::Frame {
+        kind: head[2],
+        len: u32::from_le_bytes(head[4..8].try_into().unwrap()),
+        generation: le_u64(head, 8),
+        seq: le_u64(head, 16),
+    }
 }
 
 pub(crate) fn check_frame(salt: u64, head: &[u8; FRAME_HEAD], payload: &[u8]) -> bool {
-    let _ = (salt, head, payload);
-    todo!("G1 unit B")
+    let len = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let stored = u32::from_le_bytes(head[24..28].try_into().unwrap());
+    payload.len() as u64 == u64::from(len) && stored == crate::format::crc::salted(salt, &[&head[0..24], payload])
 }
 
 /// `None` for an unknown kind or a payload of the wrong size.
 pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> Option<Payload<'_>> {
-    let _ = (kind, payload);
-    todo!("G1 unit B")
+    let u = |i: usize| le_u64(payload, 8 * i);
+    let state = |at: usize| CheckpointState {
+        certified_generation: u(at),
+        certified_seq: u(at + 1),
+        segment_id: u(at + 2),
+        end_offset: u(at + 3),
+        reaped_through: u(at + 4),
+        next_reap_id: u(at + 5),
+        clock_reading: u(at + 6) as i64,
+    };
+    let p = match (kind, payload.len()) {
+        (k, _) if k == FrameKind::Record as u8 => Payload::Record(payload),
+        (k, 28) if k == FrameKind::ReapRef as u8 => Payload::ReapRef(ReapRef {
+            reap_id: u(0),
+            offset: u(1),
+            len: u32::from_le_bytes(payload[16..20].try_into().unwrap()),
+            expiry: le_u64(payload, 20) as i64,
+        }),
+        (k, 56) if k == FrameKind::Checkpoint as u8 => Payload::Checkpoint(state(0)),
+        (k, 16) if k == FrameKind::Reaped as u8 => {
+            Payload::Reaped(Reaped { through: u(0), clock_reading: u(1) as i64 })
+        }
+        (k, 88) if k == FrameKind::GenerationStart as u8 => Payload::GenerationStart(GenerationStart {
+            generation: u(0),
+            first_seq: u(1),
+            prev_generation: u(2),
+            prev_last_seq: u(3),
+            state: state(4),
+        }),
+        _ => return None,
+    };
+    Some(p)
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+fn put_u64s(out: &mut Vec<u8>, values: &[u64]) {
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn put_state(out: &mut Vec<u8>, s: &CheckpointState) {
+    put_u64s(
+        out,
+        &[
+            s.certified_generation,
+            s.certified_seq,
+            s.segment_id,
+            s.end_offset,
+            s.reaped_through,
+            s.next_reap_id,
+            s.clock_reading as u64,
+        ],
+    );
+}
+
+/// The head without its CRC. `bytes_2_3` is kind and codec (main) or the reserved u16 (reap).
+fn head_bytes(magic: u16, bytes_2_3: [u8; 2], len: usize, generation: u64, seq: u64) -> [u8; FRAME_HEAD] {
+    let len = u32::try_from(len).expect("frame payload over 4 GiB");
+    let mut h = [0u8; FRAME_HEAD];
+    h[0..2].copy_from_slice(&magic.to_le_bytes());
+    h[2..4].copy_from_slice(&bytes_2_3);
+    h[4..8].copy_from_slice(&len.to_le_bytes());
+    h[8..16].copy_from_slice(&generation.to_le_bytes());
+    h[16..24].copy_from_slice(&seq.to_le_bytes());
+    h
+}
+
+/// Fills in the CRC, then appends head, payload and zero padding.
+fn write_frame(salt: u64, mut head: [u8; FRAME_HEAD], payload: &[u8], out: &mut Vec<u8>) {
+    let crc = crate::format::crc::salted(salt, &[&head[0..24], payload]);
+    head[24..28].copy_from_slice(&crc.to_le_bytes());
+    let start = out.len();
+    out.extend_from_slice(&head);
+    out.extend_from_slice(payload);
+    out.resize(start + frame_len(payload.len()), 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SALT: u64 = 0xfeed_beef_0bad_cafe;
+
+    fn head_of(buf: &[u8]) -> [u8; FRAME_HEAD] {
+        buf[..FRAME_HEAD].try_into().unwrap()
+    }
+
+    fn state() -> CheckpointState {
+        CheckpointState {
+            certified_generation: 4,
+            certified_seq: 1000,
+            segment_id: 12,
+            end_offset: 4096,
+            reaped_through: 3,
+            next_reap_id: 9,
+            clock_reading: -77,
+        }
+    }
+
+    /// Encodes, parses, checks and decodes one frame.
+    fn round_trip(frame: MainFrame<'_>) {
+        let mut out = vec![0xAA]; // encode_main appends
+        encode_main(SALT, &frame, &mut out);
+        let buf = &out[1..];
+        let payload_len = match frame.payload {
+            Payload::Record(r) => r.len(),
+            Payload::ReapRef(_) => 28,
+            Payload::Checkpoint(_) => 56,
+            Payload::Reaped(_) => 16,
+            Payload::GenerationStart(_) => 88,
+        };
+        assert_eq!(buf.len(), frame_len(payload_len));
+        assert!(buf[FRAME_HEAD + payload_len..].iter().all(|&b| b == 0), "padding is zero");
+        let head = head_of(buf);
+        let HeadParse::Frame { kind, len, generation, seq } = parse_head(&head, false) else { panic!("not a frame") };
+        assert_eq!((len as usize, generation, seq), (payload_len, frame.generation, frame.seq));
+        let payload = &buf[FRAME_HEAD..FRAME_HEAD + payload_len];
+        assert!(check_frame(SALT, &head, payload));
+        assert_eq!(decode_payload(kind, payload), Some(frame.payload));
+        assert_eq!(parse_head(&head, true), HeadParse::Invalid, "main frame is not a reap frame");
+    }
+
+    #[test]
+    fn frame_round_trip_each_kind() {
+        let big = vec![7u8; 1000];
+        for payload in [
+            Payload::Record(&[]),
+            Payload::Record(b"x"),
+            Payload::Record(&big),
+            Payload::ReapRef(ReapRef { reap_id: 5, offset: 64, len: 200, expiry: i64::MIN }),
+            Payload::Checkpoint(state()),
+            Payload::Reaped(Reaped { through: 8, clock_reading: 123 }),
+            Payload::GenerationStart(GenerationStart {
+                generation: 5,
+                first_seq: 1001,
+                prev_generation: 4,
+                prev_last_seq: 1000,
+                state: state(),
+            }),
+        ] {
+            let seq = if matches!(payload, Payload::Record(_) | Payload::ReapRef(_)) { 1000 } else { 0 };
+            round_trip(MainFrame { generation: 4, seq, payload });
+        }
+    }
+
+    #[test]
+    fn reap_body_round_trip() {
+        let mut out = Vec::new();
+        encode_reap_body(SALT, 3, 17, b"secret", &mut out);
+        assert_eq!(out.len(), frame_len(6));
+        let head = head_of(&out);
+        assert_eq!(parse_head(&head, true), HeadParse::Frame { kind: 0, len: 6, generation: 3, seq: 17 });
+        assert_eq!(parse_head(&head, false), HeadParse::Invalid);
+        assert!(check_frame(SALT, &head, b"secret"));
+        assert!(!check_frame(SALT, &head, b"secreT"));
+    }
+
+    #[test]
+    fn frame_len_aligns() {
+        assert_eq!(frame_len(0), 32);
+        assert_eq!(frame_len(4), 32);
+        assert_eq!(frame_len(5), 40);
+        assert_eq!(frame_len(12), 40);
+        assert_eq!(frame_len(56), 88);
+        assert_eq!(frame_len(16), 48);
+    }
+
+    #[test]
+    fn reserved_tail_fits_internal_frames() {
+        assert!(frame_len(56) + frame_len(16) <= RESERVED_TAIL as usize);
+    }
+
+    #[test]
+    fn zeros_parse_as_zero() {
+        assert_eq!(parse_head(&[0; FRAME_HEAD], false), HeadParse::Zero);
+        assert_eq!(parse_head(&[0; FRAME_HEAD], true), HeadParse::Zero);
+        let mut h = [0; FRAME_HEAD];
+        h[20] = 1;
+        assert_eq!(parse_head(&h, false), HeadParse::Invalid, "zero magic with other bytes set");
+    }
+
+    #[test]
+    fn flipped_bit_fails_crc() {
+        let mut good = Vec::new();
+        let payload = *b"twelve bytes";
+        encode_main(SALT, &MainFrame { generation: 2, seq: 9, payload: Payload::Record(&payload) }, &mut good);
+        assert_eq!(good.len(), 40);
+        for bit in 0..40 * 8 {
+            let mut b = good.clone();
+            b[bit / 8] ^= 1 << (bit % 8);
+            let head = head_of(&b);
+            let passes = match parse_head(&head, false) {
+                HeadParse::Frame { len, .. } => {
+                    (len as usize) <= b.len() - FRAME_HEAD
+                        && check_frame(SALT, &head, &b[FRAME_HEAD..FRAME_HEAD + len as usize])
+                }
+                _ => false,
+            };
+            // A flipped padding bit keeps the frame valid but is never read as payload.
+            assert_eq!(passes, bit / 8 >= FRAME_HEAD + payload.len(), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn wrong_salt_fails_crc() {
+        let mut buf = Vec::new();
+        encode_main(SALT, &MainFrame { generation: 1, seq: 1, payload: Payload::Record(b"abc") }, &mut buf);
+        let head = head_of(&buf);
+        assert!(check_frame(SALT, &head, &buf[FRAME_HEAD..FRAME_HEAD + 3]));
+        assert!(!check_frame(SALT ^ 1, &head, &buf[FRAME_HEAD..FRAME_HEAD + 3]));
+    }
+
+    #[test]
+    fn unknown_kind_decodes_none() {
+        assert_eq!(decode_payload(0, b""), None);
+        assert_eq!(decode_payload(6, b""), None);
+        assert_eq!(decode_payload(255, &[0; 56]), None);
+        // Known kinds with the wrong payload size.
+        assert_eq!(decode_payload(FrameKind::ReapRef as u8, &[0; 27]), None);
+        assert_eq!(decode_payload(FrameKind::Checkpoint as u8, &[0; 57]), None);
+        assert_eq!(decode_payload(FrameKind::Reaped as u8, &[0; 15]), None);
+        assert_eq!(decode_payload(FrameKind::GenerationStart as u8, &[0; 56]), None);
+        // A frame with an unknown kind and a valid CRC still parses and checks, so callers can report it.
+        let mut buf = Vec::new();
+        encode_main(SALT, &MainFrame { generation: 1, seq: 1, payload: Payload::Record(b"abcd") }, &mut buf);
+        buf[2] = 9;
+        let crc = crate::format::crc::salted(SALT, &[&buf[0..24], &buf[FRAME_HEAD..FRAME_HEAD + 4]]);
+        buf[24..28].copy_from_slice(&crc.to_le_bytes());
+        let head = head_of(&buf);
+        assert!(matches!(parse_head(&head, false), HeadParse::Frame { kind: 9, .. }));
+        assert!(check_frame(SALT, &head, &buf[FRAME_HEAD..FRAME_HEAD + 4]));
+        assert_eq!(decode_payload(9, &buf[FRAME_HEAD..FRAME_HEAD + 4]), None);
+    }
 }
