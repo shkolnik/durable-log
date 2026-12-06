@@ -345,5 +345,99 @@ fn follower_start_errors() {
     let mut follower = fx.journal.follow(Start::At("g1.50".parse().unwrap()));
     let r = fx.block(follower.next_batch());
     assert!(matches!(r, Err(Error::UnknownPosition(_))), "{r:?}");
+    // The cursor stays: the error repeats.
+    let r = fx.block(follower.next_batch());
+    assert!(matches!(r, Err(Error::UnknownPosition(_))), "{r:?}");
     fx.close().unwrap();
+}
+
+const END_CHECK: &str = "follow.before_end_check";
+
+type NextResult = durable_log::Result<Option<Batch>>;
+
+/// Parks a caught-up follower in `changed`, after its first watch check and before it reads the lifecycle. The
+/// returned task calls `next_batch` twice.
+fn park_in_end_check(fx: &Fx, mut follower: Follower) -> tokio::task::JoinHandle<(NextResult, NextResult)> {
+    fx.env.failpoints.set(END_CHECK, FailAction::Hold, 0);
+    let task = fx.rt.spawn(async move {
+        let first = follower.next_batch().await;
+        let second = follower.next_batch().await;
+        (first, second)
+    });
+    wait_held(&fx.env, END_CHECK);
+    task
+}
+
+#[test]
+fn record_published_before_close_is_returned() {
+    let fx = open(11);
+    let before = fx.append_many(11, 3);
+    let other = fx.journal.clone();
+    let mut follower = fx.journal.follow(Start::Beginning);
+    assert_same(&pairs(&fx.block(follower.next_batch()).unwrap().unwrap()), &before);
+    let task = park_in_end_check(&fx, follower);
+    // While the follower is parked: a record becomes visible, then the journal closes.
+    let p = fx.append(b"last".to_vec());
+    let env = fx.env.clone();
+    let Fx { rt, journal, .. } = fx;
+    rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") }).unwrap();
+    bounded({
+        let env = env.clone();
+        move || env.threads.wait_all_exited()
+    });
+    env.failpoints.release(END_CHECK);
+    let (first, second) = rt.block_on(async { tokio::time::timeout(HANG, task).await.expect("hung") }).unwrap();
+    let first = first.unwrap().expect("the follower ended with a visible record unread");
+    assert_same(&pairs(&first), &[(p, b"last".to_vec())]);
+    assert!(matches!(second, Ok(None)), "{second:?}");
+    drop(other);
+}
+
+#[test]
+fn record_published_before_failure_is_returned() {
+    let fx = open(12);
+    let before = fx.append_many(12, 3);
+    let mut follower = fx.journal.follow(Start::Beginning);
+    assert_same(&pairs(&fx.block(follower.next_batch()).unwrap().unwrap()), &before);
+    let task = park_in_end_check(&fx, follower);
+    // While the follower is parked: a record becomes visible, then the journal fails.
+    let p = fx.append(b"last".to_vec());
+    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    let r = fx.block(fx.journal.wait_durable(p));
+    assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
+    fx.env.failpoints.release(END_CHECK);
+    let (first, second) = fx.block(task).unwrap();
+    let first = first.expect("the follower failed with a visible record unread").unwrap();
+    assert_same(&pairs(&first), &[(p, b"last".to_vec())]);
+    assert!(matches!(second, Err(Error::Failed(_))), "{second:?}");
+    assert!(matches!(fx.close(), Err(Error::Failed(_))));
+}
+
+#[test]
+fn batch_published_after_failure_comes_on_a_later_call() {
+    let fx = open(13);
+    let before = fx.append_many(13, 3);
+    let mut follower = fx.journal.follow(Start::Beginning);
+    assert_same(&pairs(&fx.block(follower.next_batch()).unwrap().unwrap()), &before);
+    // The writer parks with a record in the file but not yet visible.
+    fx.env.failpoints.set("writer.before_publish", FailAction::Hold, 0);
+    let j = fx.journal.clone();
+    let pending = fx.rt.spawn(async move { j.append(b"late".to_vec(), Class::Durable).await });
+    wait_held(&fx.env, "writer.before_publish");
+    // The journal fails; the follower has nothing unread, so it reports the failure.
+    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    let r = fx.block(fx.journal.wait_durable(before[2].0));
+    assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
+    let end = fx.block(follower.next_batch());
+    assert!(matches!(end, Err(Error::Failed(_))), "{end:?}");
+    // The writer publishes its batch after the failure: the next call returns it, then the failure again.
+    fx.env.failpoints.release("writer.before_publish");
+    let _ = fx.block(pending).unwrap();
+    let late = fx.journal.latest().unwrap().unwrap();
+    assert_eq!(late.bytes, b"late");
+    let batch = fx.block(follower.next_batch()).unwrap().unwrap();
+    assert_same(&pairs(&batch), &[(late.position, b"late".to_vec())]);
+    let end = fx.block(follower.next_batch());
+    assert!(matches!(end, Err(Error::Failed(_))), "{end:?}");
+    assert!(matches!(fx.close(), Err(Error::Failed(_))));
 }

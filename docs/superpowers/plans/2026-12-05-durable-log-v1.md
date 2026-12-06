@@ -479,7 +479,8 @@ returned, before `visible` is published), `writer.before_reply`, `writer.activat
 `writer.after_internal_frame`, `sync.after_capture`, `sync.between_reap_and_main`, `sync.before_publish`,
 `preparer.after_fill`, `preparer.after_sync`, `preparer.after_rename`, `reaper.after_marker`,
 `reaper.before_dir_sync`, `recovery.after_validate`, `recovery.after_repair`, `recovery.after_sync`,
-`recovery.after_reap_cleanup`, `follow.after_read`.
+`recovery.after_reap_cleanup`, `follow.after_read`, `follow.before_end_check` (in `changed`, between its first
+watch check and the lifecycle read; added by the gate 4 review fixes).
 
 - [ ] **Tests first:** `journal_clock_never_goes_back`; `journal_clock_runs_after_forward_jump_corrected`;
   `kick_before_sleep_wakes`; `test_clock_advance_settles` (a thread sleeps in a loop counting wakes; after

@@ -10,9 +10,21 @@ use std::sync::{Arc, Weak};
 use crate::error::{Error, Result};
 use crate::journal::{Inner, Journal};
 use crate::read::{Batch, Limits, Start, read_batch};
-use crate::state::{Lifecycle, Visible};
+use crate::state::Visible;
 
 /// Reads a journal from a position onward and waits for new records. Made by [`Journal::follow`].
+///
+/// How a follower ends:
+/// - Closed: [`Follower::next_batch`] returns `Ok(None)` only after it returned every record that became visible
+///   before the journal closed.
+/// - Failed: `Err(Failed)` comes only after every record that was visible when the follower saw the failure was
+///   returned. The writer may still publish one batch that was already in the file as the journal failed. Each
+///   call reads before it reports the end, so a later call returns that batch, then `Err(Failed)` again.
+/// - Every [`Journal`] handle dropped: `Ok(None)` at once. With the journal gone the follower cannot read, so
+///   records it had not read yet are not returned.
+///
+/// `Corrupt`, `UnknownPosition` and `PositionLost` leave the cursor where it was, so the next call returns the same
+/// error.
 pub struct Follower {
     inner: Weak<Inner>,
     rx: tokio::sync::watch::Receiver<Visible>,
@@ -45,8 +57,8 @@ fn end_of(inner: &Inner) -> End {
 
 impl Follower {
     /// The next batch of records (default [`Limits`]), waiting while there is none. `Ok(None)` once the journal is
-    /// closed or dropped and every visible record was returned. `Err(Failed)` once the journal failed and every
-    /// visible record was returned: nothing more will become visible.
+    /// closed and every visible record was returned, or once every handle was dropped. `Err(Failed)` once the
+    /// journal failed and every visible record was returned. See [`Follower`] for the exact end rules.
     ///
     /// The file reads run under `tokio::task::spawn_blocking`, so a cold read never blocks an async worker. Cancel
     /// safe: a cancelled call loses nothing; the next call reads from the same place.
@@ -96,8 +108,9 @@ impl Follower {
     }
 
     /// Waits until the visible state changes after this follower's last read. No I/O. `Ok(true)`: there may be new
-    /// records (or the journal stopped; the next read tells). `Ok(false)`: the journal is closed or dropped.
-    /// `Err(Failed)`: the journal failed; records already visible stay readable.
+    /// records (or the journal stopped; the next read tells). `Ok(false)`: the journal is closed or dropped, and
+    /// nothing was published since the last read. `Err(Failed)`: the journal failed, and nothing was published since
+    /// the last read; records already visible stay readable.
     ///
     /// With the default `tokio-rt` feature off, pair it with [`Follower::read_batch`].
     pub async fn changed(&mut self) -> Result<bool> {
@@ -106,20 +119,28 @@ impl Follower {
             Err(_) => return Ok(false),
             Ok(false) => {}
         }
-        {
+        let end = {
             // Checked before the wait: `Closed` and `Failed` are set before the watch is nudged, so a change after
             // this check still wakes the wait. Nothing strong is held across it.
             let Some(inner) = self.inner.upgrade() else {
                 return Ok(false);
             };
-            if let Lifecycle::Closed = *inner.shared.lifecycle.lock().unwrap_or_else(|e| e.into_inner()) {
-                return Ok(false);
-            }
-            if let End::Failed(e) = end_of(&inner) {
-                return Err(e);
-            }
+            crate::failpoint::hit(&inner.env.failpoints, "follow.before_end_check")
+                .map_err(|source| Error::Io { path: inner.dir.clone(), source })?;
+            end_of(&inner)
+        };
+        // The lifecycle first, then the watch again: a record published before the journal closed or failed
+        // changed the watch by now, so the caller reads it before it hears of the end.
+        match self.rx.has_changed() {
+            Ok(true) => return Ok(true),
+            Err(_) => return Ok(false),
+            Ok(false) => {}
         }
-        Ok(self.rx.changed().await.is_ok())
+        match end {
+            End::Running => Ok(self.rx.changed().await.is_ok()),
+            End::Closed => Ok(false),
+            End::Failed(e) => Err(e),
+        }
     }
 
     /// Reads the next batch from the cursor without waiting, and moves the cursor past it. Blocking, like
