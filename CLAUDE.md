@@ -111,9 +111,10 @@ The review's estimate for the full design: 1,800-2,600 production and 2,800-4,20
 
 ## 6. Open owner decisions
 
-1. After phase 0: build this crate, adopt fjall, or stay on redb (tuned)? Open; Phase 0 results and a
-   recommendation are in `docs/results/phase0-write-speed.md`. Meanwhile (owner, 2026-12-05): "please continue
-   through spec review cycles as if we are proceeding with our own library. Just pause before starting to build."
+1. After phase 0: build this crate, adopt fjall, or stay on redb (tuned)? Decided 2026-12-05: "Yes to build, but as
+   a next step I want you to write a superpowers implementation plan and have that reviewed as well." Steps are
+   grouped by review gate, as few as give meaningful chunks to review, with parallel units where possible. Design:
+   `docs/superpowers/specs/2026-12-05-durable-log-design.md`.
 2. Position contract (section 3). Decided 2026-12-05: "a generation number or other offset jump after restart is
    acceptable."
 3. Power-loss window target. Decided 2026-12-05: "100ms power loss window is acceptable (up to 500ms), but
@@ -121,3 +122,7 @@ The review's estimate for the full design: 1,800-2,600 production and 2,800-4,20
    0.4-0.7 s with a 100 ms interval (one fsync can take hundreds of ms), so it is stated as best effort.
 4. Physical deletion bound for reapable records as a stated guarantee. Decided 2026-12-05: "Flexible, can relax if
    it becomes an issue".
+5. Size-triggered sync. Decided 2026-12-05: "Having parallel triggers for queue size and timer flush is a common
+   pattern with log systems. I would propose something like 10M as an initial setting." A sync starts early at
+   10 MiB unsynced; appends never wait for it.
+6. Pre-filled segments write every byte twice. Decided 2026-12-05: "Yes it's ok".
