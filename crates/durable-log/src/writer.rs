@@ -249,9 +249,12 @@ impl Writer {
             let position = Position::new(Generation::new(self.generation), self.next_seq);
             if let Some(observer) = req.observer.take() {
                 // Before the call: the observer may hand its position to a barrier at once.
-                self.shared.offered.fetch_max(position.seq(), Ordering::SeqCst);
+                // Only this thread stores `offered`, so the old value can be put back as is.
+                let before = self.shared.offered.fetch_max(position.seq(), Ordering::SeqCst);
                 if catch_unwind(AssertUnwindSafe(|| observer(position))).is_err() {
-                    // Nothing is written yet: refuse it and keep the seq for the next request.
+                    // Nothing is written yet: refuse it and keep the seq for the next request. The position is not
+                    // issued, so a barrier on it must see it unknown, not wait for the next record to take the seq.
+                    self.shared.offered.store(before, Ordering::SeqCst);
                     self.finish(req, Err(Error::ObserverPanicked));
                     continue;
                 }

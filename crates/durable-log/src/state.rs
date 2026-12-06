@@ -210,7 +210,8 @@ pub(crate) struct Shared {
     /// timer tick) only syncs.
     pub certify_wanted: AtomicBool,
     /// The highest seq of this generation offered to an observer, stored by the writer before it calls the observer.
-    /// The observer may hand the position to a barrier before the record is visible; it is issued, not unknown.
+    /// The observer may hand the position to a barrier before the record is visible; it is issued, not unknown. If
+    /// the observer panics, the writer puts the old value back: the seq goes to the next record.
     pub offered: AtomicU64,
     /// The preparer reported the disk full for main spares; admission refuses with `NoSpace` (spec 6.3).
     pub main_full: AtomicBool,

@@ -848,6 +848,30 @@ fn wait_durable_accepts_a_position_its_observer_holds() {
     fx.close().unwrap();
 }
 
+/// Gate 2 re-review minor 1: an observer that panics does not consume its seq, so the position it was offered is not
+/// issued. A barrier on it is refused at once, not left to wait for a later record that takes the same seq.
+#[test]
+fn observer_panic_withdraws_the_offered_position() {
+    let fx = open(30, Options::default());
+    assert_eq!(fx.append(record(30, 0)).unwrap(), g1(1));
+    let (pos_tx, pos_rx) = std::sync::mpsc::channel();
+    let observer = move |p: Position| {
+        let _ = pos_tx.send(p);
+        panic!("observer");
+    };
+    let refused = fx.block(fx.journal.append_observed(record(30, 1), Class::Durable, observer));
+    assert!(matches!(refused, Err(Error::ObserverPanicked)), "{refused:?}");
+    let p = pos_rx.recv_timeout(HANG).expect("the observer never ran");
+    assert_eq!(p, g1(2));
+    let mut barrier = Box::pin(fx.journal.wait_durable(p));
+    match poll_once(barrier.as_mut()) {
+        Poll::Ready(Err(Error::UnknownPosition(q))) => assert_eq!(q, p),
+        other => panic!("a barrier on a withdrawn position returned {other:?}"),
+    }
+    drop(barrier);
+    fx.close().unwrap();
+}
+
 /// Bytes a frame with this payload length takes: a 28-byte head, padded to 8 bytes.
 fn frame_bytes(payload: usize) -> u64 {
     (28 + payload as u64).div_ceil(8) * 8
