@@ -15,7 +15,8 @@
 //!   the disk.
 //! - A crash point that fires on a write first applies a seeded prefix of it (none, all, or in between).
 //! - Sessions: `SimStorage::session` captures the current epoch. Every call through a session or file handle from an
-//!   older epoch fails with "killed" and is not counted. The root `SimStorage` is unchecked, for test drivers.
+//!   older epoch fails with "killed" and is not counted. The root `SimStorage` is unchecked, for test drivers, but
+//!   file handles opened through it still die with a crash. Journals under test get a session, never the root.
 //! - The root (`/`, or the empty path) always exists and is durable. Renaming a directory is not supported.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};

@@ -9,8 +9,9 @@ use durable_log::{Crash, OpenMode, SimOp, SimStorage, Storage, StorageFile};
 
 const SECTOR: usize = 512;
 
+/// Seed count for the seeded tests: `DLOG_SEEDS`, default 200, never below 100 so the "some seeds do X" checks hold.
 fn seeds() -> u64 {
-    std::env::var("DLOG_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200)
+    std::env::var("DLOG_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200).max(100)
 }
 
 /// A sim with a durable `/j` directory.

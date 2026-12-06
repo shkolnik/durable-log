@@ -144,6 +144,10 @@ impl Kick {
 /// `ThreadGuard` calls `thread_done`), without first blocking on anything that waits for time. `advance` returns
 /// only when every thread it woke has parked again or is done, so a test sees the effects of each tick (several ticks
 /// if the step covers them) before it goes on. Waiting for work or for a reply already on its way is fine.
+///
+/// `advance` waits only for threads it woke. A thread already running (for example after a kick) is not waited for,
+/// so tests wait for `sleepers()` to reach the expected count first, and never call `advance` while another thread
+/// kicks in a loop.
 #[cfg(feature = "fault-injection")]
 pub struct TestClock {
     shared: Arc<TestShared>,

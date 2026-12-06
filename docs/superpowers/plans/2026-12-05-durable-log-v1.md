@@ -157,7 +157,9 @@ impl ThreadTracker {
 **Idle-wait rule (all gates):** a thread woken by `TestClock::advance` (sync ticks, preparer backoff, reaper passes)
 must return to `Clock::sleep_until` or exit without blocking on anything that waits for time; `advance` returns
 when every thread it woke has done so. Waits for work (the writer's channel, a spare via `Kick`) or for a reply
-already on its way are fine. Tests never call `advance` while a `Hold` point is parked.
+already on its way are fine. Tests never call `advance` while a `Hold` point is parked or while another thread
+kicks in a loop, and wait for `sleepers()` to reach the expected count before `advance` (a thread already running
+from a kick is not waited for).
 
 File map (whole crate):
 
@@ -496,8 +498,8 @@ returned, before `visible` is published), `writer.before_reply`, `writer.activat
 | CRC not seeded with salt | `wrong_salt_fails_crc` |
 | `JournalClock` returns `clock.wall` only | `journal_clock_never_goes_back` |
 
-No teeth row for settling: a test that catches an early return from `advance` would race. The reviewer checks the
-settling logic by reading it, and every G2 test that counts syncs after `advance` depends on it.
+The settling bug has a deterministic test, `immediate_return_stays_woken` (src/clock.rs), which fails every time
+when a thread leaves the woken set without parking.
 
 Long-run: `DLOG_SEEDS=5000 cargo test -p durable-log --features fault-injection --test sim_storage`.
 
@@ -790,9 +792,10 @@ pub struct SegmentReport { pub path: PathBuf, pub kind: &'static str, pub id: u6
 
 Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recovery.after_validate`,
 `recovery.after_repair`, `recovery.after_sync`. Choices pinned here:
-- Unfinished create: a journal dir with no activated segment and no `generations` file (or one too short to hold
-  its header and first entry, or a leftover `generations.tmp`) is an unfinished create: remove what is there and
-  initialize it fresh as a new journal.
+- Unfinished create: only a journal dir with no `generations` file and no activated segment is an unfinished
+  create: remove what is there (a `generations.tmp`, spares) and initialize it fresh. A short `generations` cannot
+  come from a crash (it is created by temp file and rename), so it is `Corrupt`. A `generations.tmp` beside a valid
+  `generations` is simply removed.
 - Step 2: `Generations::load` then `rewrite`; every header salt must match.
 - Step 3: read every header; nothing changes before step 6.
 - Step 4: frame lengths bounded by the bytes left in the segment; seq-less kinds skip the seq rule.
