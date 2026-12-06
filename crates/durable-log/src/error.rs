@@ -61,20 +61,124 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = f;
-        todo!("G1 unit A")
+        match self {
+            Error::Locked => f.write_str("the journal is locked by another handle"),
+            Error::Closed => f.write_str("the journal is closed"),
+            Error::Failed(cause) => write!(f, "the journal failed and must be reopened: {cause}"),
+            Error::NoSpace => f.write_str("no space left on the device"),
+            Error::TooLarge { len, max } => write!(f, "record of {len} bytes is larger than max_record ({max})"),
+            Error::NoReapTtl => f.write_str("reapable record appended but no reap_ttl is set"),
+            Error::ObserverPanicked => f.write_str("the observer panicked; the record was not appended"),
+            Error::PositionLost { position, generation_ended_at: Some(end) } => {
+                write!(f, "position {position} was lost in a crash; its generation ended at {end}")
+            }
+            Error::PositionLost { position, generation_ended_at: None } => {
+                write!(f, "position {position} was lost in a crash; no record of its generation survived")
+            }
+            Error::UnknownPosition(position) => write!(f, "position {position} was never issued by this journal"),
+            Error::Corrupt(d) => {
+                write!(f, "corrupt data in {} at offset {}", d.path.display(), d.offset)?;
+                if let Some(position) = d.position {
+                    write!(f, " (position {position})")?;
+                }
+                write!(f, ": {}", d.detail)
+            }
+            Error::UnsupportedFormat { path, detail } => {
+                write!(f, "unsupported format in {}: {detail}", path.display())
+            }
+            Error::InvalidOptions(msg) => write!(f, "invalid options: {msg}"),
+            Error::InvalidPosition(msg) => write!(f, "invalid position: {msg}"),
+            Error::Io { path, source } => write!(f, "I/O error on {}: {source}", path.display()),
+        }
     }
 }
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        todo!("G1 unit A")
+        match self {
+            Error::Io { source, .. } => Some(source),
+            Error::Failed(cause) => cause.source.as_ref().map(|e| e as _),
+            _ => None,
+        }
     }
 }
 
 impl std::fmt::Display for FailCause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = f;
-        todo!("G1 unit A")
+        f.write_str(&self.what)?;
+        if let Some(path) = &self.path {
+            write!(f, " ({})", path.display())?;
+        }
+        if let Some(source) = &self.source {
+            write!(f, ": {source}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::position::Generation;
+    use std::error::Error as _;
+
+    fn io(kind: std::io::ErrorKind) -> std::io::Error {
+        std::io::Error::new(kind, "boom")
+    }
+
+    #[test]
+    fn display_is_one_line_and_names_paths() {
+        let p = Position::new(Generation::new(8), 103);
+        let all = [
+            Error::Locked,
+            Error::Closed,
+            Error::Failed(Arc::new(FailCause {
+                what: "sync failed".into(),
+                path: Some("/j/seg-1".into()),
+                source: Some(io(std::io::ErrorKind::Other)),
+            })),
+            Error::NoSpace,
+            Error::TooLarge { len: 10, max: 5 },
+            Error::NoReapTtl,
+            Error::ObserverPanicked,
+            Error::PositionLost { position: p, generation_ended_at: Some(p) },
+            Error::PositionLost { position: p, generation_ended_at: None },
+            Error::UnknownPosition(p),
+            Error::Corrupt(Box::new(CorruptDetail {
+                path: "/j/seg-2".into(),
+                offset: 4096,
+                position: Some(p),
+                detail: "bad crc".into(),
+            })),
+            Error::UnsupportedFormat { path: "/j/seg-3".into(), detail: "version 9".into() },
+            Error::InvalidOptions("sync_interval must be between 10 ms and 5 s".into()),
+            Error::InvalidPosition("x".into()),
+            Error::Io { path: "/j/seg-4".into(), source: io(std::io::ErrorKind::NotFound) },
+        ];
+        for e in &all {
+            let s = e.to_string();
+            assert!(!s.is_empty() && !s.contains('\n'), "{e:?}: {s:?}");
+        }
+        assert!(all[2].to_string().contains("/j/seg-1"));
+        assert!(all[2].to_string().contains("sync failed"));
+        assert!(all[7].to_string().contains("g8.103"));
+        assert!(all[10].to_string().contains("/j/seg-2"));
+        assert!(all[11].to_string().contains("/j/seg-3"));
+        assert!(all[14].to_string().contains("/j/seg-4"));
+    }
+
+    #[test]
+    fn source_is_the_io_error() {
+        let e = Error::Io { path: "/j".into(), source: io(std::io::ErrorKind::NotFound) };
+        assert_eq!(e.source().unwrap().to_string(), "boom");
+        let with = Error::Failed(Arc::new(FailCause {
+            what: "w".into(),
+            path: None,
+            source: Some(io(std::io::ErrorKind::Other)),
+        }));
+        assert_eq!(with.source().unwrap().to_string(), "boom");
+        let without = Error::Failed(Arc::new(FailCause { what: "w".into(), path: None, source: None }));
+        assert!(without.source().is_none());
+        assert!(Error::Closed.source().is_none());
     }
 }
