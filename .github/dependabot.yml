@@ -1,0 +1,33 @@
+version: 2
+updates:
+  # Routine Rust updates arrive together; major updates and security fixes get their own pull requests. The bench
+  # pins redb and fjall to the exact versions Phase 0 measured, so Dependabot proposes no updates for those two.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      - dependency-name: redb
+      - dependency-name: fjall
+
+  # Action versions used by the workflows (pinned by commit, with the version in a comment).
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: UTC
+    groups:
+      github-actions-minor-patch:
+        update-types:
+          - minor
+          - patch
