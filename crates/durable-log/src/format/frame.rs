@@ -2,7 +2,7 @@
 //!
 //! A 28-byte head shared by main and reap frames; frames start at 8-byte aligned offsets. Little-endian.
 //! - main: magic u16 @0 (0xD1A6) | kind u8 @2 | codec u8 @3 (0) | len u32 @4 | generation u64 @8 | seq u64 @16 |
-//!   crc u32 @24 (salted over bytes 0..24 and the payload). Seq-less kinds carry seq 0.
+//!   crc u32 @24 (salted over bytes 0..24 and the payload). Seq-less kinds carry seq 0, except the close mark.
 //! - reap body: magic u16 @0 (0xD1A7) | reserved u16 @2 | len u32 @4 | generation @8 | seq @16 | crc @24.
 
 pub(crate) const FRAME_HEAD: usize = 28;

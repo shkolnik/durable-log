@@ -1223,6 +1223,8 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 | Final pass skips its `Checkpoint` when nothing is new (re-review N1) | same; `sync::tests` (2 tests) |
 | Unnamed header below `next_reap_id` kept (re-review N3) | `torn_dedicated_activation_below_newer_segment_is_deleted` |
 | Read of history before the walk ignores its `ReapRef`s (re-review N3) | `bad_reap_header_is_corrupt` (fifth case) |
+| Recovery keeps a close mark seen earlier in the walk | `stale_close_mark_then_kill_still_bumps` |
+| The read of older history counts a walk that stopped early | `bad_reap_header_is_corrupt` (damaged history case) |
 
 Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 

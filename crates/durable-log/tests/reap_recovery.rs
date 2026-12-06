@@ -666,6 +666,7 @@ fn bad_reap_header_is_corrupt() {
         "old damaged header",
         "damaged header below a newer segment",
         "newest damaged header named before the walk",
+        "newest damaged header, history before the walk damaged",
     ];
     for damage in damages {
         let mut fx = open(11);
@@ -747,9 +748,10 @@ fn bad_reap_header_is_corrupt() {
                 );
                 fx.sim.flip_bit(&reap_path(1), 20, 0);
             }
-            "newest damaged header named before the walk" => {
+            d if d.starts_with("newest damaged header") => {
                 // Segment 1 is the newest reap segment and no walked `ReapRef` names any id, but its `ReapRef` lies
                 // before the walk start. Only the read of the older main segments finds it (gate 5 re-review N3).
+                // With that history damaged, the read cannot reach the walk start, so nothing can be ruled out.
                 fx.reopen();
                 for i in 0..56 {
                     if i % 4 == 3 {
@@ -775,6 +777,14 @@ fn bad_reap_header_is_corrupt() {
                     "a ReapRef is in segment {last_ref:?}; the walk starts at {walk_from}"
                 );
                 fx.sim.flip_bit(&reap_path(1), 20, 0);
+                if d.ends_with("damaged") {
+                    // Inside segment 1's `GenerationStart`, before the `ReapRef`.
+                    fx.sim.flip_bit(
+                        &Path::new(DIR).join("main").join(format!("{:020}.seg", 1)),
+                        HEADER_LEN as u64 + 40,
+                        0,
+                    );
+                }
             }
             _ => unreachable!(),
         }
@@ -1039,5 +1049,27 @@ fn torn_dedicated_activation_below_newer_segment_is_deleted() {
     assert_eq!(fx.positions(), want);
     assert!(!fx.reap_files().contains(&2));
     assert!(fx.sim.read_disk(&reap_path(2)).is_none(), "the torn segment is still on disk");
+    fx.close();
+}
+
+/// Review probe: a clean close, a reopen, then a kill. The prefix no longer ends with the close mark, so the open
+/// after the kill must bump as for any crash.
+#[test]
+fn stale_close_mark_then_kill_still_bumps() {
+    let mut o = options();
+    o.reap_interval = Duration::from_secs(30);
+    let mut fx = open_with(21, o.clone());
+    fx.close();
+    fx.reopen_with(o.clone());
+    fx.step(Duration::from_secs(5));
+    let r = fx.reap_durable(bytes(1, 64));
+    let d = fx.append(bytes(2, 64), Class::Durable);
+    fx.clock.set_wall(fx.t0 - nanos(Duration::from_secs(86_400)));
+    fx.seconds(65);
+    assert_eq!(fx.positions(), vec![d], "expired while running");
+    fx.kill();
+    fx.reopen_with(o);
+    assert_eq!(fx.positions(), vec![d], "an expired record came back: a stale close mark was read as a clean close");
+    assert!(fx.read_all().iter().all(|x| x.position != r));
     fx.close();
 }
