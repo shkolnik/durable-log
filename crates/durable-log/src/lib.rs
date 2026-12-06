@@ -35,6 +35,7 @@ mod writer;
 pub mod testing;
 
 pub use error::{CorruptDetail, Error, FailCause, Result};
+pub use journal::{Class, Info, Journal};
 pub use options::Options;
 pub use position::{Generation, Position};
 

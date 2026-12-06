@@ -513,9 +513,11 @@ any append be acknowledged, certified or published out of order, and can any wai
 
 ### Unit 0 (first, alone): shared signatures
 
-Commit, with `todo!()` bodies where behavior is involved: every type in unit B's Produces block (`src/state.rs`),
-`Spare`, `SpareError`, `ReadyWait` and the `Preparer` signatures (`src/preparer.rs`), `Class` (`src/journal.rs`),
-and `src/read.rs` holding only `pub(crate) struct ReadState;` with `ReadState::new(&Options)`. `Inner` gets a field
+Commit, with `todo!()` bodies where behavior is involved: every type in unit B's Produces block (`src/state.rs`)
+and `run_sync` (`src/sync.rs`), `Spare`, `SpareError`, `ReadyWait` and the `Preparer` signatures
+(`src/preparer.rs`), unit C's public API with `Info`, `Inner` and `Journal::open`/`open_with` delegating to
+`open_journal` (`src/journal.rs`, `src/open.rs`), `WriterSetup` and `run_writer` (`src/writer.rs`), and
+`src/read.rs` holding only `pub(crate) struct ReadState;` with `ReadState::new(&Options)`. `Inner` gets a field
 `read: ReadState`, so G4 fills `read.rs` without touching `journal.rs`. Commit `Write path signatures`.
 
 ### Unit A (parallel): preparer
@@ -533,10 +535,10 @@ pub(crate) enum ReadyWait { Ready, Kicked, DiskFull, Stopped }
 pub(crate) struct Preparer { /* Mutex<State> + Condvar, thread handle */ }
 impl Preparer {
     pub fn start(env: &Env, dir: &Path, kind: SegmentKind, salt: u64, next_id: u64, size: u64, spares: usize,
-                 on_failure: Arc<dyn Fn(FailCause) + Send + Sync>) -> Preparer;
+                 on_failure: Arc<dyn Fn(FailCause) + Send + Sync>) -> Preparer;   // allow(too_many_arguments)
     pub fn take(&self) -> Result<Spare, SpareError>;     // blocks until a spare is ready, or DiskFull
     pub fn try_take(&self) -> Option<Spare>;
-    pub fn wait_ready(&self, kick: &Kick) -> ReadyWait;  // blocks until one of the outcomes below
+    pub fn wait_ready(&self, kick: &Arc<Kick>) -> ReadyWait;  // registers the kick; blocks until an outcome below
     pub fn disk_full(&self) -> bool;
     pub fn discard(&self, spare: Spare);                 // remove the file (used by G5 for cancelled segments)
     pub fn stop(&self);                                  // idempotent; join in Drop
@@ -589,7 +591,10 @@ pub(crate) struct Request { pub bytes: Vec<u8>, pub class: Class, pub observer: 
     pub dedicated: Option<Spare> }                       // dedicated: G5 large reap bodies
 pub(crate) struct WriterHandle { tx: std::sync::mpsc::Sender<WriterMsg>, slots: Arc<Mutex<InternalSlots>>,
                                  kick: Arc<Kick> }       // the Kick the writer passes to Preparer::wait_ready
+pub(crate) struct WriterInbox { pub rx: Receiver<WriterMsg>, pub slots: Arc<Mutex<InternalSlots>>,
+                                pub kick: Arc<Kick> }   // the writer's half
 impl WriterHandle {
+    pub fn new() -> (WriterHandle, WriterInbox);         // connected pair; WriterHandle is Clone
     pub fn internal(&self, req: InternalReq) -> bool;    // false if a request of that kind is already pending;
                                                          // fills the slot, sends Wake and kicks `kick`
     pub fn send(&self, msg: WriterMsg) -> bool;          // false if the writer is gone
@@ -603,6 +608,11 @@ pub(crate) struct Shared {
     pub sync_kick: Kick,
     pub synced: Synced,                                  // std Mutex + Condvar: internal waiters are std threads
     pub checkpoint_wanted: AtomicBool,                   // reaper: "write a Checkpoint even if durable is unchanged"
+    pub certify_wanted: AtomicBool,                      // barrier or size trigger; set through want_certify
+    pub offered: AtomicU64,                              // highest seq offered to an observer; restored on panic
+    pub main_full: AtomicBool,                           // preparer reported disk full; admission -> NoSpace
+    pub drained: AtomicBool,                             // close step 2: writer drained; then kicks sync_kick
+    pub sync_done: AtomicBool,                           // close step 3: final sync pass done; then sends Wake
     pub counters: Counters,                              // atomics: syncs, appends, spare_waits, skipped_checkpoints
 }
 pub(crate) struct Synced { /* Mutex<Vec<(SegmentKind, u64, u64)>> (kind, id, synced offset) + Condvar */ }
@@ -613,19 +623,25 @@ impl Synced {
 impl Shared {
     pub fn fail(&self, cause: FailCause);   // first call wins; sets Lifecycle::Failed and durable.failed; never clears
     pub fn check_open(&self) -> Result<()>;
+    pub fn want_certify(&self);             // sets certify_wanted, then kicks sync_kick
 }
 pub(crate) fn run_sync(shared: Arc<Shared>, env: Env, opts: SyncOpts, writer: WriterHandle);
 pub(crate) struct SyncOpts { pub interval: Duration, pub trigger_bytes: u64 }
 ```
 
 Algorithm (spec 6.4): fixed-rate ticks via `Clock::sleep_until(next, &shared.sync_kick)`, then `next += interval`
-skipping missed ticks. On wake: lock `book`; if no file has `written > synced`, unlock, continue; else capture
+skipping missed ticks. On wake: swap `certify_wanted` to false; the pass certifies if the wake is a tick or the flag
+was set. A wake at or past `next` is a tick whatever `sleep_until` returned: a kick pending when a long pass ends
+must not hide the tick. Lock `book`; if no file has `written > synced`, unlock and skip the sync; else capture
 `(visible_pos, visible_at, [(file, written)])`, unlock. Failure point `sync.after_capture`. `sync_data` each
 captured reap file, then (`sync.between_reap_and_main`) each main file; on error `shared.fail(..)` and exit. Lock
 `book`: `synced = max(synced, captured)`, drop inactive fully synced files, recompute `unsynced_bytes`. Publish
-`synced`. If `visible_pos > durable` or `checkpoint_wanted` (swap to false): `writer.internal(Checkpoint(req, tx))`,
-block on `rx` (a reply of `NoRoom` counts a skipped checkpoint), failure point `sync.before_publish`, publish
-`durable`. On `Closed` or `Failed`, do one final pass and exit (its `ThreadGuard` calls `clock.thread_done()`).
+`synced`. Swap `checkpoint_wanted` to false. A pass with neither a certify reason nor `checkpoint_wanted` stops here
+(woken only by the writer's kick after an internal frame; so passes do not chain, spec 5.4). Else, if
+`visible_pos > durable` or `checkpoint_wanted` was set: `writer.internal(Checkpoint(req, tx))`, block on `rx` (a
+reply of `NoRoom` counts a skipped checkpoint), failure point `sync.before_publish`, publish `durable` (never after
+a failure, never backward). Once the writer set `drained`: a final certifying pass, a second pass to sync its
+`Checkpoint`, then exit; on `Failed`, exit at once. On every exit it sets `sync_done` and sends `Wake`.
 
 - [ ] **Tests first** (the writer side is a test stub thread that answers `InternalReq` with `Written`):
   `publishes_only_captured_prefix`; `durable_unchanged_while_sync_held` (hold `sync.after_capture`: `durable` is
@@ -634,7 +650,15 @@ block on `rx` (a reply of `NoRoom` counts a skipped checkpoint), failure point `
   count is final); `kick_syncs_without_tick`; `missed_ticks_skipped` (advance 10 intervals at once: one sync);
   `publish_waits_for_checkpoint_reply` (the stub holds its reply: `durable` unchanged until it answers);
   `noroom_reply_still_publishes` (the stub replies `NoRoom`: `durable` advances, `skipped_checkpoints == 1`);
-  `checkpoint_wanted_forces_checkpoint` (no new data, flag set, kick: one `Checkpoint` request).
+  `checkpoint_wanted_forces_checkpoint` (no new data, flag set, kick: one `Checkpoint` request);
+  `internal_frame_kick_only_syncs` (a plain `sync_kick`, no certify reason: one sync, no `Checkpoint`, `durable`
+  unchanged; a barrier then certifies); `publish_refuses_once_lifecycle_failed` (lifecycle `Failed` but
+  `durable.failed` not yet set: `publish` leaves `durable` alone); `pending_kick_does_not_swallow_a_tick` (the stub
+  holds a pass's reply; advance one interval, append seq 2, plain kick, reply: the next wake certifies g1.2 before
+  the thread parks).
+- [ ] In `src/clock.rs` tests: `kicked_thread_leaves_sleepers_at_once` (after `kick` returns, `sleepers()` is 0);
+  `late_kick_removal_never_reports_a_deadline` (one sleeper on k1, kickers on k1 and k2, clock never advanced:
+  no `Deadline` in 20,000 wakes; a kick removes a sleeper only while its flag is still set).
 - [ ] FAIL, implement, PASS. Commit `Shared state and sync thread`.
 
 ### Unit C (after A and B): writer, journal handle, open (new), shutdown
@@ -661,7 +685,14 @@ impl Journal {
 }
 pub struct Info { pub generation: Generation, pub fs_type: Option<String>, pub spare_waits: u64, pub syncs: u64,
                   pub appends: u64, pub skipped_checkpoints: u64 }
-pub(crate) struct Inner { /* Shared, WriterHandle, Preparer(s), Generations, options, env, thread joins, lock */ }
+pub(crate) struct Inner { shared, writer, main_preparer: Arc<Preparer>, generations, generation, admission:
+    Arc<Semaphore>, options, env, dir, fs_type, exits: Arc<ThreadExits>, read: ReadState }
+pub(crate) struct ThreadExits { live: Mutex<usize>, shared, lock: Mutex<Option<Box<dyn LockGuard>>>,
+    stopped: watch::Sender<bool> }   // the last thread out releases LOCK, then sets the shared stopped watch
+pub(crate) struct WriterSetup { inbox: WriterInbox, main_preparer, admission, journal_clock, main_dir, salt,
+    generation, next_seq, active: Spare, end_offset, certified: CheckpointState, max_batch_bytes,
+    sync_trigger_bytes }                                // in writer.rs
+pub(crate) fn run_writer(shared: Arc<Shared>, env: Env, setup: WriterSetup);   // in writer.rs
 pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Journal>;   // in open.rs
 ```
 
@@ -676,10 +707,11 @@ Behavior:
   write out the batch so far, then wait for a spare with `try_take`/`wait_ready(kick)` in a loop that serves the
   internal slots on `Kicked` (internal frames may use the reserved tail); `DiskFull` -> set the main `full` flag,
   complete this request and every accepted request behind it with `NoSpace` (no seq, no observer). Assign seq; run
-  the observer under `catch_unwind` (panic -> `ObserverPanicked`, seq not consumed); encode. One `write_all_at` per
-  file; on error `shared.fail` and every request in the batch and queue gets `Failed`. After success: update `book`
-  (kick the sync when `unsynced_bytes >= sync_trigger_bytes`), publish `visible`, failure point
-  `writer.before_reply`, reply.
+  the observer under `catch_unwind` (store `offered` first; panic -> `ObserverPanicked`, seq not consumed, `offered`
+  restored); encode. The batch in hand lives in `Writer` fields, not on the stack, so on a panic `Drop` fails the
+  journal before any of its requests is answered or dropped. One `write_all_at` per file; on error `shared.fail` and
+  every request in the batch and queue gets `Failed`. After success: update `book` (`want_certify` when
+  `unsynced_bytes >= sync_trigger_bytes`), publish `visible`, failure point `writer.before_reply`, reply.
 - Rollover: activation header (failure point `writer.activate_header`), opening `Checkpoint` with the latest
   certified state, old file marked inactive in `book`, new `Catalog` published.
 - New journal (`open.rs`): `Options::validate`; `create_dir` the journal dir if absent (parent must exist) else it
@@ -694,17 +726,19 @@ Behavior:
   `UnknownPosition` when `p` is above the last issued seq. Wired here so G3 does not edit `journal.rs`.
 - `close` (spec 12), in this order:
   1. Set `Closing` (new appends get `Closed`); `send(Stop)`.
-  2. The writer drains the queue, then signals "drained" to the sync thread (a flag in `Shared` plus a kick) and
+  2. The writer drains the queue, then sets `Shared::drained` and kicks `sync_kick` and
      keeps serving the internal slots.
   3. The sync thread, seeing "drained", runs its final pass: sync, `Checkpoint` request, sync again so the
-     `Checkpoint` is on disk, then sets "sync done" and exits.
-  4. The writer, seeing "sync done" with empty slots, exits.
-  5. Each thread sends on a oneshot as it exits; `close` awaits them all, then drops `LOCK`. The first error is the
-     result.
+     `Checkpoint` is on disk, then sets `Shared::sync_done`, sends `Wake` and exits.
+  4. The writer, seeing `sync_done` with empty slots, exits.
+  5. Each thread reports its exit to one shared completion signal. Every `close` call, from any clone, waits on it;
+     `LOCK` is dropped only after all threads exit, so a second or cancelled `close` cannot return early (gate 2
+     review M2). The first error is the result.
 - `Drop` of the last handle: set `Closing`, `send(Stop)`, return. Threads finish on their own; `ThreadTracker` sees
   them exit.
 - Every thread body runs under `catch_unwind`; panic or early return -> `shared.fail`; the thread's `ThreadGuard`
-  then calls `thread_done()` as it drops.
+  then calls `thread_done()` as it drops. The spawn wrapper in `open.rs` owns the guard and the `catch_unwind`, and
+  reports the exit to `ThreadExits`, so `run_writer` and `run_sync` take no exit sender.
 
 - [ ] **Tests first** (`tests/write_path.rs`, `TestEnv::sim(seed)`; records come from `support::record(seed, i)`
   once G3 adds it; until then a local helper):
@@ -738,6 +772,20 @@ Behavior:
   - `tests/open_errors.rs` (real storage, temp dirs) RF3: `open_on_a_file_is_io_error`,
     `open_with_missing_parent_is_io_error`, `open_read_only_dir_is_io_error` (skipped when euid is 0, checked by
     reading `/proc/self/status`); each asserts `Error::Io { path, .. }` and no new files.
+  - Added by the gate 2 reviews: `sync_passes_do_not_chain_under_steady_appends` (4 tasks x 1,000 appends and one
+    barrier, clock never moved: exactly two sync passes); `concurrent_close_waits_for_threads` and
+    `cancelled_close_does_not_release_early` (final sync held: a second or cancelled close stays pending and reopen
+    is `Locked` until the threads exit); `admission_bounds_the_queue_and_returns_permits` (a waiter cancelled in
+    admission leaves no record and no seq; every byte is free after the replies);
+    `admission_waiters_fail_when_the_writer_dies` (the writer panics holding every byte: parked waiters get
+    `Failed`, and the cause is the panic); `nospace_refuses_requests_queued_behind`;
+    `wait_durable_accepts_a_position_its_observer_holds`; `full_segment_keeps_its_tail_for_a_checkpoint` (data never
+    enters the reserved tail; a barrier's `Checkpoint` does; the old segment leaves the book once synced);
+    `observer_panic_withdraws_the_offered_position` (a barrier on the position a panicked observer was offered is
+    `UnknownPosition` at once, for a barrier started after the panic; one started before it is satisfied by the next
+    record, a documented limit of `append_observed`); `writer_panic_fails_the_journal_before_its_batch_drops` (panic at
+    `writer.activate_header` with a request behind it: when that request drops, the journal already failed with
+    the panic).
 - [ ] FAIL, implement, PASS. Commit `Writer, journal handle and shutdown`.
 
 ### Gate 2 teeth
@@ -753,6 +801,19 @@ Behavior:
 | Writer does not kick the sync after an internal frame | `checkpoint_synced_without_tick` |
 | Writer ignores the internal slots while waiting for a spare | `barrier_not_held_by_spare_fill` |
 | Seq reused after a refused append | `positions_are_dense_and_ordered` (with one refused append in the mix) |
+| Passes chain | `sync_passes_do_not_chain_under_steady_appends`, `internal_frame_kick_only_syncs` |
+| A pending kick hides a passed tick (only `Deadline` counts) | `pending_kick_does_not_swallow_a_tick` |
+| `publish` checks only `durable.failed` | `publish_refuses_once_lifecycle_failed` |
+| Only the first `close` waits | `concurrent_close_waits_for_threads`, `cancelled_close_does_not_release_early` |
+| `finish` does not return permits | `admission_bounds_the_queue_and_returns_permits` |
+| The writer does not close admission as it exits | `admission_waiters_fail_when_the_writer_dies` |
+| Requests queued behind a `NoSpace` are written | `nospace_refuses_requests_queued_behind` |
+| `wait_durable` ignores `offered` | `wait_durable_accepts_a_position_its_observer_holds` |
+| `offered` kept after an observer panic | `observer_panic_withdraws_the_offered_position` |
+| Batch on the stack, or answered in `Drop` before the fail | `writer_panic_fails_the_journal_before_its_batch_drops` |
+| Data frames may use the reserved tail | `full_segment_keeps_its_tail_for_a_checkpoint` |
+| A kicked thread stays in `sleepers()` until it runs | `kicked_thread_leaves_sleepers_at_once` |
+| `kick` removes a re-parked sleeper without re-checking its flag | `late_kick_removal_never_reports_a_deadline` |
 
 Long-run: `for i in $(seq 1 50); do cargo test -q -p durable-log --features fault-injection --test write_path ||
 break; done`.
@@ -1112,12 +1173,14 @@ does every claim say measured or inferred?
 
 **Files:** `qualify/overlayfs.sh`, `qualify/xfs-loop.sh`, `qualify/dm-log-writes.sh`, `qualify/README.md`.
 
-- [ ] `overlayfs.sh`: runs the crate's real-storage tests, `crash_process`, and a 30 s bench run inside a Docker
-  container whose working directory is on the container's overlay filesystem; prints `fs_type`. Run it; keep the
-  output.
-- [ ] `xfs-loop.sh` and `dm-log-writes.sh` (need root): loop device, `mkfs.xfs` or ext4, `crash_process`, a bench
-  run including stable-pages behavior (spec 16); `dm-log-writes` replays to every flush point and opens the journal
-  at each, checking the witness. Run if a root machine is available; otherwise the results say not run, and why.
+- [ ] Owner decision (2026-12-05): these run inside a QEMU system guest (`qemu-system-x86_64`, KVM when available),
+  where the test is root; the host needs no root and no Docker. Keep the guest suite to what needs a real kernel
+  filesystem under failure; everything else stays on the simulated disk in normal CI.
+- [ ] `overlayfs.sh`: in the guest, mounts an overlay filesystem (as Docker does) and runs the crate's real-storage
+  tests and `crash_process` on it; prints `fs_type`. Run it; keep the output.
+- [ ] `xfs-loop.sh` and `dm-log-writes.sh`: in the guest, `mkfs.xfs` or ext4 on a virtual disk, `crash_process`, and
+  stable-pages behavior (spec 16); `dm-log-writes` replays to every flush point and opens the journal at each,
+  checking the witness. A guest kill (QEMU process killed) gives a whole-machine crash for random-timing runs.
 - [ ] Commit scripts and outputs under `docs/results/phase1-data/qualify/`.
 
 ### Unit C (parallel): docs, CI and results
@@ -1163,3 +1226,24 @@ the `fault-injection` re-exports, per-file feature gates and `serde_json`; unit 
 `ReadyWait` and the writer's kick; `CheckpointReq` filled by the writer; `checkpoint_wanted` for the reaper;
 `Synced` on a std condvar; `close` written step by step; `wait_durable` uses `classify` from G2; the unreachable
 checkpoint test moved into the writer's unit tests; the torn reap header test asserts deletion; minors applied.
+
+G2 unit 0 (2026-12-05) committed the signatures and aligned the plan with them: `Shared` gains `main_full`,
+`drained` and `sync_done` (the flags unit C's admission and `close` steps already named); `WriterHandle::new`
+returns a `WriterInbox` (the writer's half; `WriterHandle` is `Clone`); `Inner` fields and `run_writer(shared, env,
+WriterSetup)` are listed; the spawn wrapper in `open.rs` owns each thread's guard, `catch_unwind` and exit report;
+`Preparer::start` keeps its eight arguments under `allow(clippy::too_many_arguments)`.
+
+Gate 2 review fixes (two rounds, 2026-12-05) aligned gate 2 with the code: `Preparer::wait_ready` takes
+`&Arc<Kick>`; `Shared` gains `certify_wanted` (with `want_certify`) and `offered`; the sync algorithm certifies
+only for a certify reason, and a wake at or past the deadline is a tick; `Inner` holds `ThreadExits`, whose
+stopped watch every `close` waits on; the writer keeps its batch in fields; a kick removes a sleeper only while its
+flag is set. The new tests are in the gate 2 test lists and teeth table.
+
+Gate 2 final review (2026-12-06), left open on purpose:
+- A barrier started on a position before its observer panicked is satisfied by the next record at that seq. The
+  limit is documented on `append_observed`; a withdrawal count in `Shared` could close it. Burning the seq
+  instead would leave a gap, which is an owner question.
+- `sync_passes_do_not_chain_under_steady_appends` fails on its bug most runs, not every run; the deterministic
+  guard for that row is `internal_frame_kick_only_syncs`.
+- In the writer, one request sits on the stack between `pop_front` and `done.push_back`; a panic in `encode_main`
+  there (allocation only) drops its sender before `Drop` fails the journal.

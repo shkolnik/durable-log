@@ -163,8 +163,11 @@ prior-art crates can do.
 
 Idle: the sync thread tracks unsynced data by byte offset per file (section 6.4), so a `Checkpoint` or `Reaped`
 frame is synced like any other write. After writing an internal frame the writer kicks the sync thread, so it is
-synced at once rather than at the next tick. Having certified nothing new, that sync appends no further `Checkpoint`.
-That costs one extra `fdatasync` per burst, and nothing is written while idle.
+synced at once rather than at the next tick. A sync woken only by that kick just runs `fdatasync`: it asks for no new
+`Checkpoint` and publishes nothing, even if new records arrived meanwhile. Only a certify reason (a timer tick, a
+waiting barrier, the size trigger or the final pass at close) makes a sync capture, ask for a `Checkpoint` and publish,
+so syncs do not chain under steady appends. That costs one extra `fdatasync` per certifying sync, and nothing is
+written while idle.
 
 The fail-loud limit: records become durable at a sync but are certified on disk only when the `Checkpoint` written
 after that sync is itself synced, one `fdatasync` later. Damage confined to those records before then reads as a torn
@@ -286,6 +289,10 @@ on this thread.
   3. If `P` is above `durable`: ask the writer to append a `Checkpoint` for it and wait for the writer's reply
      (section 6.1), then publish `durable = P` on a watch channel (barriers waiting for `<= P` complete). Internal
      waiters (the reaper waiting for its `Reaped` frame) wait for a synced offset, not a position.
+- Step 3 runs only for a certify reason: a tick, a waiting barrier, the size trigger, the final pass at close, or the
+  reaper asking for a fresh clock reading (section 9; that `Checkpoint` is written even when `P` is not above
+  `durable`). A wake at or past the tick's deadline counts as the tick, even if a pending kick ended the wait. A
+  wake by the writer's kick after an internal frame, alone, runs steps 1 and 2 only (section 5.4).
 - `wait_durable(position)` (the barrier) returns once `durable >= position`, or an error if the journal failed. A
   position from an earlier generation that survived recovery is already durable; a lost one returns `PositionLost`.
   `append_durable(record)` is `append` then `wait_durable`.
@@ -710,3 +717,7 @@ is the one change before step 6; decode order; `InvalidPosition`; per-kind `full
 
 Not taken: "keep reaping while failed". Reaping needs a durable `Reaped` frame first, which a failed journal cannot
 write, so it waits for the next open (section 7).
+
+**Gate 2 review M1 (2026-12-05).** Every sync woken by the writer's kick after a `Checkpoint` asked for another
+`Checkpoint` while appends kept coming, so syncs ran back to back. Now only a certify reason (tick, barrier, size
+trigger, final pass) certifies; a kick after an internal frame only syncs (5.4, 6.4).
