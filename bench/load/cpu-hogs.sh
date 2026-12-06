@@ -7,6 +7,7 @@ case "$1" in
 start)
   N=$2; CPUS=$3; PF=$4; : > "$PF"
   for _ in $(seq 1 "$N"); do
+    # shellcheck disable=SC2016  # the single-quoted script is meant to expand inside the inner bash
     setsid taskset -c "$CPUS" bash -c '
       while :; do
         spin=$(( (RANDOM % 1450) + 50 )); idle=$(( (RANDOM % 1450) + 50 ))

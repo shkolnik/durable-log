@@ -164,9 +164,8 @@ impl Store {
         let mut threads = Vec::new();
         match kind {
             Kind::RedbImmediate | Kind::RedbNonePeriodic => {
-                let db = Arc::new(
-                    redb::Database::create(dir.join("db.redb")).map_err(|e| format!("redb create: {e}"))?,
-                );
+                let db =
+                    Arc::new(redb::Database::create(dir.join("db.redb")).map_err(|e| format!("redb create: {e}"))?);
                 let none = kind == Kind::RedbNonePeriodic;
                 let (d, s) = (db.clone(), shared.clone());
                 threads.push(spawn("redb-writer", move || redb_writer(d, s, rx, none)));
@@ -215,6 +214,7 @@ impl Store {
                     }
                 } else {
                     use std::os::fd::AsRawFd;
+                    #[allow(unsafe_code)] // std has no fallocate; this control store measures it.
                     // SAFETY: plain syscall on a file descriptor we own.
                     let r = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, PREALLOC_BYTES as libc::off_t) };
                     if r != 0 {
@@ -263,20 +263,13 @@ impl Store {
     }
 }
 
-fn spawn(
-    name: &str,
-    f: impl FnOnce() -> Result<(), String> + Send + 'static,
-) -> JoinHandle<Result<(), String>> {
+fn spawn(name: &str, f: impl FnOnce() -> Result<(), String> + Send + 'static) -> JoinHandle<Result<(), String>> {
     std::thread::Builder::new().name(name.into()).spawn(f).expect("spawn thread")
 }
 
 /// Shared sync loop: every `interval` (or at once on a barrier kick), if anything is dirty, capture the completed
 /// prefix, run `sync`, then publish that prefix as durable.
-fn sync_loop(
-    shared: &Shared,
-    interval: Duration,
-    mut sync: impl FnMut() -> Result<(), String>,
-) -> Result<(), String> {
+fn sync_loop(shared: &Shared, interval: Duration, mut sync: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     let mut next = Instant::now() + interval;
     while !shared.stop.load(Ordering::SeqCst) {
         shared.wait_tick(&mut next, interval);
