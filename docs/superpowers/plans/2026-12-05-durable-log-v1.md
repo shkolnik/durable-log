@@ -864,8 +864,8 @@ Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recover
 - Step 5 corruption scan: every 8-byte offset after E in E's segment and in every later segment, whatever its
   header; a head with valid magic and kind `Checkpoint`, a passing `check_frame`, and a certified position above E's
   position -> `Corrupt`.
-- Step 6: write zeros over every byte after E in E's segment, whatever the cache shows, `sync_data`; remove every later main segment
-  (spares included) from the highest id down; `sync_dir(main/)`.
+- Step 6: write zeros over every byte after E in E's segment, whatever the cache shows, `sync_data`; remove every
+  later main segment (spares included) from the highest id down; `sync_dir(main/)`.
 - Step 7: rewrite (read, then `write_all_at` the same bytes) every accepted range above the certified offset and the
   headers in that range; `sync_data` each file; `sync_dir` both directories.
 - Step 9 (5.5): generation = max(table, highest seen) + 1; `append` the entry; write `GenerationStart`; `sync_data`;
@@ -963,7 +963,7 @@ names different bytes.
 | Skip the generations rewrite at open | `generations_failed_sync_then_reopen` |
 | Write the `Checkpoint` before its sync (in `sync.rs`) | `power_loss_witness` |
 | Zero only the chunks after E that read non-zero (review M1) | `failed_tail_zeroing_sync_then_power_loss_opens` |
-| Want exactly the header's generation at a segment boundary (review M2) | `generation_start_lost_after_spare_activation` |
+| Want exactly the header's generation at a boundary (review M2) | `generation_start_lost_after_spare_activation` |
 | Leave the step 5 scan's generation out of the maximum | `generation_seen_only_after_e_is_not_reused` |
 | Remove any non-activated segment in an unfinished create | `unfinished_create_never_removes_unknown_segments` |
 | Take the lock before the foreign-directory check | `foreign_directory_gets_no_lock_file` |

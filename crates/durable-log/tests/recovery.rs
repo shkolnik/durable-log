@@ -1087,10 +1087,10 @@ fn generation_start_lost_after_spare_activation() {
     fx.close().unwrap();
 }
 
-/// Gate 3 review M2, every call. E lies in the last bytes of segment 1, so `GenerationStart` goes to a new spare. Crash that
-/// reopen at each of its storage calls (kill or power loss), reopen again, use the journal and inspect it: the
-/// certified records survive and the inspector finds no problem. A crash can leave the spare's activation (with
-/// the lost generation) on disk without its `GenerationStart`; the next open writes a higher one there. The
+/// Gate 3 review M2, every call. E lies in the last bytes of segment 1, so `GenerationStart` goes to a new spare.
+/// Crash that reopen at each of its storage calls (kill or power loss), reopen again, use the journal and inspect
+/// it: the certified records survive and the inspector finds no problem. A crash can leave the spare's activation
+/// (with the lost generation) on disk without its `GenerationStart`; the next open writes a higher one there. The
 /// preparer's calls interleave by timing, so a run can miss that exact state (its bug fails most runs, not all);
 /// `generation_start_lost_after_spare_activation` holds it exactly.
 #[test]
