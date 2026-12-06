@@ -1,4 +1,4 @@
-//! Segment headers (spec 5.3).
+//! Segment headers (spec 5.2).
 //!
 //! 64 bytes: magic "DLOGSEG\0" @0 | version u16 @8 (= 1) | kind u8 @10 | reserved u8 @11 | crc u32 @12 (salted with
 //! the header's own salt over bytes 0..12 and 16..64) | id u64 @16 | salt u64 @24 | generation u64 @32 |

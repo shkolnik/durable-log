@@ -85,9 +85,10 @@ impl std::str::FromStr for Position {
     }
 }
 
-/// Parses ASCII digits only: no sign, no spaces, not empty.
+/// Parses ASCII digits only: no sign, no spaces, not empty, and no leading zero except "0" itself, so each position
+/// has one text form.
 fn parse_digits(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
         return None;
     }
     s.parse().ok()
@@ -208,6 +209,8 @@ mod tests {
         let p: Position = "g8.103".parse().unwrap();
         assert_eq!(p, pos(8, 103));
         assert_eq!(p.to_string(), "g8.103");
+        assert_eq!("g0.0".parse::<Position>().unwrap(), pos(0, 0));
+        assert_eq!("g10.100".parse::<Position>().unwrap(), pos(10, 100));
         for p in [pos(0, 0), pos(u64::MAX, u64::MAX)] {
             assert_eq!(p.to_string().parse::<Position>().unwrap(), p);
         }
@@ -230,6 +233,10 @@ mod tests {
             " g1.2",
             "g1.2.3",
             "g18446744073709551616.0",
+            "g007.1",
+            "g1.01",
+            "g00.0",
+            "g0.00",
         ] {
             assert!(matches!(s.parse::<Position>(), Err(Error::InvalidPosition(_))), "{s:?}");
         }

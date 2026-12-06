@@ -115,7 +115,8 @@ impl Generations {
     pub(crate) fn classify(&self, position: Position, current_next_seq: u64) -> PosClass {
         let g = position.generation().get();
         let seq = position.seq();
-        let Some(i) = self.entries.iter().position(|e| e.generation == g) else {
+        // Entries are strictly increasing by generation (`load` rejects anything else).
+        let Ok(i) = self.entries.binary_search_by_key(&g, |e| e.generation) else {
             return PosClass::Unknown;
         };
         let entry = self.entries[i];

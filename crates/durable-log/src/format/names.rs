@@ -1,4 +1,4 @@
-//! File and directory names (spec 5.6).
+//! File and directory names (spec 5.1).
 
 pub(crate) const MAIN_DIR: &str = "main";
 pub(crate) const REAP_DIR: &str = "reap";

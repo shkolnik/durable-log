@@ -41,6 +41,7 @@ pub enum Error {
 
 /// Where and what the corruption is.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct CorruptDetail {
     pub path: PathBuf,
     pub offset: u64,
@@ -50,6 +51,7 @@ pub struct CorruptDetail {
 
 /// Why the journal failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct FailCause {
     pub what: String,
     pub path: Option<PathBuf>,

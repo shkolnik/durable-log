@@ -110,7 +110,7 @@ fn walk(storage: &dyn Storage, path: &Path, salt: u64, expect_reap: bool) -> std
     while offset + FRAME_HEAD as u64 <= len {
         let mut head = [0u8; FRAME_HEAD];
         file.read_exact_at(&mut head, offset)?;
-        let HeadParse::Frame { kind, len: payload_len, generation, seq } = parse_head(&head, expect_reap) else {
+        let HeadParse::Frame { kind, len: payload_len, generation, seq, .. } = parse_head(&head, expect_reap) else {
             break;
         };
         if u64::from(payload_len) > len - offset - FRAME_HEAD as u64 {

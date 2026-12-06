@@ -81,7 +81,15 @@ pub(crate) struct MainFrame<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HeadParse {
-    Frame { kind: u8, len: u32, generation: u64, seq: u64 },
+    /// `kind` is byte 2. `codec` is byte 3 of a main frame (0 = plain); reap frames have no codec (bytes 2..4 are
+    /// reserved), so it is 0 there. Recovery reports a nonzero codec as `UnsupportedFormat` after the CRC check.
+    Frame {
+        kind: u8,
+        codec: u8,
+        len: u32,
+        generation: u64,
+        seq: u64,
+    },
     Zero,
     Invalid,
 }
@@ -132,6 +140,7 @@ pub(crate) fn parse_head(head: &[u8; FRAME_HEAD], expect_reap: bool) -> HeadPars
     }
     HeadParse::Frame {
         kind: head[2],
+        codec: if expect_reap { 0 } else { head[3] },
         len: u32::from_le_bytes(head[4..8].try_into().unwrap()),
         generation: le_u64(head, 8),
         seq: le_u64(head, 16),
@@ -264,7 +273,9 @@ mod tests {
         assert_eq!(buf.len(), frame_len(payload_len));
         assert!(buf[FRAME_HEAD + payload_len..].iter().all(|&b| b == 0), "padding is zero");
         let head = head_of(buf);
-        let HeadParse::Frame { kind, len, generation, seq } = parse_head(&head, false) else { panic!("not a frame") };
+        let HeadParse::Frame { kind, len, generation, seq, .. } = parse_head(&head, false) else {
+            panic!("not a frame")
+        };
         assert_eq!((len as usize, generation, seq), (payload_len, frame.generation, frame.seq));
         let payload = &buf[FRAME_HEAD..FRAME_HEAD + payload_len];
         assert!(check_frame(SALT, &head, payload));
@@ -301,7 +312,7 @@ mod tests {
         encode_reap_body(SALT, 3, 17, b"secret", &mut out);
         assert_eq!(out.len(), frame_len(6));
         let head = head_of(&out);
-        assert_eq!(parse_head(&head, true), HeadParse::Frame { kind: 0, len: 6, generation: 3, seq: 17 });
+        assert_eq!(parse_head(&head, true), HeadParse::Frame { kind: 0, codec: 0, len: 6, generation: 3, seq: 17 });
         assert_eq!(parse_head(&head, false), HeadParse::Invalid);
         assert!(check_frame(SALT, &head, b"secret"));
         assert!(!check_frame(SALT, &head, b"secreT"));
@@ -382,5 +393,24 @@ mod tests {
         assert!(matches!(parse_head(&head, false), HeadParse::Frame { kind: 9, .. }));
         assert!(check_frame(SALT, &head, &buf[FRAME_HEAD..FRAME_HEAD + 4]));
         assert_eq!(decode_payload(9, &buf[FRAME_HEAD..FRAME_HEAD + 4]), None);
+    }
+
+    #[test]
+    fn codec_byte_is_exposed() {
+        let mut buf = Vec::new();
+        encode_main(SALT, &MainFrame { generation: 1, seq: 1, payload: Payload::Record(b"abcd") }, &mut buf);
+        assert!(matches!(parse_head(&head_of(&buf), false), HeadParse::Frame { kind: 1, codec: 0, .. }));
+        // A frame with codec 1 and a valid CRC parses and checks, so recovery can report it as unsupported.
+        buf[3] = 1;
+        let crc = crate::format::crc::salted(SALT, &[&buf[0..24], &buf[FRAME_HEAD..FRAME_HEAD + 4]]);
+        buf[24..28].copy_from_slice(&crc.to_le_bytes());
+        let head = head_of(&buf);
+        assert!(matches!(parse_head(&head, false), HeadParse::Frame { kind: 1, codec: 1, .. }));
+        assert!(check_frame(SALT, &head, &buf[FRAME_HEAD..FRAME_HEAD + 4]));
+        // Reap frames have no codec: bytes 2..4 are reserved, and codec reads as 0 whatever byte 3 holds.
+        let mut reap = Vec::new();
+        encode_reap_body(SALT, 3, 17, b"secret", &mut reap);
+        reap[3] = 5;
+        assert!(matches!(parse_head(&head_of(&reap), true), HeadParse::Frame { kind: 0, codec: 0, .. }));
     }
 }
