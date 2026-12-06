@@ -50,8 +50,9 @@ reader sees a record before the ones appended ahead of it (reaped records except
 survives a crash of the writing process. It does not yet survive a power loss.
 
 Cancelling an `append` future while it waits for queue space leaves no trace. Once the record is accepted, the journal
-writes it even if the future is dropped. A refused append (too large, closed, failed, disk full, observer panic) takes
-no position and runs no observer.
+writes it even if the future is dropped. A refused append (too large, closed, journal already failed, disk full,
+observer panic) takes no position and runs no observer. An append whose own write fails returns `Error::Failed`
+after its observer ran with its position: treat a position an observer saw as acknowledged only once `append` returns `Ok`.
 
 ### Durability
 
@@ -125,8 +126,8 @@ shipped as `examples/inspect.rs`.
 
 ### Sticky failure
 
-The first write error, short write, failed fsync, failed recovery step or panic of an internal thread fails the
-journal:
+The first write error, short write, failed fsync or panic of an internal thread fails the journal (a failed
+recovery step fails `open` instead):
 
 - Every queued append and every waiting barrier returns `Error::Failed(cause)`; new appends and barriers fail at once.
 - `durable()` never advances again, even if a later sync succeeds.
@@ -170,8 +171,10 @@ worker.
 
 Linux only. Static musl builds for x86-64 and aarch64 are tested in CI.
 
-- ext4, XFS and Docker overlayfs: qualified in a QEMU guest. Replay of a block log to every flush point, whole-VM
-  kills and process kills all passed; see `docs/results/phase1-durable-log.md` and `qualify/README.md`.
+- ext4 and XFS: qualified in a QEMU guest. Replay of a block log to every flush point, whole-VM kills and process
+  kills all passed.
+- Docker overlayfs: process kills, the real-storage tests and copy-up passed in a QEMU guest. Power loss is inferred
+  from the ext4 or XFS below it. See `docs/results/phase1-durable-log.md` and `qualify/README.md`.
 - tmpfs: restart-only storage. Records survive a process restart, not a reboot.
 - Copy-on-write or compressing filesystems (btrfs, ZFS): not qualified. They can return `ENOSPC` on the append path,
   which fails the journal.
@@ -183,8 +186,8 @@ Linux only. Static musl builds for x86-64 and aarch64 are tested in CI.
 Memory is about `queue_bytes + 2 * max(max_batch_bytes, max_record)`, plus about 8 KiB per cached segment index
 (`index_cache_segments`), 32 bytes per segment and 16 bytes per open ever made, plus the caller's read limits. That is
 about 65 MiB at the defaults while a 16 MiB record is in flight, and a few MiB with small records. Lower `max_record`
-and `queue_bytes` on small machines. An empty journal uses two 32 MiB main segments and one 1 MiB reap segment on
-disk. Segments are filled with zeros before use, so every byte is written twice.
+and `queue_bytes` on small machines. An empty journal uses two 32 MiB main segments on disk, plus one 1 MiB reap segment
+when `reap_ttl` is set. Segments are filled with zeros before use, so every byte is written twice.
 
 ## Design
 

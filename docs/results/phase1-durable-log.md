@@ -10,10 +10,11 @@ the code, but no test or run shows it directly. Tests named below pass on the co
 ## Answer
 
 The crate implements every MUST of `docs/requirements.md`. Of the 20 MUST items, 15 are met with measured evidence
-and 5 with measured evidence plus a part that is inferred. Of the 13 SHOULD items, 9 are measured and 4 are partly
-inferred. One SHOULD is met only in one reading: under CPU + fsync load, plain appends have p99 13 ms, but with 1 in
-50 appends waiting on a barrier the p99 of all appends is 137 ms (owner decision 8 below). Filesystem qualification
-passed on ext4, XFS and overlayfs in a QEMU guest, including replay to 2,377 flush points. The gaps are listed below.
+and 5 with measured evidence plus a part that is inferred. Of the 13 SHOULD items, 8 are measured, 1 has an inferred
+part, and 4 are partly inferred or inferred. One measured SHOULD is met only in one reading: under CPU + fsync load,
+plain appends have p99 13 ms, but with 1 in 50 appends waiting on a barrier the p99 of all appends is 137 ms (owner
+decision 8 below). Filesystem qualification passed in a QEMU guest: power loss on ext4 and XFS (replay to 2,377 flush
+points, 40 whole-VM kills), process kills on overlayfs. The gaps are listed below.
 
 The contract, in plain words, is the crate's README (`crates/durable-log/README.md`), which is also the rustdoc
 front page. Its example runs as a doc test.
@@ -59,8 +60,10 @@ part is counted on its own. The summary comes first; the evidence for each item 
 | 30 | SHOULD | Room for encryption | Measured in part; nonce uniqueness inferred |
 | 31 | SHOULD | Record bytes inspectable by tests | Measured |
 
-Counts. MUST (20): 14 measured; 5 measured with an inferred part (6, 13, 15, 21, 22); 1 pending (18); none known
-unmet. SHOULD (13): 7 measured (8, 13, 19, 26, 27, 28, 31); 4 partly inferred (12, 20, 29, 30); 2 pending (16, 17).
+Counts. MUST (20): 15 measured; 5 measured with an inferred part (6, 13, 15, 21, 22); none known unmet. Item 7 at
+its 16 MiB default rests on a one-off scratch run. SHOULD (13): 7 measured (8, 13, 17, 26, 27, 28, 31; 27 from a
+one-off scratch build); 1 measured and met only for plain appends (16); 1 measured with an inferred part (19); 4
+partly inferred or inferred (12, 20, 29, 30).
 
 ### Evidence
 
@@ -94,7 +97,8 @@ unmet. SHOULD (13): 7 measured (8, 13, 19, 26, 27, 28, 31); 4 partly inferred (1
     `kill_then_power_loss_witness`, `crash_during_reopen_witness`, `failpoint_witness`; `DLOG_SEEDS=20000` in
     release at gates 3 and 5, with and without reapable records. Real process kills: `sigkill_child_witness`,
     `abort_at_failpoint_witness`. Also `torn_tail_is_zeroed_and_rollover_stays_healthy` and
-    `crash_during_recovery_then_recover`. Real power loss on real filesystems: pending, gate 6 unit B.
+    `crash_during_recovery_then_recover`. Power loss on ext4 and XFS in a QEMU guest: replay to 2,377 flush
+    points and 40 whole-VM kills (see "Filesystem qualification").
 11. Barrier. `barrier_waits_for_sync`, `kill_then_power_loss_keeps_barrier_records`, the witness (every
     barrier-confirmed record survives every simulated power loss), `sync_failure_fails_waiters_and_new_appends`,
     `failed_sync_is_sticky`.
@@ -165,9 +169,13 @@ unmet. SHOULD (13): 7 measured (8, 13, 19, 26, 27, 28, 31); 4 partly inferred (1
 
 ### Gaps, plainly
 
-- Requirements 16, 17 and 18 have no crate measurement yet (gate 6 unit A). Phase 0 numbers are for a prototype.
-- No real power loss and no real filesystem other than the development one has been tested (gate 6 unit B). Power
-  loss is covered only by the simulated disk.
+- Requirement 16 is met for plain appends only; with barriers counted, the p99 under load is 137 ms (owner
+  decision 8). The benchmark ran on ext4 only; spec 16 also asks for the pre-fill effect on XFS and overlayfs. XFS
+  has only the short guest latency probe, and overlayfs has no latency data.
+- The crate's real power-loss window is not measured: it reports no sync durations (owner decision 9).
+- Power loss was tested in a QEMU guest (write-order replay to flush points, whole-VM kills), not on real hardware.
+  Reordering inside a disk cache is covered only by the simulated disk. Overlayfs power loss is inferred.
+- Requirements 7 (at 16 MiB) and 27 rest on one-off scratch runs, not committed tests.
 - No end-to-end test appends while a real sync is held (requirement 15). The parts are tested; the whole is inferred.
 - The cross-process lock is inferred from `flock` semantics.
 - Resident memory was not measured. With tiny segments and a paused clock, the journal holds a handle per unsynced
@@ -232,9 +240,11 @@ pre-filled file. Values are the median of 3 runs, with [min-max]; latencies in m
 
 ## Filesystem qualification
 
-Measured 2026-12-06 in a QEMU system guest under KVM (owner decision 7). The guest boots the host's distribution
-kernel with its modules and a small initramfs; the test is root inside the guest, and the host needs no root and
-no Docker. Scripts and how to run them: `qualify/README.md`. Outputs: `docs/results/phase1-data/qualify/`.
+Measured 2026-12-06 in a QEMU system guest (owner decision 7; run under KVM, which the outputs do not record). The
+guest boots the host's distribution kernel with its modules and a small initramfs; the test is root inside the guest,
+and the host needs no root and no Docker. Scripts and how to run them: `qualify/README.md`. The committed outputs
+come from `SEEDS="1 2 3 4 5 6" KILLS=20 qualify/run-all.sh` (the dm-log-writes default is 3 seeds). Outputs:
+`docs/results/phase1-data/qualify/`.
 
 | Script | What it shows | Result (measured) |
 |---|---|---|
@@ -265,7 +275,7 @@ Limits:
 
 | | Lines | The review's estimate | Ratio |
 |---|---|---|---|
-| Production (`src/` outside test modules) | 7,601 | 1,800-2,600 | 2.9-4.2x |
+| Production (`src/` outside test modules) | 7,594 | 1,800-2,600 | 2.9-4.2x |
 | Test (test modules in `src/` plus `tests/`) | 9,960 (2,381 in `src/`, 7,579 in `tests/`) | 2,800-4,200 | 2.4-3.6x |
 
 Why it is larger, honestly:
@@ -322,7 +332,8 @@ Total: 99 teeth rows. Long runs on the final gate 5 commit: `DLOG_SEEDS=20000` r
 CI runs on every pull request and every push to main: lint (fmt, clippy, rustdoc, no-default-features check,
 shellcheck, actionlint), the test matrix (x86-64 gnu, x86-64 musl, aarch64 musl, each also with fault injection),
 `cargo deny`, and, new in this unit, a release job that runs `crash_sim` with `DLOG_SEEDS=2000`, then again with
-`DLOG_REAPABLE=1`. Locally the two runs took 35 s and 40 s after the build. A failure prints its replay command.
+`DLOG_REAPABLE=1`. Locally the two runs took about 35 s and 40 s after the build (one run, not recorded). A failure
+prints its replay command.
 
 ## Open owner decisions
 
