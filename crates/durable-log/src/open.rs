@@ -313,6 +313,9 @@ fn start_generation(
                 }),
             };
             spare.file.write_all_at(&header.encode(), 0).map_err(io_err(&path))?;
+            // Between the activation and the `GenerationStart`: a crash here leaves a segment activated for a
+            // generation that never started.
+            crate::failpoint::hit(&env.failpoints, "open.after_activate").map_err(io_err(&path))?;
             catalog.push(SegMeta { id: spare.id, generation: st.generation, first_seq: st.next_seq, size: spare.size });
             (Some(preparer), spare, HEADER_LEN)
         }

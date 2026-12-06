@@ -1049,10 +1049,50 @@ fn failed_tail_zeroing_sync_then_power_loss_opens() {
     }
 }
 
-/// Gate 3 review M2. E lies in the last bytes of segment 1, so `GenerationStart` goes to a new spare. Crash that
+/// Gate 3 review M2, held at the exact point: an open activates a new spare for generation 2 and is killed before
+/// it writes its `GenerationStart`. The next open resumes that segment and writes generation 3 there. The journal
+/// opens again, and the inspector, which enters segment 2 from segment 1, finds no problem.
+#[test]
+fn generation_start_lost_after_spare_activation() {
+    let mut fx = create(901, small_segments());
+    let a = fx.append(vec![1u8; 524_100]);
+    // E lies in the last bytes of segment 1: the next `GenerationStart` must go to a new spare.
+    let b = fx.append_durable(vec![2u8; 524_000]);
+    fx.kill();
+    fx.env.failpoints.set("open.after_activate", FailAction::Hold, 0);
+    let env = fx.env.after_crash(&fx.sim);
+    let opening = thread::spawn(move || Journal::open_with(DIR, small_segments(), &env).map(drop));
+    fx.env.failpoints.wait_until_held("open.after_activate");
+    fx.sim.kill();
+    fx.env.failpoints.release("open.after_activate");
+    assert!(opening.join().unwrap().is_err());
+    fx.wait_threads();
+    let seg2 = fx.sim.read_cache(&seg_path(2)).unwrap();
+    assert_eq!(u64::from_le_bytes(seg2[32..40].try_into().unwrap()), 2, "segment 2 is activated for generation 2");
+    assert!(seg2[64..64 + 28].iter().all(|&x| x == 0), "no GenerationStart yet");
+
+    fx.reopen(small_segments()).unwrap();
+    assert_eq!(fx.generation(), 3);
+    let gs = fx.frames().into_iter().find(|f| f.kind == ScannedKind::GenerationStart && f.generation == 3).unwrap();
+    assert_eq!((gs.segment, gs.offset), (2, 64), "generation 3 starts in the segment activated for generation 2");
+    let records = fx.records();
+    assert!(records.contains_key(&a) && records.contains_key(&b));
+    let c = fx.append_durable(record(901, 0));
+    fx.close().unwrap();
+    let report = inspect_with(DIR, &fx.env).unwrap();
+    assert!(report.problems.is_empty(), "inspector problems: {:?}", report.problems);
+    assert_eq!(report.last, Some(c));
+    fx.reopen(small_segments()).unwrap();
+    assert!(fx.records().contains_key(&c));
+    fx.close().unwrap();
+}
+
+/// Gate 3 review M2, every call. E lies in the last bytes of segment 1, so `GenerationStart` goes to a new spare. Crash that
 /// reopen at each of its storage calls (kill or power loss), reopen again, use the journal and inspect it: the
 /// certified records survive and the inspector finds no problem. A crash can leave the spare's activation (with
-/// the lost generation) on disk without its `GenerationStart`; the next open writes a higher one there.
+/// the lost generation) on disk without its `GenerationStart`; the next open writes a higher one there. The
+/// preparer's calls interleave by timing, so a run can miss that exact state (its bug fails most runs, not all);
+/// `generation_start_lost_after_spare_activation` holds it exactly.
 #[test]
 fn generation_start_in_new_spare_crash_sweep() {
     for power_loss in [false, true] {
