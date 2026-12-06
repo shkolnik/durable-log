@@ -43,18 +43,27 @@ pub struct TestEnv {
 #[cfg(feature = "fault-injection")]
 impl TestEnv {
     /// Simulated storage and a test clock; the salt is `seed | 1`, so it is never zero and runs replay.
+    ///
+    /// `storage` is a session of the returned `SimStorage`: after a kill or power loss every call through it fails,
+    /// so a dead journal's threads cannot change the files. To reopen after a crash, use [`TestEnv::after_crash`].
     pub fn sim(seed: u64) -> (TestEnv, Arc<crate::storage::SimStorage>, Arc<crate::clock::TestClock>) {
         let storage = crate::storage::SimStorage::new();
         // A fixed, plausible wall time: 2026-01-01T00:00:00Z.
         let clock = crate::clock::TestClock::new(1_767_225_600_000_000_000);
         let env = TestEnv {
-            storage: storage.clone(),
+            storage: storage.session(),
             clock: clock.clone(),
             failpoints: FailPoints::new(),
             salt: Some(seed | 1),
             threads: Arc::new(ThreadTracker::default()),
         };
         (env, storage, clock)
+    }
+
+    /// The same environment with a fresh session of `sim`, for reopening after a kill or power loss. It is
+    /// `TestEnv { storage: sim.session(), ..self.clone() }`.
+    pub fn after_crash(&self, sim: &Arc<crate::storage::SimStorage>) -> TestEnv {
+        TestEnv { storage: sim.session(), ..self.clone() }
     }
 
     /// Real storage and the system clock, with the given failure points.

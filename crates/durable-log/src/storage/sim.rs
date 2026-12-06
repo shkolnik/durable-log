@@ -9,8 +9,13 @@
 //!   remove changes the cached view at once and is queued as a pending operation of its parent directory (a rename
 //!   is queued under the target's parent). `sync_dir` applies that directory's queue to the durable view.
 //! - File data lives per inode: a cache, a disk copy and a set of dirty sectors. Files only grow.
-//! - Power loss keeps, per file, a seeded subset of dirty sectors, and per directory a seeded prefix of its queue.
-//!   Entries whose parent directory is not durable are dropped. Then the cache becomes the disk.
+//! - Power loss keeps, per file, a seeded subset of dirty sectors (and of sectors a failed sync left clean), and per
+//!   directory a seeded prefix of its queue. A seeded choice per file may also keep the cached length, with zeros
+//!   where sectors were not kept. Entries whose parent directory is not durable are dropped. Then the cache becomes
+//!   the disk.
+//! - A crash point that fires on a write first applies a seeded prefix of it (none, all, or in between).
+//! - Sessions: `SimStorage::session` captures the current epoch. Every call through a session or file handle from an
+//!   older epoch fails with "killed" and is not counted. The root `SimStorage` is unchecked, for test drivers.
 //! - The root (`/`, or the empty path) always exists and is durable. Renaming a directory is not supported.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -65,6 +70,9 @@ struct Inode {
     disk: Vec<u8>,
     /// Sector indexes written since the last sync.
     dirty: BTreeSet<u64>,
+    /// Sectors that were dirty when a sync failed: clean in the cache, missing from the disk, but a power loss may
+    /// still keep some (the failed sync may have written them). A later sync of the sector drops it from here.
+    failed: BTreeSet<u64>,
 }
 
 struct Fault {
@@ -91,6 +99,8 @@ struct Model {
     /// Calls left until the crash, and its kind.
     crash: Option<(u64, Crash)>,
     counts: HashMap<SimOp, u64>,
+    /// Every counted call; seeds the tear of a write at a `Crash::Kill` point.
+    calls: u64,
     handles: usize,
     trace: VecDeque<String>,
 }
@@ -179,19 +189,28 @@ impl Model {
         if is_root(p) { Some(Node::Dir) } else { self.cached.get(p).copied() }
     }
 
-    /// Records a call and decides its fate. `Err`: the call fails at once (crash point or dead handle).
-    /// `Ok(Some(e))`: an injected fault; the caller applies its side effect and returns `e`.
+    /// Records a call and decides its fate. `Err`: the call fails at once (dead session or handle, or crash point).
+    /// `Ok(Some(e))`: an injected fault; the caller applies its side effect and returns `e`. `epoch`: the caller's
+    /// session or handle epoch, `None` for the unchecked root. `write`: for a write to a writable file, the inode,
+    /// bytes and offset, so a crash point can tear it.
     fn begin(
         &mut self,
         desc: String,
         ops: &[SimOp],
         paths: &[&Path],
         epoch: Option<u64>,
+        write: Option<(Ino, &[u8], u64)>,
     ) -> io::Result<Option<io::Error>> {
         if self.trace.len() == TRACE_LEN {
             self.trace.pop_front();
         }
         self.trace.push_back(desc);
+        // Dead calls are traced but not counted, and never reach a crash point.
+        if epoch.is_some_and(|g| g != self.epoch) {
+            self.note("dead");
+            return Err(killed());
+        }
+        self.calls += 1;
         for op in ops {
             *self.counts.entry(*op).or_default() += 1;
         }
@@ -199,6 +218,9 @@ impl Model {
             if n <= 1 {
                 self.crash = None;
                 self.note("crash point");
+                if let Some((ino, buf, offset)) = write {
+                    self.tear(then, ino, buf, offset);
+                }
                 match then {
                     Crash::Kill => self.kill(),
                     Crash::PowerLoss(seed) => self.power_loss(seed),
@@ -206,9 +228,6 @@ impl Model {
                 return Err(killed());
             }
             self.crash = Some((n - 1, then));
-        }
-        if epoch.is_some_and(|g| g != self.epoch) {
-            return Err(killed());
         }
         let hit = self
             .faults
@@ -223,6 +242,26 @@ impl Model {
             return Ok(Some(injected(kind)));
         }
         Ok(None)
+    }
+
+    /// Applies a seeded prefix of a write cut short by a crash: none, all, or a length in between. The seed is the
+    /// power loss seed, or for a kill the number of calls so far.
+    fn tear(&mut self, then: Crash, ino: Ino, buf: &[u8], offset: u64) {
+        let seed = match then {
+            Crash::PowerLoss(seed) => seed,
+            Crash::Kill => self.calls,
+        };
+        let mut rng = Rng(seed ^ 0x7465_6172_5f77_7269);
+        let len = buf.len() as u64;
+        let keep = match rng.below(4) {
+            0 => 0,
+            1 => len,
+            _ => rng.below(len + 1),
+        } as usize;
+        if keep > 0 {
+            self.write(ino, &buf[..keep], offset);
+        }
+        self.note(&format!("torn write kept {keep} of {len}"));
     }
 
     fn note(&mut self, s: &str) {
@@ -297,7 +336,16 @@ impl Model {
             if a < b {
                 f.disk[a..b].copy_from_slice(&f.cache[a..b]);
             }
+            f.failed.remove(&s);
         }
+    }
+
+    /// Like Linux after a failed fsync: the dirty pages stay readable, are marked clean and never reach the disk
+    /// through a later sync. A power loss may still keep some of them.
+    fn fail_sync(&mut self, ino: Ino) {
+        let f = self.inodes.get_mut(&ino).expect("inode of an open file");
+        let dirty = std::mem::take(&mut f.dirty);
+        f.failed.extend(dirty);
     }
 
     fn kill(&mut self) {
@@ -315,10 +363,11 @@ impl Model {
             }
         }
         for f in self.inodes.values_mut() {
-            // Keep none, all, or a random half of the dirty sectors.
+            // Keep none, all, or a random half of the dirty sectors and of those a failed sync left clean.
             let mode = rng.below(4);
-            let dirty = std::mem::take(&mut f.dirty);
-            let kept: Vec<u64> = dirty
+            let mut candidates = std::mem::take(&mut f.dirty);
+            candidates.append(&mut f.failed);
+            let kept: Vec<u64> = candidates
                 .into_iter()
                 .filter(|_| match mode {
                     0 => false,
@@ -330,6 +379,10 @@ impl Model {
             let mut len = f.disk.len();
             if let Some(&last) = kept.last() {
                 len = len.max((((last + 1) * SECTOR) as usize).min(cache_len));
+            }
+            // The size may reach the disk without the data: extend to the cached length, zeros where not kept.
+            if rng.below(4) == 0 {
+                len = len.max(cache_len);
             }
             f.disk.resize(len, 0);
             for s in kept {
@@ -362,27 +415,49 @@ impl Model {
     }
 }
 
+/// The simulated storage. Its own `Storage` calls are unchecked: they work across kills, for test drivers. A journal
+/// under test gets a [`SimStorage::session`] instead, which dies with the kill or power loss that ends it.
 pub struct SimStorage {
     model: Arc<Mutex<Model>>,
+    root: SimSession,
+}
+
+/// `Storage` calls bound to one epoch: after a kill or power loss every call fails with "killed" and changes nothing.
+/// The epoch is `None` for the root.
+struct SimSession {
+    model: Arc<Mutex<Model>>,
+    epoch: Option<u64>,
 }
 
 impl SimStorage {
     pub fn new() -> Arc<SimStorage> {
-        Arc::new(SimStorage { model: Arc::new(Mutex::new(Model::default())) })
+        SimStorage::from_model(Model::default())
+    }
+    fn from_model(model: Model) -> Arc<SimStorage> {
+        let model = Arc::new(Mutex::new(model));
+        Arc::new(SimStorage { root: SimSession { model: model.clone(), epoch: None }, model })
+    }
+    /// A `Storage` bound to the current epoch. After the next kill or power loss, every call through it (and through
+    /// files it opened) fails with "killed", is not counted and changes nothing. Build a new session to go on.
+    pub fn session(self: &Arc<Self>) -> Arc<dyn Storage> {
+        let epoch = self.m().epoch;
+        Arc::new(SimSession { model: self.model.clone(), epoch: Some(epoch) })
     }
     fn m(&self) -> MutexGuard<'_, Model> {
         lock(&self.model)
     }
-    /// Every handle opened so far fails later calls; locks are released; the cache is kept, still dirty.
+    /// Every session and handle made so far fails later calls; locks are released; the cache is kept, still dirty.
     pub fn kill(&self) {
         self.m().kill();
     }
-    /// Kill, then keep a seeded subset of unsynced sectors per file and a seeded prefix-closed subset of unsynced
+    /// Kill, then keep a seeded subset of unsynced sectors per file (dirty, or left clean by a failed sync), maybe the
+    /// cached file length with zeros where sectors were not kept, and a seeded prefix-closed subset of unsynced
     /// directory operations; the cache becomes the disk.
     pub fn power_loss(&self, seed: u64) {
         self.m().power_loss(seed);
     }
-    /// At the n-th storage call from now, that call fails and the crash happens.
+    /// At the n-th counted storage call from now, that call fails and the crash happens. A write cut by the crash
+    /// first applies a seeded prefix of its bytes. Calls through dead sessions or handles are not counted.
     pub fn crash_at_op(&self, n: u64, then: Crash) {
         assert!(n >= 1, "crash_at_op counts from 1");
         self.m().crash = Some((n, then));
@@ -433,11 +508,11 @@ impl SimStorage {
         for n in ns.values() {
             if let Node::File(ino) = n {
                 let disk = m.inodes[ino].disk.clone();
-                inodes.insert(*ino, Inode { cache: disk.clone(), disk, dirty: BTreeSet::new() });
+                inodes.insert(*ino, Inode { cache: disk.clone(), disk, ..Inode::default() });
             }
         }
         let model = Model { cached: ns.clone(), durable: ns, inodes, next_ino: m.next_ino, ..Model::default() };
-        Arc::new(SimStorage { model: Arc::new(Mutex::new(model)) })
+        SimStorage::from_model(model)
     }
     pub fn read_cache(&self, path: &Path) -> Option<Vec<u8>> {
         let m = self.m();
@@ -458,21 +533,54 @@ impl SimStorage {
 
 impl Storage for SimStorage {
     fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.root.create_dir(path)
+    }
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn StorageFile>> {
+        self.root.open(path, mode)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.root.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.root.remove_file(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.root.list(dir)
+    }
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        self.root.exists(path)
+    }
+    fn is_dir(&self, path: &Path) -> io::Result<bool> {
+        self.root.is_dir(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.root.sync_dir(dir)
+    }
+    fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
+        self.root.try_lock(path)
+    }
+    fn fs_type(&self, path: &Path) -> Option<String> {
+        self.root.fs_type(path)
+    }
+}
+
+impl Storage for SimSession {
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
         let p = norm(path);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("create_dir {}", p.display()), &[SimOp::Create], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("create_dir {}", p.display()), &[SimOp::Create], &[&p], self.epoch, None)? {
             return Err(e);
         }
         m.create(&p, Node::Dir)
     }
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn StorageFile>> {
         let p = norm(path);
-        let mut m = self.m();
+        let mut m = lock(&self.model);
         let ops: &[SimOp] = match mode {
             OpenMode::CreateNew => &[SimOp::Open, SimOp::Create],
             _ => &[SimOp::Open],
         };
-        if let Some(e) = m.begin(format!("open {} {mode:?}", p.display()), ops, &[&p], None)? {
+        if let Some(e) = m.begin(format!("open {} {mode:?}", p.display()), ops, &[&p], self.epoch, None)? {
             return Err(e);
         }
         let ino = match mode {
@@ -485,9 +593,9 @@ impl Storage for SimStorage {
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let (from, to) = (norm(from), norm(to));
-        let mut m = self.m();
+        let mut m = lock(&self.model);
         let desc = format!("rename {} {}", from.display(), to.display());
-        if let Some(e) = m.begin(desc, &[SimOp::Rename], &[&from, &to], None)? {
+        if let Some(e) = m.begin(desc, &[SimOp::Rename], &[&from, &to], self.epoch, None)? {
             return Err(e);
         }
         let ino = m.file(&from).map_err(|e| {
@@ -512,8 +620,8 @@ impl Storage for SimStorage {
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         let p = norm(path);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("remove {}", p.display()), &[SimOp::Remove], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("remove {}", p.display()), &[SimOp::Remove], &[&p], self.epoch, None)? {
             return Err(e);
         }
         m.file(&p)?;
@@ -523,8 +631,8 @@ impl Storage for SimStorage {
     }
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
         let p = norm(dir);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("list {}", p.display()), &[], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("list {}", p.display()), &[], &[&p], self.epoch, None)? {
             return Err(e);
         }
         m.dir(&p)?;
@@ -539,24 +647,24 @@ impl Storage for SimStorage {
     }
     fn exists(&self, path: &Path) -> io::Result<bool> {
         let p = norm(path);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("exists {}", p.display()), &[], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("exists {}", p.display()), &[], &[&p], self.epoch, None)? {
             return Err(e);
         }
         Ok(m.lookup(&p).is_some())
     }
     fn is_dir(&self, path: &Path) -> io::Result<bool> {
         let p = norm(path);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("is_dir {}", p.display()), &[], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("is_dir {}", p.display()), &[], &[&p], self.epoch, None)? {
             return Err(e);
         }
         Ok(m.lookup(&p) == Some(Node::Dir))
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let p = norm(dir);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("sync_dir {}", p.display()), &[SimOp::SyncDir], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("sync_dir {}", p.display()), &[SimOp::SyncDir], &[&p], self.epoch, None)? {
             return Err(e);
         }
         m.dir(&p)?;
@@ -568,8 +676,8 @@ impl Storage for SimStorage {
     }
     fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
         let p = norm(path);
-        let mut m = self.m();
-        if let Some(e) = m.begin(format!("try_lock {}", p.display()), &[SimOp::Open], &[&p], None)? {
+        let mut m = lock(&self.model);
+        if let Some(e) = m.begin(format!("try_lock {}", p.display()), &[SimOp::Open], &[&p], self.epoch, None)? {
             return Err(e);
         }
         let ino = match m.lookup(&p) {
@@ -586,8 +694,8 @@ impl Storage for SimStorage {
     }
     fn fs_type(&self, path: &Path) -> Option<String> {
         let p = norm(path);
-        let mut m = self.m();
-        m.begin(format!("fs_type {}", p.display()), &[], &[&p], None).ok()?;
+        let mut m = lock(&self.model);
+        m.begin(format!("fs_type {}", p.display()), &[], &[&p], self.epoch, None).ok()?;
         Some("sim".to_string())
     }
 }
@@ -622,7 +730,7 @@ impl SimFile {
     fn read(&self, op: &str, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         let mut m = lock(&self.model);
         let desc = format!("{op} {} @{offset}+{}", self.path.display(), buf.len());
-        if let Some(e) = m.begin(desc, &[SimOp::Read], &[&self.path], Some(self.epoch))? {
+        if let Some(e) = m.begin(desc, &[SimOp::Read], &[&self.path], Some(self.epoch), None)? {
             return Err(e);
         }
         let cache = &m.inodes[&self.ino].cache;
@@ -646,7 +754,8 @@ impl StorageFile for SimFile {
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut m = lock(&self.model);
         let desc = format!("write {} @{offset}+{}", self.path.display(), buf.len());
-        if let Some(e) = m.begin(desc, &[SimOp::Write], &[&self.path], Some(self.epoch))? {
+        let tear = self.writable.then_some((self.ino, buf, offset));
+        if let Some(e) = m.begin(desc, &[SimOp::Write], &[&self.path], Some(self.epoch), tear)? {
             return Err(e);
         }
         if !self.writable {
@@ -669,9 +778,8 @@ impl StorageFile for SimFile {
     fn sync_data(&self) -> io::Result<()> {
         let mut m = lock(&self.model);
         let desc = format!("sync_data {}", self.path.display());
-        if let Some(e) = m.begin(desc, &[SimOp::SyncData], &[&self.path], Some(self.epoch))? {
-            // Like Linux after a failed fsync: the pages stay readable, are marked clean and never reach the disk.
-            m.inodes.get_mut(&self.ino).expect("inode").dirty.clear();
+        if let Some(e) = m.begin(desc, &[SimOp::SyncData], &[&self.path], Some(self.epoch), None)? {
+            m.fail_sync(self.ino);
             return Err(e);
         }
         m.sync(self.ino);
@@ -679,7 +787,7 @@ impl StorageFile for SimFile {
     }
     fn len(&self) -> io::Result<u64> {
         let mut m = lock(&self.model);
-        if let Some(e) = m.begin(format!("len {}", self.path.display()), &[], &[&self.path], Some(self.epoch))? {
+        if let Some(e) = m.begin(format!("len {}", self.path.display()), &[], &[&self.path], Some(self.epoch), None)? {
             return Err(e);
         }
         Ok(m.inodes[&self.ino].cache.len() as u64)

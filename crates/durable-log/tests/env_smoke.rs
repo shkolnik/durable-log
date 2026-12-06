@@ -18,3 +18,17 @@ fn test_env_builds_and_tracks_threads() {
     waiter.join().unwrap();
     assert_eq!(env.threads.live(), 0);
 }
+
+#[test]
+fn after_crash_gives_a_live_session() {
+    let (env, sim, _clock) = TestEnv::sim(1);
+    env.storage.create_dir(std::path::Path::new("/j")).unwrap();
+    sim.kill();
+    // The pre-crash session is dead, also for namespace calls.
+    assert!(env.storage.create_dir(std::path::Path::new("/k")).is_err());
+    let after = env.after_crash(&sim);
+    after.storage.create_dir(std::path::Path::new("/k")).unwrap();
+    assert_eq!(after.salt, env.salt);
+    assert!(std::sync::Arc::ptr_eq(&after.failpoints, &env.failpoints));
+    assert!(sim.is_dir(std::path::Path::new("/k")).unwrap());
+}

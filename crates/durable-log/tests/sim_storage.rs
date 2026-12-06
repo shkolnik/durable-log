@@ -141,9 +141,13 @@ fn failed_sync_leaves_clean_unwritten_pages() {
     // One shot: the next sync succeeds and writes nothing.
     f.sync_data().unwrap();
     assert_eq!(sim.read_disk(Path::new("/j/f")).unwrap(), vec![1u8; 1024]);
-    // Clean pages have nothing to keep at power loss.
+    // A failed sync may have written some sectors before it failed: each sector is old or new after power loss.
     sim.power_loss(3);
-    assert_eq!(read_all(&sim, "/j/f"), vec![1u8; 1024]);
+    let got = read_all(&sim, "/j/f");
+    assert_eq!(got.len(), 1024);
+    for chunk in got.chunks(SECTOR) {
+        assert!(chunk == [1u8; SECTOR] || chunk == [2u8; SECTOR]);
+    }
 }
 
 #[test]
@@ -279,31 +283,31 @@ fn crash_at_op_is_exact() {
         for n in 1..=calls {
             let sim = sim_with_dir();
             let f = durable_file(&sim, b"base");
+            let s = sim.session();
             sim.crash_at_op(n, then);
             let mut buf = [0u8; 4];
             let results: Vec<io::Result<()>> = vec![
                 f.write_all_at(b"one!", 0),
                 f.read_exact_at(&mut buf, 0),
                 f.sync_data(),
-                sim.open(Path::new("/j/new"), OpenMode::CreateNew).map(drop),
-                sim.sync_dir(Path::new("/j")),
+                s.open(Path::new("/j/new"), OpenMode::CreateNew).map(drop),
+                s.sync_dir(Path::new("/j")),
                 f.len().map(drop),
-                sim.exists(Path::new("/j/f")).map(drop),
+                s.exists(Path::new("/j/f")).map(drop),
             ];
             assert_eq!(results.len() as u64, calls);
             for (i, r) in results.iter().enumerate() {
                 let i = i as u64 + 1;
                 if i < n {
                     assert!(r.is_ok(), "{then:?} n {n}: call {i} failed early: {r:?}");
-                } else if i == n {
-                    assert!(r.is_err(), "{then:?} n {n}: call {i} did not fail");
+                } else {
+                    // The crash call and every later call through the dead session or handle fail.
+                    assert!(is_killed(r.as_ref().unwrap_err()), "{then:?} n {n}: call {i}: {r:?}");
                 }
             }
-            // Handle calls after the crash fail; trait calls on the new state work.
-            if n < 6 {
-                assert!(is_killed(results[5].as_ref().unwrap_err()), "{then:?} n {n}");
-            }
+            // The root is unchecked, and a new session works on the state after the crash.
             assert!(sim.exists(Path::new("/j/f")).unwrap());
+            assert!(sim.session().exists(Path::new("/j/f")).unwrap());
         }
     }
 }
@@ -391,4 +395,190 @@ fn flip_bit_changes_cache_and_disk() {
     sim.flip_bit(Path::new("/j/f"), 5, 3);
     assert_eq!(sim.read_cache(Path::new("/j/f")).unwrap()[5], 8);
     assert_eq!(sim.read_disk(Path::new("/j/f")).unwrap()[5], 8);
+}
+
+#[test]
+fn stale_session_cannot_change_namespace() {
+    for crash in ["kill", "power_loss"] {
+        let sim = sim_with_dir();
+        durable_file(&sim, b"data");
+        let old = sim.session();
+        let held = old.open(Path::new("/j/f"), OpenMode::ReadWrite).unwrap();
+        let lock = old.try_lock(Path::new("/j/LOCK")).unwrap();
+        if crash == "kill" {
+            sim.kill();
+        } else {
+            sim.power_loss(7);
+        }
+        let j = Path::new("/j");
+        let (f, g) = (Path::new("/j/f"), Path::new("/j/g"));
+        assert!(is_killed(&old.rename(f, g).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.remove_file(f).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.create_dir(Path::new("/j/sub")).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.open(Path::new("/j/new"), OpenMode::CreateNew).err().unwrap()), "{crash}");
+        assert!(is_killed(&old.open(f, OpenMode::Read).err().unwrap()), "{crash}");
+        assert!(is_killed(&old.sync_dir(j).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.list(j).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.exists(f).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.is_dir(j).unwrap_err()), "{crash}");
+        assert!(is_killed(&old.try_lock(Path::new("/j/LOCK2")).err().unwrap()), "{crash}");
+        assert!(is_killed(&held.write_all_at(b"x", 0).unwrap_err()), "{crash}");
+        // Nothing changed.
+        assert_eq!(sim.list(j).unwrap(), vec!["LOCK".to_string(), "f".to_string()], "{crash}");
+        assert_eq!(read_all(&sim, "/j/f"), b"data");
+        // A new session works, and the dead session's lock is free.
+        let new = sim.session();
+        let _lock = new.try_lock(Path::new("/j/LOCK")).unwrap();
+        drop(lock);
+        new.rename(f, g).unwrap();
+        new.sync_dir(j).unwrap();
+        let h = new.open(g, OpenMode::ReadWrite).unwrap();
+        h.write_all_at(b"D", 0).unwrap();
+        assert_eq!(read_all(&sim, "/j/g"), b"Data");
+    }
+}
+
+#[test]
+fn dead_calls_are_not_counted() {
+    let sim = sim_with_dir();
+    let f = durable_file(&sim, b"data");
+    let old = sim.session();
+    sim.kill();
+    let (writes, renames, opens) = (sim.op_count(SimOp::Write), sim.op_count(SimOp::Rename), sim.op_count(SimOp::Open));
+    sim.crash_at_op(1, Crash::Kill);
+    assert!(f.write_all_at(b"x", 0).is_err());
+    assert!(old.rename(Path::new("/j/f"), Path::new("/j/g")).is_err());
+    assert!(old.open(Path::new("/j/f"), OpenMode::Read).is_err());
+    assert_eq!(sim.op_count(SimOp::Write), writes);
+    assert_eq!(sim.op_count(SimOp::Rename), renames);
+    assert_eq!(sim.op_count(SimOp::Open), opens);
+    // The crash point is still armed: the next live call is call 1.
+    let new = sim.session();
+    assert!(is_killed(&new.exists(Path::new("/j/f")).unwrap_err()));
+    assert!(sim.session().exists(Path::new("/j/f")).unwrap());
+}
+
+/// Creates `/j/w` (name durable, empty), makes `extra_reads` reads, then crashes on a write of `data` to it.
+fn crash_on_write(sim: &Arc<SimStorage>, then: Crash, data: &[u8], extra_reads: usize) {
+    let s = sim.session();
+    let f = s.open(Path::new("/j/w"), OpenMode::CreateNew).unwrap();
+    s.sync_dir(Path::new("/j")).unwrap();
+    let mut buf = [0u8; 1];
+    for _ in 0..extra_reads {
+        let _ = f.read_at(&mut buf, 0).unwrap();
+    }
+    sim.crash_at_op(1, then);
+    assert!(is_killed(&f.write_all_at(data, 0).unwrap_err()));
+}
+
+#[test]
+fn crash_mid_write_can_tear() {
+    let data: Vec<u8> = (0..200 * 1024).map(|i| 1 + (i % 251) as u8).collect();
+    // Power loss: what survives is a prefix of the torn write, kept or lost by whole sectors; zeros are holes.
+    let (mut strict, mut none, mut all) = (0, 0, 0);
+    for seed in 0..seeds() {
+        let sim = sim_with_dir();
+        crash_on_write(&sim, Crash::PowerLoss(seed), &data, 0);
+        let got = read_all(&sim, "/j/w");
+        assert!(got.len() <= data.len(), "seed {seed}");
+        for (i, &b) in got.iter().enumerate() {
+            assert!(b == data[i] || b == 0, "seed {seed}: byte {i} is {b}");
+        }
+        let written = got.iter().filter(|&&b| b != 0).count();
+        match written {
+            0 => none += 1,
+            n if n == data.len() => all += 1,
+            _ if got.len() < data.len() && got.iter().all(|&b| b != 0) => strict += 1,
+            _ => {}
+        }
+    }
+    assert!(strict > 0, "no seed kept a strict non-empty prefix");
+    assert!(none > 0, "no seed lost the whole write");
+    assert!(all > 0, "no seed kept the whole write");
+
+    // Kill: the torn prefix stays in the cache.
+    let (mut strict, mut none, mut all) = (0, 0, 0);
+    for extra in 0..64 {
+        let sim = sim_with_dir();
+        crash_on_write(&sim, Crash::Kill, &data, extra);
+        let got = sim.read_cache(Path::new("/j/w")).unwrap();
+        assert_eq!(got, data[..got.len()], "extra {extra}");
+        match got.len() {
+            0 => none += 1,
+            n if n == data.len() => all += 1,
+            _ => strict += 1,
+        }
+    }
+    assert!(strict > 0 && none > 0 && all > 0, "kill tears: strict {strict} none {none} all {all}");
+}
+
+#[test]
+fn failed_sync_dirty_sectors_may_survive_power_loss() {
+    let (mut kept, mut lost) = (0, 0);
+    for seed in 0..seeds() {
+        let sim = sim_with_dir();
+        let f = durable_file(&sim, &[1u8; 4 * SECTOR]);
+        f.write_all_at(&[2u8; 4 * SECTOR], 0).unwrap();
+        sim.fail_next(SimOp::SyncData, "/j/f", io::ErrorKind::Other);
+        assert!(f.sync_data().is_err());
+        f.sync_data().unwrap();
+        assert_eq!(sim.read_disk(Path::new("/j/f")).unwrap(), vec![1u8; 4 * SECTOR], "seed {seed}");
+        sim.power_loss(seed);
+        let got = read_all(&sim, "/j/f");
+        assert_eq!(got.len(), 4 * SECTOR);
+        for chunk in got.chunks(SECTOR) {
+            assert!(chunk.iter().all(|&b| b == chunk[0]) && (chunk[0] == 1 || chunk[0] == 2), "seed {seed}");
+        }
+        if got.contains(&2) {
+            kept += 1;
+        } else {
+            lost += 1;
+        }
+    }
+    assert!(kept > 0, "no seed kept a sector a failed sync left");
+    assert!(lost > 0, "no seed lost them all");
+}
+
+#[test]
+fn failed_sync_sector_rewritten_and_synced_stays() {
+    let sim = sim_with_dir();
+    let f = durable_file(&sim, &[1u8; SECTOR]);
+    f.write_all_at(&[2u8; SECTOR], 0).unwrap();
+    sim.fail_next(SimOp::SyncData, "/j/f", io::ErrorKind::Other);
+    assert!(f.sync_data().is_err());
+    f.write_all_at(&[3u8; SECTOR], 0).unwrap();
+    f.sync_data().unwrap();
+    for seed in 0..20 {
+        let snap = sim.disk_snapshot();
+        snap.power_loss(seed);
+        assert_eq!(read_all(&snap, "/j/f"), vec![3u8; SECTOR], "seed {seed}");
+    }
+    sim.power_loss(1);
+    assert_eq!(read_all(&sim, "/j/f"), vec![3u8; SECTOR]);
+}
+
+#[test]
+fn power_loss_can_extend_with_zeros() {
+    let (mut extended, mut short) = (0, 0);
+    for seed in 0..seeds() {
+        let sim = sim_with_dir();
+        let f = durable_file(&sim, &[1u8; SECTOR]);
+        f.write_all_at(&[2u8; 4 * SECTOR], SECTOR as u64).unwrap();
+        sim.power_loss(seed);
+        let got = read_all(&sim, "/j/f");
+        assert!(got.len() >= SECTOR && got.len() <= 5 * SECTOR, "seed {seed}");
+        assert!(got[..SECTOR].iter().all(|&b| b == 1), "seed {seed}");
+        for chunk in got[SECTOR..].chunks(SECTOR) {
+            assert!(chunk.iter().all(|&b| b == chunk[0]) && (chunk[0] == 0 || chunk[0] == 2), "seed {seed}");
+        }
+        // Extended to the cached length although its last sector was not kept.
+        if got.len() == 5 * SECTOR && got[4 * SECTOR..].iter().all(|&b| b == 0) {
+            extended += 1;
+        }
+        if got.len() < 5 * SECTOR {
+            short += 1;
+        }
+    }
+    assert!(extended > 0, "no seed extended the file with zeros");
+    assert!(short > 0, "no seed kept the old length");
 }
