@@ -1,4 +1,4 @@
-//! Open: create a new journal (gate 2); recover an existing one (gate 3).
+//! Open: create a new journal (gate 2); recover an existing one (gate 3, spec 8).
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,29 +8,32 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::clock::{JournalClock, Kick};
 use crate::env::Env;
-use crate::error::{Error, FailCause, Result};
-use crate::format::frame::{CheckpointState, GenerationStart, MainFrame, Payload, encode_main};
+use crate::error::{CorruptDetail, Error, FailCause, Result};
+use crate::format::frame::{
+    CheckpointState, GenerationStart, MainFrame, Payload, RESERVED_TAIL, encode_main, frame_len,
+};
 use crate::format::generations::{GenEntry, Generations};
-use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
-use crate::format::names::{GENERATIONS, LOCK, MAIN_DIR, REAP_DIR, segment_name};
+use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
+use crate::format::names::{GENERATIONS, LOCK, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
 use crate::journal::{Inner, Journal, ThreadExits};
 use crate::options::Options;
-use crate::position::Generation;
-use crate::preparer::{Preparer, SpareError};
+use crate::position::{Generation, Position};
+use crate::preparer::{Preparer, Spare, SpareError};
 use crate::read::ReadState;
+use crate::recovery::{Mode, recover};
 use crate::state::{
     Book, Catalog, Counters, DirtyFile, DurableState, FrameAt, Lifecycle, SegMeta, Shared, SyncOpts, Synced, Visible,
     WriterHandle,
 };
-use crate::storage::LockGuard;
+use crate::storage::{LockGuard, OpenMode};
 use crate::sync::run_sync;
 use crate::writer::{WriterSetup, run_writer};
 
 /// The `generations` file is written here first, then renamed, so a crash never leaves a short `generations`.
-const GENERATIONS_TMP: &str = "generations.tmp";
+pub(crate) const GENERATIONS_TMP: &str = "generations.tmp";
 
-/// Validates `options`, creates or recovers the journal in `dir`, and starts its threads. Until gate 3, an existing
-/// journal returns `UnsupportedFormat`. All I/O errors carry the path.
+/// Validates `options`, creates or recovers the journal in `dir`, and starts its threads. All I/O errors carry the
+/// path.
 pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Journal> {
     options.validate()?;
     let storage = &*env.storage;
@@ -56,13 +59,69 @@ pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Jou
         Err(e) => return Err(Error::Io { path: lock_path, source: e }),
     };
     let names = storage.list(dir).map_err(io_err(dir))?;
-    if names.iter().any(|n| n != LOCK) {
-        return Err(Error::UnsupportedFormat {
-            path: dir.to_path_buf(),
-            detail: "the directory is not empty; opening an existing journal (recovery) arrives in gate 3".into(),
-        });
+    if names.iter().any(|n| n == GENERATIONS) {
+        return open_existing(dir, options, env, lock);
     }
+    clear_unfinished_create(&env, dir, &names)?;
     create_new(dir, options, env, lock)
+}
+
+/// A directory without `generations` is empty or an unfinished create: `generations` is renamed into place and its
+/// directory synced before any segment is made. So it may hold `generations.tmp`, `main/`, `reap/` and spares, but
+/// no activated segment (that is `Corrupt`, spec 5.6). Anything else means it is not a journal directory.
+fn clear_unfinished_create(env: &Env, dir: &Path, names: &[String]) -> Result<()> {
+    let storage = &*env.storage;
+    let not_journal = |detail: String| Error::UnsupportedFormat { path: dir.to_path_buf(), detail };
+    if let Some(other) = names.iter().find(|n| ![LOCK, GENERATIONS_TMP, MAIN_DIR, REAP_DIR].contains(&n.as_str())) {
+        return Err(not_journal(format!("the directory holds {other:?} and no generations file")));
+    }
+    let mut remove = Vec::new();
+    for sub in [MAIN_DIR, REAP_DIR] {
+        if !names.iter().any(|n| n == sub) {
+            continue;
+        }
+        let d = dir.join(sub);
+        for name in storage.list(&d).map_err(io_err(&d))? {
+            let path = d.join(&name);
+            match parse_segment_name(&name) {
+                Some(SegName::Segment(_)) if sub == MAIN_DIR => {
+                    let file = storage.open(&path, OpenMode::Read).map_err(io_err(&path))?;
+                    let mut b = [0u8; HEADER_LEN as usize];
+                    let activated = file.len().map_err(io_err(&path))? >= HEADER_LEN
+                        && file.read_exact_at(&mut b, 0).is_ok()
+                        && matches!(SegmentHeader::decode(&b), HeaderParse::Valid(h) if h.activation.is_some());
+                    if activated {
+                        return Err(Error::Corrupt(Box::new(CorruptDetail {
+                            path,
+                            offset: 0,
+                            position: None,
+                            detail: "an activated segment exists but the generations file does not".into(),
+                        })));
+                    }
+                }
+                Some(_) => {}
+                None => return Err(not_journal(format!("{} is not a segment file", path.display()))),
+            }
+            remove.push(path);
+        }
+    }
+    for path in &remove {
+        storage.remove_file(path).map_err(io_err(path))?;
+    }
+    let tmp = dir.join(GENERATIONS_TMP);
+    if names.iter().any(|n| n == GENERATIONS_TMP) {
+        storage.remove_file(&tmp).map_err(io_err(&tmp))?;
+    }
+    if !remove.is_empty() || names.iter().any(|n| n == GENERATIONS_TMP) {
+        for sub in [MAIN_DIR, REAP_DIR] {
+            if names.iter().any(|n| n == sub) {
+                let d = dir.join(sub);
+                storage.sync_dir(&d).map_err(io_err(&d))?;
+            }
+        }
+        storage.sync_dir(dir).map_err(io_err(dir))?;
+    }
+    Ok(())
 }
 
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
@@ -82,13 +141,15 @@ fn random_salt(env: &Env) -> u64 {
     h.finish().max(1)
 }
 
-/// Creates the journal in an empty, locked `dir` (spec 5.5, 5.6), then starts generation 1.
+/// Creates the journal in a locked `dir` holding nothing else (spec 5.5, 5.6), then starts generation 1.
 fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>) -> Result<Journal> {
     let storage = &*env.storage;
-    let main_dir = dir.join(MAIN_DIR);
-    let reap_dir = dir.join(REAP_DIR);
-    storage.create_dir(&main_dir).map_err(io_err(&main_dir))?;
-    storage.create_dir(&reap_dir).map_err(io_err(&reap_dir))?;
+    for sub in [MAIN_DIR, REAP_DIR] {
+        let d = dir.join(sub);
+        if !storage.exists(&d).map_err(io_err(&d))? {
+            storage.create_dir(&d).map_err(io_err(&d))?;
+        }
+    }
     let salt = env.salt.unwrap_or_else(|| random_salt(&env));
 
     // The table under a temporary name, synced, then renamed and the directory synced: a power loss leaves either
@@ -99,73 +160,176 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
     generations.append(storage, &tmp, GenEntry { generation: 1, first_seq: 1 })?;
     storage.rename(&tmp, &gen_path).map_err(io_err(&tmp))?;
     storage.sync_dir(dir).map_err(io_err(dir))?;
-    let fs_type = storage.fs_type(dir);
+    let journal_clock = Arc::new(JournalClock::new(env.clock.clone(), 0));
+    let start = Start {
+        generations,
+        generation: 1,
+        next_seq: 1,
+        last: None,
+        catalog: Vec::new(),
+        resume: None,
+        next_main_id: 1,
+        base: CheckpointState { next_reap_id: 1, ..CheckpointState::default() },
+        journal_clock,
+    };
+    start_generation(dir, options, env, lock_guard, start)
+}
 
+/// Recovers the journal in a locked `dir` (spec 8, steps 2-7), then starts the next generation (step 9).
+fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>) -> Result<Journal> {
+    let storage = &*env.storage;
+    let rec = recover(&env, dir, Mode::Repair)?;
+    let mut generations = rec.generations;
+    // Spec 5.5: higher than any generation in the table or on disk; the table entry is synced first.
+    let generation = generations.entries.last().map_or(0, |e| e.generation).max(rec.max_generation) + 1;
+    generations.append(storage, &dir.join(GENERATIONS), GenEntry { generation, first_seq: rec.next_seq })?;
+    let resume = rec.catalog.main.iter().find(|m| m.id == rec.end.segment_id).map(|m| (m.id, m.size, rec.end));
+    let start = Start {
+        generations,
+        generation,
+        next_seq: rec.next_seq,
+        last: rec.last,
+        catalog: rec.catalog.main,
+        resume: resume.map(|(id, size, end)| (id, size, end.end_offset)),
+        next_main_id: rec.next_main_id,
+        base: rec.certified,
+        journal_clock: Arc::new(JournalClock::new(env.clock.clone(), rec.certified.clock_reading)),
+    };
+    start_generation(dir, options, env, lock_guard, start)
+}
+
+/// What a new generation starts from.
+struct Start {
+    generations: Generations,
+    generation: u64,
+    next_seq: u64,
+    /// The last surviving record, certified (recovery synced everything up to E).
+    last: Option<Position>,
+    /// The surviving main segments.
+    catalog: Vec<SegMeta>,
+    /// E's segment `(id, size, E's offset)`, resumed if `GenerationStart` fits in its data area.
+    resume: Option<(u64, u64, u64)>,
+    next_main_id: u64,
+    /// `reaped_through` and `next_reap_id` carried into the new certified state.
+    base: CheckpointState,
+    journal_clock: Arc<JournalClock>,
+}
+
+/// Writes the generation's `GenerationStart` (in E's segment, or as the first frame of a newly activated spare),
+/// syncs it, and starts the threads (spec 5.5, 8.9).
+fn start_generation(
+    dir: &Path,
+    options: Options,
+    env: Env,
+    lock_guard: Box<dyn LockGuard>,
+    st: Start,
+) -> Result<Journal> {
+    let storage = &*env.storage;
+    let main_dir = dir.join(MAIN_DIR);
+    let salt = st.generations.salt;
+    let fs_type = storage.fs_type(dir);
     let shared = new_shared();
     let on_failure: Arc<dyn Fn(FailCause) + Send + Sync> = {
         let shared = shared.clone();
         Arc::new(move |cause| shared.fail(cause))
     };
-    // On an error from here on, dropping the preparer stops and joins its thread.
-    let preparer = Arc::new(Preparer::start(
-        &env,
-        &main_dir,
-        SegmentKind::Main,
-        salt,
-        1,
-        options.segment_size,
-        options.spare_segments,
-        on_failure,
-    ));
-    let spare = match preparer.take() {
-        Ok(spare) => spare,
-        Err(SpareError::DiskFull) => return Err(Error::NoSpace),
-        Err(SpareError::Stopped) => return Err(preparer_error(&shared, &main_dir)),
-    };
-
-    // Activate segment 1 for generation 1 and write `GenerationStart` (spec 5.5).
-    let journal_clock = Arc::new(JournalClock::new(env.clock.clone(), 0));
-    let now = journal_clock.now_wall();
-    let seg_path = main_dir.join(segment_name(spare.id));
-    let header = SegmentHeader {
-        kind: SegmentKind::Main,
-        id: spare.id,
-        salt,
-        activation: Some(Activation { generation: 1, first_seq: 1, activated_at: now, expires_at: 0 }),
-    };
-    spare.file.write_all_at(&header.encode(), 0).map_err(io_err(&seg_path))?;
-    // Nothing is certified yet: position (0, 0), ending where segment 1's frames begin.
-    let certified = CheckpointState {
-        certified_generation: 0,
-        certified_seq: 0,
-        segment_id: spare.id,
-        end_offset: HEADER_LEN,
-        reaped_through: 0,
-        next_reap_id: 1,
+    let now = st.journal_clock.now_wall();
+    let mut certified = CheckpointState {
+        certified_generation: st.last.map_or(0, |p| p.generation().get()),
+        certified_seq: st.last.map_or(0, |p| p.seq()),
+        segment_id: 0,
+        end_offset: 0,
+        reaped_through: st.base.reaped_through,
+        next_reap_id: st.base.next_reap_id.max(1),
         clock_reading: now,
     };
-    let start = GenerationStart { generation: 1, first_seq: 1, prev_generation: 0, prev_last_seq: 0, state: certified };
+    let gs_len = frame_len(88) as u64;
+    let start_preparer = |next_id: u64| {
+        // On an error from here on, dropping the preparer stops and joins its thread.
+        Arc::new(Preparer::start(
+            &env,
+            &main_dir,
+            SegmentKind::Main,
+            salt,
+            next_id,
+            options.segment_size,
+            options.spare_segments,
+            on_failure.clone(),
+        ))
+    };
+    let mut catalog = st.catalog;
+    let fits = st.resume.filter(|&(_, size, end)| end + gs_len <= size.saturating_sub(RESERVED_TAIL));
+    let (preparer, active, gs_at) = match fits {
+        Some((id, size, end)) => {
+            let path = main_dir.join(segment_name(id));
+            let file = storage.open(&path, OpenMode::ReadWrite).map_err(io_err(&path))?;
+            (None, Spare { id, file, size }, end)
+        }
+        None => {
+            let preparer = start_preparer(st.next_main_id.max(1));
+            let spare = match preparer.take() {
+                Ok(spare) => spare,
+                Err(SpareError::DiskFull) => return Err(Error::NoSpace),
+                Err(SpareError::Stopped) => return Err(preparer_error(&shared, &main_dir)),
+            };
+            let path = main_dir.join(segment_name(spare.id));
+            let header = SegmentHeader {
+                kind: SegmentKind::Main,
+                id: spare.id,
+                salt,
+                activation: Some(Activation {
+                    generation: st.generation,
+                    first_seq: st.next_seq,
+                    activated_at: now,
+                    expires_at: 0,
+                }),
+            };
+            spare.file.write_all_at(&header.encode(), 0).map_err(io_err(&path))?;
+            catalog.push(SegMeta { id: spare.id, generation: st.generation, first_seq: st.next_seq, size: spare.size });
+            (Some(preparer), spare, HEADER_LEN)
+        }
+    };
+    // The certified state ends at E; with no surviving segment, where the new segment's frames begin.
+    match st.resume {
+        Some((id, _, end)) => (certified.segment_id, certified.end_offset) = (id, end),
+        None => (certified.segment_id, certified.end_offset) = (active.id, HEADER_LEN),
+    }
+    let start = GenerationStart {
+        generation: st.generation,
+        first_seq: st.next_seq,
+        prev_generation: certified.certified_generation,
+        prev_last_seq: certified.certified_seq,
+        state: certified,
+    };
     let mut buf = Vec::new();
-    encode_main(salt, &MainFrame { generation: 1, seq: 0, payload: Payload::GenerationStart(start) }, &mut buf);
-    spare.file.write_all_at(&buf, HEADER_LEN).map_err(io_err(&seg_path))?;
-    spare.file.sync_data().map_err(io_err(&seg_path))?;
-    let end = HEADER_LEN + buf.len() as u64;
+    let frame = MainFrame { generation: st.generation, seq: 0, payload: Payload::GenerationStart(start) };
+    encode_main(salt, &frame, &mut buf);
+    let seg_path = main_dir.join(segment_name(active.id));
+    active.file.write_all_at(&buf, gs_at).map_err(io_err(&seg_path))?;
+    active.file.sync_data().map_err(io_err(&seg_path))?;
+    let end = gs_at + buf.len() as u64;
+    let preparer = match preparer {
+        Some(p) => p,
+        None => start_preparer(active.id + 1),
+    };
 
     {
         let mut book = lock(&shared.book);
         book.files.push(DirtyFile {
             kind: SegmentKind::Main,
-            id: spare.id,
-            file: spare.file.clone(),
+            id: active.id,
+            file: active.file.clone(),
             written: end,
             synced: end,
             active: true,
         });
-        book.visible_at = FrameAt { segment_id: spare.id, end_offset: end };
+        book.visible_pos = st.last;
+        book.visible_at = FrameAt { segment_id: active.id, end_offset: end };
     }
-    *lock(&shared.catalog) =
-        Arc::new(Catalog { main: vec![SegMeta { id: spare.id, generation: 1, first_seq: 1, size: spare.size }] });
-    shared.visible.send_replace(Visible { last: None, segment_id: spare.id, end_offset: end });
+    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog });
+    shared.visible.send_replace(Visible { last: st.last, segment_id: active.id, end_offset: end });
+    // Recovery synced everything up to E, and `GenerationStart` certifies it.
+    shared.durable.send_modify(|d| d.durable = st.last);
 
     let admission = Arc::new(tokio::sync::Semaphore::new(options.queue_bytes));
     let (writer, inbox) = WriterHandle::new();
@@ -175,12 +339,12 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
         inbox,
         main_preparer: preparer.clone(),
         admission: admission.clone(),
-        journal_clock,
+        journal_clock: st.journal_clock,
         main_dir: main_dir.clone(),
         salt,
-        generation: 1,
-        next_seq: 1,
-        active: spare,
+        generation: st.generation,
+        next_seq: st.next_seq,
+        active,
         end_offset: end,
         certified,
         max_batch_bytes: options.max_batch_bytes,
@@ -212,8 +376,8 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
             shared,
             writer,
             main_preparer: preparer,
-            generations,
-            generation: Generation::new(1),
+            generations: st.generations,
+            generation: Generation::new(st.generation),
             admission,
             options,
             env,
