@@ -110,6 +110,9 @@ fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool) -> boo
         }
         shared.counters.syncs.fetch_add(1, Ordering::Relaxed);
         record_synced(shared, &files);
+        // The pass is done with the files. Let go of their handles before anything is published, so a barrier
+        // that returns knows this pass holds no handle on a segment the book has dropped.
+        drop(files);
     }
 
     let wanted = shared.checkpoint_wanted.swap(false, Ordering::SeqCst);
