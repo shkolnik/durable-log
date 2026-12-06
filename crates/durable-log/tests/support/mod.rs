@@ -2,15 +2,18 @@
 //!
 //! The witness records, outside the journal, every acknowledged position, every completed barrier and every record
 //! whose append failed after it may have been accepted. After a crash and reopen, `check` compares that record with
-//! the frames found on disk.
+//! the frames and reap bodies found on disk.
+//!
+//! `DLOG_REAPABLE=1` makes about one record in three reapable (plan gate 5, unit B); the drivers then set a TTL.
 
 // Each test binary that includes this module uses only part of it.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use durable_log::testing::{ScannedFrame, ScannedKind};
-use durable_log::{Generation, Journal, Limits, Position, Start};
+use durable_log::testing::{ReapBody, ScannedFrame, ScannedKind, reap_bodies, scan_main};
+use durable_log::{Class, Generation, Journal, Limits, Position, Start, Storage};
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 
@@ -18,15 +21,36 @@ pub const KIB: usize = 1 << 10;
 pub const MIB: usize = 1 << 20;
 /// The size of every 50th record.
 pub const LARGE: usize = 200 * KIB;
+/// The size of every 150th record: more than a 256 KiB reap segment holds, so a reapable one gets a dedicated
+/// segment.
+pub const HUGE: usize = 300 * KIB;
 
 /// Deterministic record bytes for record `i` of a run: 0 to 4 KiB long, except every 50th (`i % 50 == 49`), which
-/// is 200 KiB.
+/// is 200 KiB, or 300 KiB for every 150th (`i % 150 == 149`).
 pub fn record(seed: u64, i: u64) -> Vec<u8> {
     let mut rng = StdRng::seed_from_u64(splitmix(seed ^ splitmix(i.wrapping_add(0x5eed))));
-    let len = if i % 50 == 49 { LARGE } else { rng.random_range(0..=4 * KIB) };
+    let len = match i {
+        _ if i % 150 == 149 => HUGE,
+        _ if i % 50 == 49 => LARGE,
+        _ => rng.random_range(0..=4 * KIB),
+    };
     let mut out = vec![0u8; len];
     rng.fill_bytes(&mut out);
     out
+}
+
+/// `DLOG_REAPABLE=1`: the drivers append some records as reapable.
+pub fn reapable_mode() -> bool {
+    std::env::var("DLOG_REAPABLE").as_deref() == Ok("1")
+}
+
+/// The class of record `i`: reapable for about one record in three under `DLOG_REAPABLE=1`, else durable.
+pub fn class_of(seed: u64, i: u64) -> Class {
+    if reapable_mode() && splitmix(seed ^ splitmix(i ^ 0x7265_6170)).is_multiple_of(3) {
+        Class::Reapable
+    } else {
+        Class::Durable
+    }
 }
 
 fn splitmix(x: u64) -> u64 {
@@ -58,6 +82,75 @@ fn frame_pos(f: &ScannedFrame) -> Position {
 /// Kinds that take a seq (spec 5.2).
 fn has_seq(kind: ScannedKind) -> bool {
     matches!(kind, ScannedKind::Record | ScannedKind::ReapRef)
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// A `ReapRef` frame's payload.
+#[derive(Clone, Copy, Debug)]
+pub struct RefFields {
+    pub reap_id: u64,
+    pub len: u32,
+    pub expiry: i64,
+}
+
+pub fn ref_fields(f: &ScannedFrame) -> RefFields {
+    RefFields {
+        reap_id: u64_at(&f.payload, 0),
+        len: u32::from_le_bytes(f.payload[16..20].try_into().unwrap()),
+        expiry: u64_at(&f.payload, 20) as i64,
+    }
+}
+
+/// What a test reads from a journal directory: every main frame (`testing::scan_main`) and every valid reap body
+/// (`testing::reap_bodies`).
+#[derive(Clone, Debug, Default)]
+pub struct Scan {
+    pub frames: Vec<ScannedFrame>,
+    pub bodies: Vec<ReapBody>,
+}
+
+impl Scan {
+    /// Bodies first: a running reaper syncs its `Reaped` frame before it unlinks, so a body found missing here is
+    /// covered by a frame the main scan that follows will see.
+    pub fn of(storage: &dyn Storage, dir: &Path) -> std::io::Result<Scan> {
+        let bodies = reap_bodies(storage, dir)?;
+        Ok(Scan { frames: scan_main(storage, dir)?, bodies })
+    }
+
+    /// Frames only, no reap bodies.
+    pub fn frames(frames: Vec<ScannedFrame>) -> Scan {
+        Scan { frames, bodies: Vec::new() }
+    }
+
+    /// The highest `reaped_through` any `Reaped`, `Checkpoint` or `GenerationStart` frame names.
+    pub fn reaped_through(&self) -> u64 {
+        self.frames
+            .iter()
+            .filter_map(|f| {
+                let at = match f.kind {
+                    ScannedKind::Reaped => 0,
+                    ScannedKind::Checkpoint => 32,
+                    ScannedKind::GenerationStart => 64,
+                    _ => return None,
+                };
+                // Hand-made frames in the witness tests may carry no payload.
+                f.payload.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The body a `ReapRef` frame names, if its reap segment still holds it.
+    pub fn body(&self, f: &ScannedFrame) -> Option<&[u8]> {
+        let r = ref_fields(f);
+        self.bodies
+            .iter()
+            .find(|(id, g, s, b)| *id == r.reap_id && *g == f.generation && *s == f.seq && b.len() == r.len as usize)
+            .map(|(_, _, _, b)| b.as_slice())
+    }
 }
 
 /// What a test driver saw happen, kept outside the journal.
@@ -111,8 +204,8 @@ impl Witness {
         self.acked.keys().next_back().copied()
     }
 
-    /// The spec 16 invariants after a reopen that started `new_generation`. `after` is every main frame found after
-    /// the reopen (`testing::scan_main`); `durable_before` is the last durable position published before the crash.
+    /// The spec 16 invariants after a reopen that started `new_generation`. `after` is what the reopen left on disk
+    /// (main frames and reap bodies); `durable_before` is the last durable position published before the crash.
     /// Call it before appending in the new generation.
     ///
     /// - every barrier-confirmed position, every position `<= durable_before` and every position that survived an
@@ -120,16 +213,18 @@ impl Witness {
     /// - the acknowledged survivors of each generation are a prefix of its acknowledged positions, and the seq frames
     ///   are dense and in order;
     /// - an unacknowledged record is an in-flight one (each at most once); nothing else appears;
-    /// - no acknowledged position names different bytes;
+    /// - no acknowledged position names different bytes; a `ReapRef`'s bytes are its reap body, which must exist
+    ///   unless a `Reaped` frame (or the state in a `Checkpoint` or `GenerationStart`) covers its segment;
     /// - the new generation is higher than every generation seen before, and its `GenerationStart` is present.
     pub fn check(
         &self,
         seed: u64,
-        after: &[ScannedFrame],
+        after: &Scan,
         durable_before: Option<Position>,
         new_generation: Generation,
     ) -> Result<(), String> {
         let mut problems = self.survivor_problems(seed, after, durable_before);
+        let after = &after.frames;
         let seen = self
             .acked
             .keys()
@@ -165,18 +260,13 @@ impl Witness {
 
     /// The parts of `check` that need no new generation: which records are present and what they hold. Usable on
     /// a scan taken before any reopen, for example after a process kill, which keeps every acknowledged write.
-    pub fn check_survivors(
-        &self,
-        seed: u64,
-        after: &[ScannedFrame],
-        durable_before: Option<Position>,
-    ) -> Result<(), String> {
+    pub fn check_survivors(&self, seed: u64, after: &Scan, durable_before: Option<Position>) -> Result<(), String> {
         verdict(self.survivor_problems(seed, after, durable_before))
     }
 
     /// After a passing `check`: forget lost positions, turn in-flight records that survived into acknowledged ones,
     /// and remember that everything that survived is now certified (recovery synced it before the open returned).
-    pub fn settle(&mut self, seed: u64, after: &[ScannedFrame]) {
+    pub fn settle(&mut self, seed: u64, after: &Scan) {
         let found = self.classify(seed, after);
         self.acked.retain(|p, _| found.present.contains(p));
         for (p, i) in found.inflight_at {
@@ -187,8 +277,9 @@ impl Witness {
         self.survived = self.survived.max(self.acked.keys().next_back().copied());
     }
 
-    fn survivor_problems(&self, seed: u64, after: &[ScannedFrame], durable_before: Option<Position>) -> Vec<String> {
+    fn survivor_problems(&self, seed: u64, scan: &Scan, durable_before: Option<Position>) -> Vec<String> {
         let mut problems = self.conflicts.clone();
+        let after = &scan.frames;
 
         // Seq frames are dense and strictly increasing across segments and generations (spec 5.5: a new generation
         // continues at the last surviving seq + 1).
@@ -208,7 +299,7 @@ impl Witness {
             prev_seq = f.seq;
         }
 
-        let found = self.classify(seed, after);
+        let found = self.classify(seed, scan);
         problems.extend(found.problems);
 
         // Certified records are present.
@@ -248,33 +339,53 @@ impl Witness {
         problems
     }
 
-    /// Matches every seq frame in `after` with what the witness knows. `ReapRef` frames count as present; their
-    /// bodies are checked once reapable records exist (gate 5).
-    fn classify(&self, seed: u64, after: &[ScannedFrame]) -> Found {
+    /// Matches every seq frame in `after` with what the witness knows. A `ReapRef` holds the bytes of the reap body
+    /// it names. A body whose segment is reaped is gone: its record counts as present with unknown bytes.
+    fn classify(&self, seed: u64, scan: &Scan) -> Found {
         let mut found = Found::default();
         let mut used = BTreeSet::new();
-        for f in after.iter().filter(|f| has_seq(f.kind)) {
+        let reaped_through = scan.reaped_through();
+        let mut reaped_unknown = Vec::new();
+        for f in scan.frames.iter().filter(|f| has_seq(f.kind)) {
             let p = frame_pos(f);
             found.present.insert(p);
-            if f.kind != ScannedKind::Record {
-                continue;
-            }
+            let payload: &[u8] = match f.kind {
+                ScannedKind::ReapRef => match scan.body(f) {
+                    Some(body) => body,
+                    None if ref_fields(f).reap_id <= reaped_through => {
+                        // Reaped: only its presence can be checked. An unacknowledged one is some in-flight record,
+                        // matched after every record whose bytes are known.
+                        if !self.acked.contains_key(&p) {
+                            reaped_unknown.push(p);
+                        }
+                        continue;
+                    }
+                    None => {
+                        found.problems.push(format!(
+                            "{p} is a ReapRef without its body in reap segment {}, which no Reaped frame covers \
+                             (reaped through {reaped_through})",
+                            ref_fields(f).reap_id
+                        ));
+                        continue;
+                    }
+                },
+                _ => &f.payload,
+            };
             match self.acked.get(&p) {
                 Some(&i) => {
                     let want = record(seed, i);
-                    if f.payload != want {
-                        let at = first_difference(&f.payload, &want);
+                    if payload != want {
+                        let at = first_difference(payload, &want);
                         found.problems.push(format!(
                             "{p} was acknowledged for record {i} but holds different bytes ({} bytes, want {}; first \
                              difference at byte {at})",
-                            f.payload.len(),
+                            payload.len(),
                             want.len()
                         ));
                     }
                 }
                 None => {
-                    let hit =
-                        self.inflight.iter().copied().find(|i| !used.contains(i) && record(seed, *i) == f.payload);
+                    let hit = self.inflight.iter().copied().find(|i| !used.contains(i) && record(seed, *i) == payload);
                     match hit {
                         Some(i) => {
                             used.insert(i);
@@ -282,9 +393,20 @@ impl Witness {
                         }
                         None => found.problems.push(format!(
                             "{p} holds a record that was neither acknowledged there nor in flight ({} bytes)",
-                            f.payload.len()
+                            payload.len()
                         )),
                     }
+                }
+            }
+        }
+        for p in reaped_unknown {
+            match self.inflight.iter().copied().find(|i| !used.contains(i)) {
+                Some(i) => {
+                    used.insert(i);
+                    found.inflight_at.push((p, i));
+                }
+                None => {
+                    found.problems.push(format!("{p} is a reaped record that was neither acknowledged nor in flight"))
                 }
             }
         }
@@ -347,6 +469,11 @@ mod witness_tests {
         v
     }
 
+    /// `frames(seqs)` with no reap bodies.
+    fn sf(seqs: impl IntoIterator<Item = u64>) -> Scan {
+        Scan::frames(frames(seqs))
+    }
+
     fn rejects(result: Result<(), String>, phrase: &str) {
         match result {
             Ok(()) => panic!("accepted; want a rejection mentioning {phrase:?}"),
@@ -354,12 +481,75 @@ mod witness_tests {
         }
     }
 
+    /// A `ReapRef` for g1.`seq` naming reap segment `reap_id`, with a body of `len` bytes.
+    fn reap_ref(seq: u64, reap_id: u64, len: usize) -> ScannedFrame {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&reap_id.to_le_bytes());
+        payload.extend_from_slice(&64u64.to_le_bytes());
+        payload.extend_from_slice(&(len as u32).to_le_bytes());
+        payload.extend_from_slice(&i64::MAX.to_le_bytes());
+        ScannedFrame { segment: 1, offset: 64 + 8 * seq, kind: ScannedKind::ReapRef, generation: 1, seq, payload }
+    }
+
+    fn reaped(through: u64) -> ScannedFrame {
+        let mut payload = through.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[0u8; 8]);
+        ScannedFrame { segment: 1, offset: 0, kind: ScannedKind::Reaped, generation: 1, seq: 0, payload }
+    }
+
+    /// Records 1..=5, g1.3 reapable in reap segment 2 with its body (or without it when `body` is false).
+    fn reap_scan(body: bool) -> Scan {
+        let mut frames = frames(1..=5);
+        let want = record(SEED, 2);
+        frames[3] = reap_ref(3, 2, want.len());
+        let bodies = if body { vec![(2, 1, 3, want)] } else { Vec::new() };
+        Scan { frames, bodies }
+    }
+
+    #[test]
+    fn accepts_a_reapable_record_with_its_body() {
+        acked_g1(5).check(SEED, &reap_scan(true), None, generation(2)).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_reapref_without_its_body() {
+        rejects(acked_g1(5).check(SEED, &reap_scan(false), None, generation(2)), "g1.3 is a ReapRef without its body");
+    }
+
+    #[test]
+    fn rejects_a_changed_reap_body() {
+        let mut scan = reap_scan(true);
+        let last = scan.bodies[0].3.len() - 1;
+        scan.bodies[0].3[last] ^= 1;
+        // A body of the wrong length is not the one the `ReapRef` names; a changed byte is different bytes.
+        rejects(acked_g1(5).check(SEED, &scan, None, generation(2)), "g1.3 was acknowledged for record 2");
+    }
+
+    #[test]
+    fn accepts_a_reaped_body_and_rejects_an_unknown_one() {
+        let mut scan = reap_scan(false);
+        scan.frames.insert(6, reaped(2));
+        acked_g1(5).check(SEED, &scan, None, generation(2)).unwrap();
+        // Reaped, but never acknowledged or in flight.
+        let mut w = acked_g1(5);
+        w.acked.remove(&pos(1, 3));
+        rejects(w.check(SEED, &scan, None, generation(2)), "g1.3 is a reaped record that was neither acknowledged");
+        // In flight: accepted. A later record with known bytes keeps its own in-flight match (record 3 at g1.4),
+        // and the reaped one takes another.
+        w.acked.remove(&pos(1, 4));
+        w.inflight(3);
+        w.inflight(5);
+        w.check(SEED, &scan, None, generation(2)).unwrap();
+    }
+
     #[test]
     fn record_is_deterministic_and_sized() {
         for i in 0..200 {
             let r = record(SEED, i);
             assert_eq!(r, record(SEED, i));
-            if i % 50 == 49 {
+            if i % 150 == 149 {
+                assert_eq!(r.len(), HUGE);
+            } else if i % 50 == 49 {
                 assert_eq!(r.len(), LARGE);
             } else {
                 assert!(r.len() <= 4 * KIB, "record {i} is {} bytes", r.len());
@@ -375,29 +565,29 @@ mod witness_tests {
     fn accepts_all_survivors() {
         let mut w = acked_g1(10);
         w.barrier(pos(1, 5));
-        w.check(SEED, &frames(1..=10), Some(pos(1, 8)), generation(2)).unwrap();
+        w.check(SEED, &sf(1..=10), Some(pos(1, 8)), generation(2)).unwrap();
     }
 
     #[test]
     fn accepts_a_lost_tail_above_certified() {
         let mut w = acked_g1(10);
         w.barrier(pos(1, 5));
-        w.check(SEED, &frames(1..=8), Some(pos(1, 8)), generation(2)).unwrap();
+        w.check(SEED, &sf(1..=8), Some(pos(1, 8)), generation(2)).unwrap();
         // With nothing certified, every acknowledged record may be lost.
-        acked_g1(10).check(SEED, &frames([]), None, generation(2)).unwrap();
+        acked_g1(10).check(SEED, &sf([]), None, generation(2)).unwrap();
     }
 
     #[test]
     fn rejects_a_missing_barrier_record() {
         let mut w = acked_g1(10);
         w.barrier(pos(1, 9));
-        rejects(w.check(SEED, &frames(1..=8), Some(pos(1, 3)), generation(2)), "barrier-confirmed g1.9");
+        rejects(w.check(SEED, &sf(1..=8), Some(pos(1, 3)), generation(2)), "barrier-confirmed g1.9");
     }
 
     #[test]
     fn rejects_a_missing_record_below_durable() {
         let w = acked_g1(10);
-        rejects(w.check(SEED, &frames(1..=8), Some(pos(1, 9)), generation(2)), "g1.9 (record 8) is missing");
+        rejects(w.check(SEED, &sf(1..=8), Some(pos(1, 9)), generation(2)), "g1.9 (record 8) is missing");
     }
 
     #[test]
@@ -407,14 +597,17 @@ mod witness_tests {
         // g1.9 survives, g1.8 does not: also a prefix break, but the barrier rule must fire on its own.
         let mut v = frames(1..=7);
         v.insert(8, rec(1, 9, record(SEED, 8)));
-        rejects(w.check(SEED, &v, None, generation(2)), "g1.8 (record 7) is missing but was certified");
+        rejects(
+            w.check(SEED, &Scan::frames(v.clone()), None, generation(2)),
+            "g1.8 (record 7) is missing but was certified",
+        );
     }
 
     #[test]
     fn rejects_a_non_prefix_survivor_set() {
         let w = acked_g1(10);
         let v = frames((1..=4).chain(6..=10));
-        let err = w.check(SEED, &v, None, generation(2)).unwrap_err();
+        let err = w.check(SEED, &Scan::frames(v.clone()), None, generation(2)).unwrap_err();
         assert!(err.contains("not a prefix"), "{err}");
         assert!(err.contains("seqs are not dense"), "{err}");
     }
@@ -428,7 +621,10 @@ mod witness_tests {
         let f = v.iter_mut().find(|f| f.kind == ScannedKind::Record && f.seq == seq).unwrap();
         let last = f.payload.len() - 1;
         f.payload[last] ^= 0x01;
-        rejects(w.check(SEED, &v, None, generation(2)), &format!("g1.{seq} was acknowledged for record"));
+        rejects(
+            w.check(SEED, &Scan::frames(v.clone()), None, generation(2)),
+            &format!("g1.{seq} was acknowledged for record"),
+        );
     }
 
     #[test]
@@ -436,7 +632,7 @@ mod witness_tests {
         let w = acked_g1(10);
         let mut v = frames(1..=10);
         v[3].payload.push(0);
-        rejects(w.check(SEED, &v, None, generation(2)), "holds different bytes");
+        rejects(w.check(SEED, &Scan::frames(v.clone()), None, generation(2)), "holds different bytes");
     }
 
     #[test]
@@ -444,10 +640,10 @@ mod witness_tests {
         let w = acked_g1(3);
         let mut v = frames(1..=3);
         v.push(gen_start(1));
-        rejects(w.check(SEED, &v, None, generation(1)), "is not higher than generation 1");
+        rejects(w.check(SEED, &Scan::frames(v.clone()), None, generation(1)), "is not higher than generation 1");
         // A durable position from generation 2 also counts as seen.
         let w = acked_g1(3);
-        rejects(w.check(SEED, &frames(1..=3), Some(pos(2, 3)), generation(2)), "is not higher than generation 2");
+        rejects(w.check(SEED, &sf(1..=3), Some(pos(2, 3)), generation(2)), "is not higher than generation 2");
     }
 
     #[test]
@@ -455,7 +651,7 @@ mod witness_tests {
         let w = acked_g1(3);
         let mut v = frames(1..=3);
         v.push(gen_start(3));
-        rejects(w.check(SEED, &v, None, generation(2)), "above the new generation 2");
+        rejects(w.check(SEED, &Scan::frames(v.clone()), None, generation(2)), "above the new generation 2");
     }
 
     #[test]
@@ -463,7 +659,10 @@ mod witness_tests {
         let w = acked_g1(3);
         let mut v = frames(1..=3);
         v.pop();
-        rejects(w.check(SEED, &v, None, generation(2)), "no GenerationStart frame for the new generation 2");
+        rejects(
+            w.check(SEED, &Scan::frames(v.clone()), None, generation(2)),
+            "no GenerationStart frame for the new generation 2",
+        );
     }
 
     #[test]
@@ -472,15 +671,15 @@ mod witness_tests {
         w.inflight(5);
         w.inflight(6);
         // Absent.
-        w.check(SEED, &frames(1..=5), Some(pos(1, 5)), generation(2)).unwrap();
+        w.check(SEED, &sf(1..=5), Some(pos(1, 5)), generation(2)).unwrap();
         // One present.
-        w.check(SEED, &frames(1..=6), Some(pos(1, 5)), generation(2)).unwrap();
+        w.check(SEED, &sf(1..=6), Some(pos(1, 5)), generation(2)).unwrap();
         // Both present, in either order.
-        w.check(SEED, &frames(1..=7), Some(pos(1, 5)), generation(2)).unwrap();
+        w.check(SEED, &sf(1..=7), Some(pos(1, 5)), generation(2)).unwrap();
         let mut v = frames(1..=5);
         v.insert(6, rec(1, 6, record(SEED, 6)));
         v.insert(7, rec(1, 7, record(SEED, 5)));
-        w.check(SEED, &v, Some(pos(1, 5)), generation(2)).unwrap();
+        w.check(SEED, &Scan::frames(v.clone()), Some(pos(1, 5)), generation(2)).unwrap();
     }
 
     #[test]
@@ -489,7 +688,10 @@ mod witness_tests {
         w.inflight(5);
         let mut v = frames(1..=5);
         v.insert(6, rec(1, 6, b"a stranger".to_vec()));
-        rejects(w.check(SEED, &v, None, generation(2)), "g1.6 holds a record that was neither acknowledged");
+        rejects(
+            w.check(SEED, &Scan::frames(v.clone()), None, generation(2)),
+            "g1.6 holds a record that was neither acknowledged",
+        );
     }
 
     #[test]
@@ -498,7 +700,10 @@ mod witness_tests {
         w.inflight(5);
         let mut v = frames(1..=6);
         v.insert(7, rec(1, 7, record(SEED, 5)));
-        rejects(w.check(SEED, &v, None, generation(2)), "g1.7 holds a record that was neither acknowledged");
+        rejects(
+            w.check(SEED, &Scan::frames(v.clone()), None, generation(2)),
+            "g1.7 holds a record that was neither acknowledged",
+        );
     }
 
     #[test]
@@ -506,14 +711,17 @@ mod witness_tests {
         let w = acked_g1(5);
         let mut v = frames(1..=5);
         v.insert(6, rec(1, 5, record(SEED, 4)));
-        rejects(w.check(SEED, &v, None, generation(2)), "positions are not increasing: g1.5 follows g1.5");
+        rejects(
+            w.check(SEED, &Scan::frames(v.clone()), None, generation(2)),
+            "positions are not increasing: g1.5 follows g1.5",
+        );
     }
 
     #[test]
     fn rejects_a_position_acknowledged_twice() {
         let mut w = acked_g1(5);
         w.acked(pos(1, 3), 9);
-        rejects(w.check(SEED, &frames(1..=5), None, generation(2)), "g1.3 was acknowledged for record 2 and again");
+        rejects(w.check(SEED, &sf(1..=5), None, generation(2)), "g1.3 was acknowledged for record 2 and again");
     }
 
     #[test]
@@ -522,8 +730,8 @@ mod witness_tests {
         let mut w = acked_g1(10);
         w.inflight(10);
         let after1 = frames(1..=8);
-        w.check(SEED, &after1, None, generation(2)).unwrap();
-        w.settle(SEED, &after1);
+        w.check(SEED, &Scan::frames(after1.clone()), None, generation(2)).unwrap();
+        w.settle(SEED, &Scan::frames(after1.clone()));
         assert_eq!(w.max_acked(), Some(pos(1, 8)));
 
         // Generation 2 continues at seq 9; record 23 is in flight and survives at g2.12.
@@ -536,20 +744,26 @@ mod witness_tests {
             after2.push(rec(2, seq, record(SEED, i)));
         }
         after2.push(gen_start(3));
-        w.check(SEED, &after2, None, generation(3)).unwrap();
+        w.check(SEED, &Scan::frames(after2.clone()), None, generation(3)).unwrap();
 
         // Records that survived the first reopen are certified now: losing one later is a failure.
         let mut lost_old = after2.clone();
         lost_old.retain(|f| !(f.generation == 1 && f.seq == 8));
-        rejects(w.check(SEED, &lost_old, None, generation(3)), "g1.8 (record 7) is missing but was certified");
+        rejects(
+            w.check(SEED, &Scan::frames(lost_old.clone()), None, generation(3)),
+            "g1.8 (record 7) is missing but was certified",
+        );
 
         // After settling, the in-flight survivor is acknowledged at its position.
-        w.settle(SEED, &after2);
+        w.settle(SEED, &Scan::frames(after2.clone()));
         assert_eq!(w.max_acked(), Some(pos(2, 12)));
         let mut changed = after2.clone();
         let f = changed.iter_mut().find(|f| f.generation == 2 && f.seq == 12).unwrap();
         f.payload = record(SEED, 99);
-        rejects(w.check(SEED, &changed, None, generation(3)), "g2.12 was acknowledged for record 23");
+        rejects(
+            w.check(SEED, &Scan::frames(changed.clone()), None, generation(3)),
+            "g2.12 was acknowledged for record 23",
+        );
     }
 
     #[test]
@@ -560,30 +774,51 @@ mod witness_tests {
     }
 }
 
-/// Reads every record back through `Journal::read` from `Beginning` and compares it with the `Record` frames of a
-/// scan of the same journal (`after`): the same positions, in order, with the same bytes (plan gate 5, unit 0).
-pub fn read_back(journal: &Journal, after: &[ScannedFrame]) -> Result<(), String> {
-    let expected: Vec<(Position, &[u8])> =
-        after.iter().filter(|f| f.kind == ScannedKind::Record).map(|f| (frame_pos(f), f.payload.as_slice())).collect();
+/// Reads every record back through `Journal::read` from `Beginning` and compares it with a scan of the same journal
+/// (`after`): the same positions, in order, with the same bytes and class (plan gate 5, units 0 and B). The only
+/// gaps are reapable records that are expired at `now` (journal time, which in the drivers is the test clock or far
+/// from any expiry) or whose segment is reaped; those must be gaps.
+pub fn read_back(journal: &Journal, after: &Scan, now: i64) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let reaped_through = after.reaped_through();
+    let mut expected: Vec<(Position, Class, &[u8])> = Vec::new();
+    for f in after.frames.iter().filter(|f| has_seq(f.kind)) {
+        let p = frame_pos(f);
+        if f.kind == ScannedKind::Record {
+            expected.push((p, Class::Durable, &f.payload));
+            continue;
+        }
+        let r = ref_fields(f);
+        if r.expiry <= now || r.reap_id <= reaped_through {
+            continue;
+        }
+        match after.body(f) {
+            Some(body) => expected.push((p, Class::Reapable, body)),
+            None => problems.push(format!("{p} is a live ReapRef without its body in reap segment {}", r.reap_id)),
+        }
+    }
     let limits = Limits { max_records: 97, max_bytes: 3 * MIB };
     let mut got = Vec::new();
     let mut start = Start::Beginning;
     loop {
         let batch = journal.read(start, limits).map_err(|e| format!("read back from {start:?}: {e}"))?;
-        if batch.records.is_empty() {
+        // A batch of skipped records is empty but moves `next`; the end is an empty batch that does not.
+        if batch.records.is_empty() && batch.next == start {
             break;
         }
         start = batch.next;
         got.extend(batch.records);
     }
-    let mut problems = Vec::new();
     if got.len() != expected.len() {
         problems.push(format!("read back {} records, the scan found {}", got.len(), expected.len()));
     }
-    for (r, (p, bytes)) in got.iter().zip(&expected) {
+    for (r, (p, class, bytes)) in got.iter().zip(&expected) {
         if r.position != *p {
             problems.push(format!("read back {} where the scan has {p}", r.position));
             break;
+        }
+        if r.class != *class {
+            problems.push(format!("{p} reads back as {:?}, the scan has {class:?}", r.class));
         }
         if r.bytes != *bytes {
             problems.push(format!("{p} reads back different bytes from offset {}", first_difference(&r.bytes, bytes)));

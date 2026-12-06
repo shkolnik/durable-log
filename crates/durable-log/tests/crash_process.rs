@@ -5,6 +5,9 @@
 //! <i>` per append and `BARRIER <position>` after every 50th append's barrier. The parent kills the child through
 //! its exact `Child` handle (or the child aborts at a failure point), then reopens the journal and checks the witness.
 //! A process crash keeps the page cache, so every acknowledged record must survive.
+//!
+//! `DLOG_REAPABLE=1` (plan gate 5, unit B): about one record in three is reapable. The TTL is an hour, so on the real
+//! clock nothing expires during a run and every reapable record must read back.
 
 mod support;
 
@@ -14,13 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use durable_log::testing::scan_main;
-use durable_log::{Class, FailPoints, Journal, Options, Position, TestEnv};
+use durable_log::{FailPoints, Journal, Options, Position, TestEnv};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use support::{KIB, MIB, Witness, read_back, record};
+use support::{KIB, MIB, Scan, Witness, class_of, read_back, reapable_mode, record};
 
 /// Hang guard only: turns a hang into a failure. Never a timing assertion.
 const HANG: Duration = Duration::from_secs(60);
@@ -33,12 +35,17 @@ const FAILPOINT_VAR: &str = "DLOG_FAILPOINT";
 /// SIGABRT on Linux.
 const SIGABRT: i32 = 6;
 
-/// 1 MiB segments so the child rolls over.
+/// 1 MiB segments so the child rolls over. With `DLOG_REAPABLE=1`, an hour's TTL and 256 KiB reap segments (a 300
+/// KiB record gets a dedicated one).
 fn options() -> Options {
     let mut o = Options::default();
     o.segment_size = MIB as u64;
     o.max_record = 512 * KIB;
     o.queue_bytes = 4 * MIB;
+    if reapable_mode() {
+        o.reap_ttl = Some(Duration::from_secs(3600));
+        o.reap_segment_size = 256 * KIB as u64;
+    }
     o
 }
 
@@ -56,7 +63,7 @@ fn crash_child_entry() {
     let mut out = std::io::stdout().lock();
     rt.block_on(async {
         for i in 0..CHILD_MAX_RECORDS {
-            let p = journal.append(record(seed, i), Class::Durable).await.expect("child append");
+            let p = journal.append(record(seed, i), class_of(seed, i)).await.expect("child append");
             // The parent closed the pipe: stop.
             if writeln!(out, "ACK {p} {i}").and_then(|()| out.flush()).is_err() {
                 return;
@@ -177,14 +184,21 @@ fn verify(seed: u64, what: &str, dir: &Path, w: &Witness, status: ExitStatus, st
         || format!("seed {seed} ({what}), child {status}, {} acked, {} barriers", w.acked_count(), w.barrier_count());
     let real = TestEnv::real(FailPoints::new());
     let all_acked = w.max_acked();
-    let before = scan_main(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan before reopen: {e}", ctx()));
+    let before = Scan::of(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan before reopen: {e}", ctx()));
     if let Err(msg) = w.check_survivors(seed, &before, all_acked) {
         panic!("{}: before reopen: {msg}\nchild stderr:\n{stderr}", ctx());
     }
+    // The child inherits `DLOG_REAPABLE`; make sure it took effect.
+    let refs = before.frames.iter().filter(|f| f.kind == durable_log::testing::ScannedKind::ReapRef).count();
+    if reapable_mode() && w.acked_count() >= 20 && refs == 0 {
+        panic!("{}: DLOG_REAPABLE=1 but the child wrote no ReapRef", ctx());
+    }
     let journal = Journal::open(dir, options()).unwrap_or_else(|e| panic!("{}: reopen failed: {e}", ctx()));
     let generation = journal.info().generation;
-    let after = scan_main(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", ctx()));
-    let checked = w.check(seed, &after, all_acked, generation).and_then(|()| read_back(&journal, &after));
+    let after = Scan::of(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", ctx()));
+    // An hour's TTL: no record expires near this time.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
+    let checked = w.check(seed, &after, all_acked, generation).and_then(|()| read_back(&journal, &after, now));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") })
         .unwrap_or_else(|e| panic!("{}: close after reopen: {e}", ctx()));

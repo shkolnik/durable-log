@@ -33,7 +33,9 @@ pub struct SegmentReport {
     /// `"main"` or `"reap"`.
     pub kind: &'static str,
     pub id: u64,
-    /// `"activated"`, `"beyond-prefix"` (activated, after the end of the valid prefix), `"spare"` or `"damaged"`.
+    /// `"activated"`, `"beyond-prefix"` (activated, after the end of the valid prefix), `"spare"` or `"damaged"`;
+    /// for a reap segment also `"reaped"` (a `Reaped` frame covers it; the next open deletes it). Reap problems
+    /// (a `ReapRef` without its body, a damaged header) are in `problems`.
     pub state: &'static str,
     /// Valid frames (main: in the valid prefix; reap: from the start of the segment).
     pub frames: u64,
@@ -77,7 +79,7 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
             last: s.last,
         })
         .collect();
-    segments.extend(reap_segments(env, dir, rec.salt)?);
+    segments.extend(reap_segments(env, dir, rec.salt, rec.certified.reaped_through)?);
     let certified = (rec.certified.certified_generation > 0)
         .then(|| Position::new(Generation::new(rec.certified.certified_generation), rec.certified.certified_seq));
     Ok(InspectReport {
@@ -89,9 +91,9 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
     })
 }
 
-/// Reap segments: header state and the valid body frames from the start. Their checks against `ReapRef`s come with
-/// gate 5.
-fn reap_segments(env: &Env, dir: &Path, salt: u64) -> Result<Vec<SegmentReport>> {
+/// Reap segments: header state and the valid body frames from the start. Recovery checks them against the
+/// `ReapRef`s and reports what fails.
+fn reap_segments(env: &Env, dir: &Path, salt: u64, reaped_through: u64) -> Result<Vec<SegmentReport>> {
     let storage = &*env.storage;
     let reap_dir = dir.join(REAP_DIR);
     let io = |path: &Path| {
@@ -127,6 +129,9 @@ fn reap_segments(env: &Env, dir: &Path, salt: u64) -> Result<Vec<SegmentReport>>
             {
                 report.state = if h.activation.is_some() { "activated" } else { "spare" };
             }
+        }
+        if id <= reaped_through {
+            report.state = "reaped";
         }
         let mut off = HEADER_LEN;
         while off + FRAME_HEAD as u64 <= size {

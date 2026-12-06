@@ -1141,7 +1141,7 @@ Behavior: spec 8.4 (`Reaped` raises `reaped_through`), 8.5 (`ReapRef` checks aft
 with `expires-at` required; strict at or below certified, prefix end above), 8.7 (reap headers and bodies in the
 rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, no resume).
 
-- [ ] **Tests first:** `idle_reap_then_kill_reopens` (reaper writes `Reaped` while idle, unlinks, kill: reopen
+- [x] **Tests first:** `idle_reap_then_kill_reopens` (reaper writes `Reaped` while idle, unlinks, kill: reopen
   succeeds and the reaped records read as gaps); `reapref_without_body_above_certified_ends_prefix`;
   `reapref_without_body_below_certified_is_corrupt`; `reap_header_torn_to_spare_is_deleted` (power loss keeps a
   body sector but not the activation header: above certified, the prefix ends before that `ReapRef`, and 8.8
@@ -1149,7 +1149,11 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
   `reaped_through_survives_long_idle_history`; `reap_ids_never_reused`; `reap_segment_not_resumed`;
   RF4 `reopen_with_new_ttl_keeps_old_expires_at`; the G3 crash drivers gain reapable appends (`DLOG_REAPABLE=1`) and
   allow gaps only for reaped records.
-- [ ] FAIL, implement, PASS. Commit `Reap rules in recovery`.
+- [x] FAIL, implement, PASS. Commit `Reap rules in recovery`.
+- As built (spec 19, gate 5 unit B): extra tests `reap_temp_file_deleted_and_id_not_reused`,
+  `bad_reap_header_is_corrupt` (foreign salt, damaged header named by a walked ref, damaged header of an old segment)
+  and `recovery_syncs_reap_bodies`. A torn reap header above every named id is deleted; any other is `Corrupt`. The
+  crash drivers under `DLOG_REAPABLE=1` print how many `ReapRef`s were live, expired and reaped after each reopen.
 
 ### Unit C (after B): reads at gaps
 
@@ -1174,6 +1178,16 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 | Never-activated ids block `Reaped` | `idle_spare_does_not_block_reaping` |
 | Expiry uses the system clock directly | `clock_back_never_resurrects` |
 | No clock reading while the clock is behind | `clock_back_then_idle_then_kill_never_resurrects` |
+| Recovery keeps covered reap files (unit B) | `resurrected_reaped_file_is_deleted` |
+| Recovery keeps spare reap files (unit B) | `reap_header_torn_to_spare_is_deleted` |
+| Recovery keeps a torn reap header (unit B) | `reap_header_torn_to_spare_is_deleted` |
+| No `ReapRef` check at or below certified (unit B) | `reapref_without_body_below_certified_is_corrupt` |
+| No prefix end at a failed `ReapRef` above certified (unit B) | `reapref_without_body_above_certified_ends_prefix` |
+| Recovery sync skips reap bodies (unit B) | `recovery_syncs_reap_bodies`, `kill_then_power_loss_witness` (reapable) |
+| Next reap id ignores files on disk (unit B) | `reap_ids_never_reused`, `reap_temp_file_deleted_and_id_not_reused` |
+| Foreign-salt reap header deleted as torn (unit B) | `bad_reap_header_is_corrupt` |
+| Any damaged reap header deleted as torn (unit B) | `bad_reap_header_is_corrupt` |
+| Recovered `expires-at` map dropped at open (unit B) | `reopen_with_new_ttl_keeps_old_expires_at` |
 
 Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 

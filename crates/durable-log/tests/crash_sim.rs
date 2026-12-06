@@ -10,19 +10,26 @@
 //! numbers (the drawn numbers depend on a calibration run, so the override pins them). The writer, sync and
 //! preparer threads interleave their storage calls by timing, so call number n in a replay is not always the same
 //! call: a replay reproduces the workload and the crash call numbers, and usually, not always, the failure.
+//!
+//! `DLOG_REAPABLE=1` (plan gate 5, unit B): about one record in three is reapable, with a 30 s TTL, and the workload
+//! moves the test clock a few seconds after about one burst in four, so reap segments expire, are reaped and are
+//! cut by crashes too. The witness then allows gaps only for expired or reaped records.
 
 mod support;
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use durable_log::testing::{ScannedFrame, scan_main};
-use durable_log::{Class, Crash, FailAction, Journal, Options, Position, SimOp, SimStorage, TestEnv, inspect_with};
+use durable_log::testing::ScannedKind;
+use durable_log::{
+    Clock, Crash, FailAction, Journal, Options, Position, SimOp, SimStorage, TestClock, TestEnv, inspect_with,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use support::{KIB, MIB, Witness, read_back, record};
+use support::{HUGE, KIB, MIB, Scan, Witness, class_of, read_back, reapable_mode, record, ref_fields};
 
 /// Hang guard only: turns a hang into a failure. Never a timing assertion.
 const HANG: Duration = Duration::from_secs(60);
@@ -45,13 +52,20 @@ fn seeds(default: u64) -> std::ops::RangeInclusive<u64> {
     }
 }
 
-/// 1 MiB segments so a phase rolls over; a 256 KiB size trigger so syncs also start without a barrier.
+/// 1 MiB segments so a phase rolls over; a 256 KiB size trigger so syncs also start without a barrier. With
+/// `DLOG_REAPABLE=1`: a 30 s TTL (so a 10 s roll), 256 KiB reap segments (a 300 KiB record gets a dedicated one) and
+/// a reaper pass every second.
 fn options() -> Options {
     let mut o = Options::default();
     o.segment_size = MIB as u64;
     o.max_record = 512 * KIB;
     o.queue_bytes = 4 * MIB;
     o.sync_trigger_bytes = 256 * KIB as u64;
+    if reapable_mode() {
+        o.reap_ttl = Some(Duration::from_secs(30));
+        o.reap_segment_size = 256 * KIB as u64;
+        o.reap_interval = Duration::from_secs(1);
+    }
     o
 }
 
@@ -84,11 +98,13 @@ fn ops(sim: &SimStorage) -> u64 {
 }
 
 /// Seeded bursts of 1 to 4 concurrent appends of `record(seed, i)` for `i` in `first..first + RECORDS`, with a
-/// barrier after about one burst in six. Stops at the first error: the journal has failed or its storage died.
-/// Returns the next record index.
+/// barrier after about one burst in six. With `DLOG_REAPABLE=1`, records are appended in `class_of(seed, i)` and the
+/// clock moves 1 to 4 s after about one burst in four (no extra draws otherwise). Stops at the first error: the
+/// journal has failed or its storage died. Returns the next record index.
 fn workload(
     rt: &tokio::runtime::Runtime,
     journal: &Journal,
+    clock: &TestClock,
     w: &mut Witness,
     seed: u64,
     rng: &mut StdRng,
@@ -103,7 +119,7 @@ fn workload(
                 let tasks: Vec<_> = (i..i + burst)
                     .map(|k| {
                         let j = journal.clone();
-                        (k, tokio::spawn(async move { j.append(record(seed, k), Class::Durable).await }))
+                        (k, tokio::spawn(async move { j.append(record(seed, k), class_of(seed, k)).await }))
                     })
                     .collect();
                 i += burst;
@@ -132,6 +148,11 @@ fn workload(
                         Err(_) => return,
                     }
                 }
+                // Nothing is in flight here. `advance` returns once every thread it woke (sync, reaper, preparers)
+                // has parked again or exited.
+                if reapable_mode() && rng.random_ratio(1, 4) {
+                    clock.advance(Duration::from_secs(rng.random_range(1..=4)));
+                }
             }
         })
         .await
@@ -159,12 +180,12 @@ struct Calls {
 /// Counts the calls of one workload phase, kills, and counts the calls of the reopen. Writer batching makes the
 /// counts timing-dependent, so they only bound the draws; nothing asserts on their size.
 fn calibrate() -> Calls {
-    let (env, sim, _clock) = TestEnv::sim(0);
+    let (env, sim, clock) = TestEnv::sim(0);
     let journal = Journal::open_with(DIR, options(), &env).expect("open");
     let before = ops(&sim);
     let rt = rt();
     let mut w = Witness::new();
-    workload(&rt, &journal, &mut w, 0, &mut StdRng::seed_from_u64(0), 0);
+    workload(&rt, &journal, &clock, &mut w, 0, &mut StdRng::seed_from_u64(0), 0);
     let workload_calls = ops(&sim) - before;
     sim.kill();
     stop(journal, &env);
@@ -270,20 +291,66 @@ fn end_phase(
     (durable, sim.trace())
 }
 
-fn disk_frames(sim: &SimStorage) -> Vec<ScannedFrame> {
-    scan_main(&*sim.disk_snapshot(), dir()).expect("scan the disk")
+/// What the checked reopens saw of reapable records, printed per test under `DLOG_REAPABLE=1` (`--nocapture`), so a
+/// run shows that reaping, expiry and dedicated segments are exercised. Counts only; nothing asserts on them.
+/// Per test thread: `ReapRef`s in the scans that were live, expired with the body still there, reaped (segment
+/// covered), and those of 300 KiB bodies, which only fit a dedicated segment.
+#[derive(Default, Clone, Copy)]
+struct ReapTally {
+    live: u64,
+    expired: u64,
+    reaped: u64,
+    dedicated: u64,
 }
 
-/// One seed's simulated storage and crash draws.
+thread_local! {
+    static REAP_TALLY: Cell<ReapTally> = Cell::new(ReapTally::default());
+}
+
+impl ReapTally {
+    fn note(scan: &Scan, now: i64) {
+        let mut t = REAP_TALLY.get();
+        let through = scan.reaped_through();
+        for f in scan.frames.iter().filter(|f| f.kind == ScannedKind::ReapRef) {
+            let r = ref_fields(f);
+            match () {
+                _ if r.reap_id <= through => t.reaped += 1,
+                _ if r.expiry <= now => t.expired += 1,
+                _ => t.live += 1,
+            }
+            if r.len as usize == HUGE {
+                t.dedicated += 1;
+            }
+        }
+        REAP_TALLY.set(t);
+    }
+
+    fn print(test: &str) {
+        let t = REAP_TALLY.take();
+        if reapable_mode() {
+            println!(
+                "{test}: ReapRefs after reopen: {} live, {} expired, {} reaped; {} with a dedicated segment",
+                t.live, t.expired, t.reaped, t.dedicated
+            );
+        }
+    }
+}
+
+fn disk_scan(sim: &SimStorage) -> Scan {
+    Scan::of(&*sim.disk_snapshot(), dir()).expect("scan the disk")
+}
+
+/// One seed's simulated storage, clock and crash draws.
 struct Case {
     seed: u64,
     sim: Arc<SimStorage>,
+    clock: Arc<TestClock>,
     draws: Draws,
 }
 
 impl Case {
-    fn new(seed: u64, sim: &Arc<SimStorage>) -> Case {
-        Case { seed, sim: sim.clone(), draws: Draws::new() }
+    fn new(seed: u64, sim: &Arc<SimStorage>, clock: &Arc<TestClock>) -> Case {
+        Case { seed, sim: sim.clone(), clock: clock.clone(), draws: Draws::new() }
     }
 
     /// Panics with the seed, the replay variables and the tails of the storage trace: up to the crash
@@ -302,7 +369,8 @@ impl Case {
 
 /// Reopens after a crash and checks the witness against the disk. Everything recovery accepted, and the new
 /// `GenerationStart`, is synced before `open` returns, so the check reads the disk, not the cache. Returns the open
-/// journal and the frames.
+/// journal and the scan. The clock does not move here, so journal time is the test clock's (no reading is ever
+/// ahead of it) and `read_back` knows exactly which records are expired.
 fn reopen_and_check(
     case: &Case,
     what: &str,
@@ -310,17 +378,18 @@ fn reopen_and_check(
     w: &Witness,
     durable_before: Option<Position>,
     crash_trace: &[String],
-) -> (Journal, TestEnv, Vec<ScannedFrame>) {
+) -> (Journal, TestEnv, Scan) {
     let env = env.after_crash(&case.sim);
     let journal = match Journal::open_with(DIR, options(), &env) {
         Ok(j) => j,
         Err(e) => case.fail(what, crash_trace, &format!("reopen failed: {e}")),
     };
-    let after = disk_frames(&case.sim);
+    let after = disk_scan(&case.sim);
+    ReapTally::note(&after, case.clock.wall_nanos());
     if let Err(msg) = w.check(case.seed, &after, durable_before, journal.info().generation) {
         case.fail(what, crash_trace, &msg);
     }
-    if let Err(msg) = read_back(&journal, &after) {
+    if let Err(msg) = read_back(&journal, &after, case.clock.wall_nanos()) {
         case.fail(what, crash_trace, &msg);
     }
     (journal, env, after)
@@ -329,7 +398,7 @@ fn reopen_and_check(
 /// A process kill keeps the page cache, so before any reopen a plain scan of the cache must hold every acknowledged
 /// record. This checks the drivers and the write path without recovery.
 fn check_cache_after_kill(case: &Case, what: &str, w: &Witness, crash_trace: &[String]) {
-    let cache = scan_main(&*case.sim, dir()).expect("scan the cache");
+    let cache = Scan::of(&*case.sim, dir()).expect("scan the cache");
     if let Err(msg) = w.check_survivors(case.seed, &cache, w.max_acked()) {
         case.fail(what, crash_trace, &format!("before reopen: {msg}"));
     }
@@ -344,13 +413,13 @@ fn power_loss_witness() {
         let mut rng = StdRng::seed_from_u64(seed);
         let power_loss = rng.random_bool(0.5);
         let what = if power_loss { "power loss" } else { "kill" };
-        let (env, sim, _clock) = TestEnv::sim(seed);
-        let mut case = Case::new(seed, &sim);
+        let (env, sim, clock) = TestEnv::sim(seed);
+        let mut case = Case::new(seed, &sim, &clock);
         let journal = Journal::open_with(DIR, options(), &env).expect("open");
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
         sim.crash_at_op(n, then);
         let mut w = Witness::new();
-        workload(&rt, &journal, &mut w, seed, &mut rng, 0);
+        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         if !power_loss {
             check_cache_after_kill(&case, what, &w, &trace);
@@ -359,6 +428,7 @@ fn power_loss_witness() {
         stop(journal, &env);
     }
     tally.print("power_loss_witness", calls);
+    ReapTally::print("power_loss_witness");
 }
 
 #[test]
@@ -368,15 +438,15 @@ fn kill_then_power_loss_witness() {
     let mut tally = Tally::default();
     for seed in seeds(300) {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6b69_6c6c);
-        let (env, sim, _clock) = TestEnv::sim(seed);
-        let mut case = Case::new(seed, &sim);
+        let (env, sim, clock) = TestEnv::sim(seed);
+        let mut case = Case::new(seed, &sim, &clock);
         let journal = Journal::open_with(DIR, options(), &env).expect("open");
 
         // Phase 1: a kill, usually with a dirty tail.
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, false);
         sim.crash_at_op(n, then);
         let mut w = Witness::new();
-        let next = workload(&rt, &journal, &mut w, seed, &mut rng, 0);
+        let next = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         check_cache_after_kill(&case, "kill", &w, &trace);
         let (journal, env, after) = reopen_and_check(&case, "kill", &env, &w, durable, &trace);
@@ -385,12 +455,13 @@ fn kill_then_power_loss_witness() {
         // Phase 2: append and barrier on the recovered journal, then a power loss.
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, true);
         sim.crash_at_op(n, then);
-        workload(&rt, &journal, &mut w, seed, &mut rng, next);
+        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         let (journal, env, _) = reopen_and_check(&case, "kill, then power loss", &env, &w, durable, &trace);
         stop(journal, &env);
     }
     tally.print("kill_then_power_loss_witness", calls);
+    ReapTally::print("kill_then_power_loss_witness");
 }
 
 /// Opens that each reopen of `crash_during_reopen_witness` makes before the final, checked one.
@@ -410,13 +481,13 @@ fn crash_during_reopen_witness() {
     for seed in seeds(100) {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x7265);
         let power_loss = rng.random_bool(0.5);
-        let (env, sim, _clock) = TestEnv::sim(seed);
-        let mut case = Case::new(seed, &sim);
+        let (env, sim, clock) = TestEnv::sim(seed);
+        let mut case = Case::new(seed, &sim, &clock);
         let journal = Journal::open_with(DIR, options(), &env).expect("open");
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
         sim.crash_at_op(n, then);
         let mut w = Witness::new();
-        workload(&rt, &journal, &mut w, seed, &mut rng, 0);
+        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         let mut env = env;
         for round in 0..REOPENS {
@@ -464,6 +535,7 @@ fn crash_during_reopen_witness() {
         }
     }
     tally.print("crash_during_reopen_witness", calls);
+    ReapTally::print("crash_during_reopen_witness");
     println!("crash_during_reopen_witness: {crashed_opens} reopens crashed inside, {finished_opens} finished first");
 }
 
@@ -480,21 +552,33 @@ const FAILPOINTS: [&str; 9] = [
     "preparer.after_rename",
 ];
 
+/// With `DLOG_REAPABLE=1`, the reaper's failure points too (gate 5).
+const REAP_FAILPOINTS: [&str; 2] = ["reaper.after_marker", "reaper.before_dir_sync"];
+
+fn failpoints() -> Vec<&'static str> {
+    let mut v = FAILPOINTS.to_vec();
+    if reapable_mode() {
+        v.extend(REAP_FAILPOINTS);
+    }
+    v
+}
+
 #[test]
 fn failpoint_witness() {
     let rt = rt();
     for seed in seeds(300) {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6670);
-        let point = FAILPOINTS[(seed % FAILPOINTS.len() as u64) as usize];
+        let points = failpoints();
+        let point = points[(seed % points.len() as u64) as usize];
         let what = format!("failure point {point}");
-        let (env, sim, _clock) = TestEnv::sim(seed);
-        let case = Case::new(seed, &sim);
+        let (env, sim, clock) = TestEnv::sim(seed);
+        let case = Case::new(seed, &sim, &clock);
         let journal = Journal::open_with(DIR, options(), &env).expect("open");
         // Armed after open: the first spare's preparation is part of open.
         let after_hits = rng.random_range(0..4);
         env.failpoints.set(point, FailAction::Error(std::io::ErrorKind::Other), after_hits);
         let mut w = Witness::new();
-        workload(&rt, &journal, &mut w, seed, &mut rng, 0);
+        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
         // Close: success certifies everything acknowledged; a failure returns the cause. Either way the threads
         // stop; then a power loss.
         let handle = journal.clone();
@@ -510,4 +594,5 @@ fn failpoint_witness() {
         let (journal, env, _) = reopen_and_check(&case, &what, &env, &w, durable, &trace);
         stop(journal, &env);
     }
+    ReapTally::print("failpoint_witness");
 }
