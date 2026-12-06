@@ -386,9 +386,11 @@ before E's in the range to its end, so when E has crossed into a later segment a
 8. Reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker
    and the unlink, or the unlink was not durable), and those whose header was never activated (no accepted
    `ReapRef` can name one: 8.5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a stale
-   body is a secret to delete); fsync `reap/`. No reap segment is resumed: the writer activates a new one for the
-   next reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id
-   named by any walked ReapRef + 1)`.
+   body is a secret to delete), and those whose header does not parse with an id above every id a walked `ReapRef`
+   names (a torn activation; any other damaged or foreign header is `Corrupt`); fsync `reap/`. No reap segment is
+   resumed: the writer activates a new one for the next reapable append. The next reap id is `max(next_reap_id,
+   highest id on disk + 1, reaped_through + 1, highest id named by any walked ReapRef + 1)`, counted before any
+   deletion, `.tmp` files included.
 9. Start the new generation (section 5.5), then the threads: preparer, writer, sync, reaper. The reaper runs a pass
    at once (section 9).
 
@@ -770,3 +772,16 @@ At a segment boundary the walk now accepts a `GenerationStart` at least as high 
   reap disk-full flag, as a queued spare does.
 - `Batch.next` is `After` the last record the batch passed, returned or skipped, so a batch of skipped records still
   makes progress (10).
+
+**Gate 5 unit B (2026-12-06).** Settled while building the reap rules in recovery (8.5, 8.7, 8.8):
+- A failed `ReapRef` check above the certified position ends the prefix at that frame, and the walk runs again up to
+  there, so a `Reaped` frame after the cut does not raise `reaped_through`.
+- A reap header can tear at a crash like any write. A header that does not parse, with an id above every id a walked
+  `ReapRef` names, is a torn activation: step 8 deletes it. At or below such an id, or with another journal's salt,
+  it is `Corrupt`. Limit: bit rot in the header of an old reap segment whose `ReapRef`s lie before the walk start,
+  and whose id is above every walked one, cannot be told from a torn activation and is deleted.
+- The next reap id counts every reap file on disk, `.tmp` included, before step 8 deletes any, so no id is reused.
+- Step 7 rewrites and syncs the reap headers and bodies before the main segments.
+- The inspector reports a reap segment covered by `reaped_through` that still exists as state `reaped`, not as a
+  problem: a crash between the `Reaped` frame and the unlink leaves it legally.
+- Recovery does not check a `ReapRef`'s expiry against its segment's `expires-at`; the append path enforces it.

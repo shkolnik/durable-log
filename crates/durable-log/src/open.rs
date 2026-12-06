@@ -1,5 +1,6 @@
 //! Open: create a new journal (gate 2); recover an existing one (gate 3, spec 8).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -198,7 +199,8 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
         next_main_id: 1,
         base: CheckpointState { next_reap_id: 1, ..CheckpointState::default() },
         journal_clock,
-        reap_ref_next: 1,
+        reap_next_id: 1,
+        reap_activated: BTreeMap::new(),
     };
     start_generation(dir, options, env, lock_guard, start)
 }
@@ -222,7 +224,8 @@ fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn Loc
         next_main_id: rec.next_main_id,
         base: rec.certified,
         journal_clock: Arc::new(JournalClock::new(env.clock.clone(), rec.certified.clock_reading)),
-        reap_ref_next: rec.reap_refs.iter().map(|r| r.reap_id + 1).max().unwrap_or(1),
+        reap_next_id: rec.reap_next_id,
+        reap_activated: rec.reap_activated,
     };
     start_generation(dir, options, env, lock_guard, start)
 }
@@ -242,45 +245,24 @@ struct Start {
     /// `reaped_through` and `next_reap_id` carried into the new certified state.
     base: CheckpointState,
     journal_clock: Arc<JournalClock>,
-    /// One past the highest reap id a surviving uncertified `ReapRef` names (spec 8.8).
-    reap_ref_next: u64,
+    /// Recovery's part of the next reap id (spec 8.8): one past the highest id on disk or named by a `ReapRef` in
+    /// the valid prefix.
+    reap_next_id: u64,
+    /// The activated reap segments recovery kept, with their `expires-at`.
+    reap_activated: BTreeMap<u64, i64>,
 }
 
-/// The reap book at open (spec 8.8): `next_id` above every reap id the journal could have used, and the expiry of
-/// each activated segment not yet covered by `reaped_through`, from its header. Gate 5 unit B adds the recovery
-/// checks of reap segments; a header that does not parse here is left for the reaper to cover.
-fn load_reap_book(env: &Env, reap_dir: &Path, st: &Start) -> Result<ReapBook> {
-    let storage = &*env.storage;
+/// The reap book at open (spec 8.8): `next_id` above every reap id the journal could have used, `max(next_reap_id,
+/// highest id on disk + 1, reaped_through + 1, highest id named by a walked ReapRef + 1)`, and the activated
+/// segments recovery kept. No reap segment is resumed: the writer activates a new one for the next reapable append.
+fn reap_book(st: &Start) -> ReapBook {
     let reaped_through = st.base.reaped_through;
-    let mut book = ReapBook {
-        next_id: st.base.next_reap_id.max(reaped_through + 1).max(st.reap_ref_next).max(1),
+    ReapBook {
+        next_id: st.base.next_reap_id.max(reaped_through + 1).max(st.reap_next_id).max(1),
         reaped_through,
+        activated: st.reap_activated.clone(),
         ..ReapBook::default()
-    };
-    for name in storage.list(reap_dir).map_err(io_err(reap_dir))? {
-        let id = match parse_segment_name(&name) {
-            Some(SegName::Segment(id) | SegName::Temp(id)) => id,
-            None => continue,
-        };
-        book.next_id = book.next_id.max(id + 1);
-        if id <= reaped_through || !name.ends_with(".seg") {
-            continue;
-        }
-        let path = reap_dir.join(&name);
-        let file = storage.open(&path, OpenMode::Read).map_err(io_err(&path))?;
-        if file.len().map_err(io_err(&path))? < HEADER_LEN {
-            continue;
-        }
-        let mut b = [0u8; HEADER_LEN as usize];
-        file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
-        if let HeaderParse::Valid(h) = SegmentHeader::decode(&b)
-            && h.kind == SegmentKind::Reap
-            && let Some(a) = h.activation
-        {
-            book.activated.insert(id, a.expires_at);
-        }
     }
-    Ok(book)
 }
 
 /// Writes the generation's `GenerationStart` (in E's segment, or as the first frame of a newly activated spare),
@@ -297,7 +279,7 @@ fn start_generation(
     let salt = st.generations.salt;
     let fs_type = storage.fs_type(dir);
     let reap_dir = dir.join(REAP_DIR);
-    let reap_book = load_reap_book(&env, &reap_dir, &st)?;
+    let reap_book = reap_book(&st);
     let next_reap_id = reap_book.next_id;
     let shared = Shared::new(st.journal_clock.clone(), reap_book);
     let on_failure: Arc<dyn Fn(FailCause) + Send + Sync> = {
