@@ -282,8 +282,8 @@ Limits:
 
 | | Lines | The review's estimate | Ratio |
 |---|---|---|---|
-| Production (`src/` outside test modules) | 7,594 | 1,800-2,600 | 2.9-4.2x |
-| Test (test modules in `src/` plus `tests/`) | 9,960 (2,381 in `src/`, 7,579 in `tests/`) | 2,800-4,200 | 2.4-3.6x |
+| Production (`src/` outside test modules) | 7,597 | 1,800-2,600 | 2.9-4.2x |
+| Test (test modules in `src/` plus `tests/`) | 10,037 (2,381 in `src/`, 7,656 in `tests/`) | 2,800-4,200 | 2.4-3.6x |
 
 Why it is larger, honestly:
 
