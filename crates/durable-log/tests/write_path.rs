@@ -779,7 +779,13 @@ fn admission_waiters_fail_when_the_writer_dies() {
     }
     assert!(is_failed(&fx.block(first).unwrap()));
     drop(waiters);
-    assert!(matches!(fx.close(), Err(Error::Failed(c)) if c.what.contains("panicked")));
+    // Unwinding drops the batch's reply senders before the writer's own guard runs, so the first cause is either
+    // the panic or the caller seeing its reply channel lost (both are failure causes, spec 7).
+    let closed = fx.close();
+    assert!(
+        matches!(&closed, Err(Error::Failed(c)) if c.what.contains("panicked") || c.what.contains("reply channel")),
+        "{closed:?}"
+    );
 }
 
 /// Gate 2 review M4: with no spare and a full disk, the append that needs a new segment and every append already
@@ -839,5 +845,64 @@ fn wait_durable_accepts_a_position_its_observer_holds() {
     assert_eq!(fx.block(append).unwrap().unwrap(), p);
     fx.block(barrier).unwrap();
     assert!(fx.journal.durable() >= Some(p));
+    fx.close().unwrap();
+}
+
+/// Bytes a frame with this payload length takes: a 28-byte head, padded to 8 bytes.
+fn frame_bytes(payload: usize) -> u64 {
+    (28 + payload as u64).div_ceil(8) * 8
+}
+
+/// Review minors 2 and 3: data frames never use a segment's reserved tail, so with no spare ready a full segment
+/// still takes a `Checkpoint`. After the rollover, the old segment leaves the writer's bookkeeping once synced.
+#[test]
+fn full_segment_keeps_its_tail_for_a_checkpoint() {
+    // Room for one `Checkpoint` and one `Reaped` frame (spec 5.2).
+    const RESERVED_TAIL: u64 = 136;
+    let size = MIB as u64;
+    // Spare 2's fill holds, so the writer has no spare to roll to.
+    let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
+    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    let opening = fx.cache_frames();
+    let gen_start = opening.last().unwrap();
+    let mut rem = size - RESERVED_TAIL - (gen_start.offset + frame_bytes(gen_start.payload.len()));
+    // Fill segment 1 up to the reserved tail exactly.
+    for len in [300 * KIB, 300 * KIB] {
+        fx.append(vec![1; len]).unwrap();
+        rem -= frame_bytes(len);
+    }
+    let len = (rem - 28) as usize;
+    assert_eq!(frame_bytes(len), rem);
+    let last = fx.append(vec![2; len]).unwrap();
+    // Small appends now need the next segment: the first waits for the held spare. A writer that let data into the
+    // tail would take some of them there.
+    let mut waiting = None;
+    for i in 0..5u8 {
+        let j = fx.journal.clone();
+        let task = fx.rt.spawn(async move { j.append(vec![i], Class::Durable).await });
+        wait_for("the append to land or wait", || fx.journal.info().spare_waits == 1 || task.is_finished());
+        if !task.is_finished() {
+            waiting = Some(task);
+            break;
+        }
+    }
+    let waiting = waiting.expect("every small append was written into the reserved tail");
+    // The barrier's `Checkpoint` goes into the tail while the writer waits for the spare.
+    fx.block(fx.journal.wait_durable(last)).unwrap();
+    assert_eq!(fx.journal.info().skipped_checkpoints, 0, "no room was left for the Checkpoint");
+    let frames = fx.cache_frames();
+    let seg1: Vec<&ScannedFrame> = frames.iter().filter(|f| f.segment == 1).collect();
+    for f in seg1.iter().filter(|f| f.kind == ScannedKind::Record) {
+        assert!(f.offset + frame_bytes(f.payload.len()) <= size - RESERVED_TAIL, "a record uses the tail: {f:?}");
+    }
+    let tail = seg1.last().unwrap();
+    assert_eq!(certified(tail), (1, seq(last)));
+    assert_eq!(tail.offset, size - RESERVED_TAIL);
+    // The spare arrives; the waiting append rolls over to segment 2.
+    fx.env.failpoints.release("preparer.after_fill");
+    let next = fx.block(waiting).unwrap().unwrap();
+    assert_eq!(next, g1(seq(last) + 1));
+    fx.block(fx.journal.wait_durable(next)).unwrap();
+    assert_eq!(durable_log::testing::tracked_main_segments(&fx.journal), vec![(2, true)]);
     fx.close().unwrap();
 }
