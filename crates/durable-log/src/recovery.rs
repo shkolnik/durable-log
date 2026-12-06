@@ -184,7 +184,18 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     let mut ctx = Ctx { mode, problems: Vec::new() };
     // Step 2.
     let gen_path = dir.join(GENERATIONS);
-    let generations = Generations::load(storage, &gen_path)?;
+    let generations = match Generations::load(storage, &gen_path) {
+        Ok(g) => g,
+        // The inspector reports what it can: the segment headers give the salt, and the table is empty.
+        Err(e) if mode == Mode::Inspect => match salt_from_headers(env, &dir.join(MAIN_DIR))? {
+            Some(salt) => {
+                ctx.problems.push(format!("{} is unusable: {e}", gen_path.display()));
+                Generations { salt, entries: Vec::new(), torn_tail: false }
+            }
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
     if mode == Mode::Repair {
         generations.rewrite(storage, &gen_path)?;
     } else if generations.torn_tail {
@@ -337,6 +348,38 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         max_generation,
         segments,
     })
+}
+
+/// Inspect mode without a usable `generations` file: the salt of the lowest-id main segment whose header is valid
+/// (a header's CRC is salted with the salt it carries). `None` if there is no such segment.
+fn salt_from_headers(env: &Env, main_dir: &Path) -> Result<Option<u64>> {
+    let storage = &*env.storage;
+    if !storage.exists(main_dir).map_err(io_err(main_dir))? {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = storage
+        .list(main_dir)
+        .map_err(io_err(main_dir))?
+        .iter()
+        .filter_map(|name| match parse_segment_name(name) {
+            Some(SegName::Segment(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    for id in ids {
+        let path = main_dir.join(segment_name(id));
+        let file = storage.open(&path, OpenMode::Read).map_err(io_err(&path))?;
+        if file.len().map_err(io_err(&path))? < HEADER_LEN {
+            continue;
+        }
+        let mut b = [0u8; HEADER_LEN as usize];
+        file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
+        if let HeaderParse::Valid(h) = SegmentHeader::decode(&b) {
+            return Ok(Some(h.salt));
+        }
+    }
+    Ok(None)
 }
 
 /// Step 3: lists `main/` and reads every header. A foreign salt is `Corrupt` and an unknown version
@@ -633,6 +676,10 @@ fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Pos
                 continue;
             }
             scan.max_gen = scan.max_gen.max(generation);
+            // Only a `Checkpoint` or `GenerationStart` can show lost certified records, so other kinds are skipped.
+            // An unknown kind (or size) is skipped too, not `UnsupportedFormat`: a newer writer's frame that
+            // continued the prefix would have stopped the walk at E, and the walk reports it there. One found after
+            // E lies in the lost tail, which step 6 zeroes; refusing to open over it would refuse a legal crash state.
             let state = match decode_payload(kind, payload) {
                 Some(Payload::Checkpoint(s)) => s,
                 Some(Payload::GenerationStart(g)) if kind == FrameKind::GenerationStart as u8 => g.state,

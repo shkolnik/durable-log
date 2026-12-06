@@ -6,7 +6,7 @@ use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::format::frame::{FRAME_HEAD, HeadParse, check_frame, frame_len, parse_head};
 use crate::format::header::{HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
-use crate::format::names::{GENERATIONS, REAP_DIR, SegName, parse_segment_name};
+use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, SegName, parse_segment_name};
 use crate::position::{Generation, Position};
 use crate::recovery::{Mode, recover};
 use crate::storage::OpenMode;
@@ -58,8 +58,9 @@ pub fn inspect_with(dir: impl AsRef<Path>, env: &crate::env::TestEnv) -> Result<
 
 fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
     let storage = &*env.storage;
-    let gen_path = dir.join(GENERATIONS);
-    if !storage.exists(&gen_path).map_err(|source| Error::Io { path: gen_path.clone(), source })? {
+    let exists = |path: &Path| storage.exists(path).map_err(|source| Error::Io { path: path.to_path_buf(), source });
+    // Without `generations` but with segments, recovery reports what the segments hold (salt from their headers).
+    if !exists(&dir.join(GENERATIONS))? && !exists(&dir.join(MAIN_DIR))? {
         return Err(Error::UnsupportedFormat { path: dir.to_path_buf(), detail: "no generations file".into() });
     }
     let rec = recover(env, dir, Mode::Inspect)?;

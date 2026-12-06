@@ -563,7 +563,8 @@ lines); `serde` optional. File locking, positional I/O and `fdatasync` come from
 
 `inspect(dir)` takes no lock, opens files read-only, and reports per segment: header, frames, certified position,
 generations, reap references, leftover frames and every problem with segment, byte offset and position. It never
-prints payload bytes and never writes. It is used by tests and shipped as an example binary (`examples/inspect.rs`).
+prints payload bytes and never writes. If the `generations` file is damaged or missing, it reports that, takes the
+salt from the segment headers and reports the rest (open refuses such a journal). It is used by tests and shipped as an example binary (`examples/inspect.rs`).
 
 ## 15. Open questions for the owner
 

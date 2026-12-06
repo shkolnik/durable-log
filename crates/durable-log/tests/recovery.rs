@@ -956,6 +956,40 @@ fn inspect_never_writes() {
     fx.close().unwrap();
 }
 
+/// With the `generations` file damaged or missing, open refuses the journal but the inspector still reports what
+/// the segments hold (salt from the segment headers), with the table problem first.
+#[test]
+fn inspect_reports_without_a_usable_generations_file() {
+    let mut fx = create(31, small_segments());
+    for i in 0..5 {
+        fx.append(big(i));
+    }
+    // The sixth rolls over into segment 2.
+    let last = fx.append_durable(big(5));
+    fx.close().unwrap();
+    let gen_path = dir().join("generations");
+    // A damaged header (the salt field), then no file at all.
+    fx.sim.flip_bit(&gen_path, 20, 0);
+    assert_corrupt(fx.reopen(small_segments()));
+    fx.wait_threads();
+    let damaged = inspect_with(DIR, &fx.env).unwrap();
+    fx.sim.remove_file(&gen_path).unwrap();
+    assert_corrupt(fx.reopen(small_segments()));
+    fx.wait_threads();
+    let missing = inspect_with(DIR, &fx.env).unwrap();
+    for (what, report) in [("damaged", damaged), ("missing", missing)] {
+        assert!(report.problems[0].contains("generations"), "{what}: {:?}", report.problems);
+        assert!(report.generations.is_empty(), "{what}");
+        assert_eq!(report.last, Some(last), "{what}");
+        assert_eq!(report.certified, Some(last), "{what}");
+        assert!(report.segments.iter().any(|s| s.kind == "main" && s.id == 2 && s.frames > 0), "{what}");
+    }
+    // A directory with neither `generations` nor segments is still not a journal.
+    let (env, sim, _clock) = TestEnv::sim(32);
+    sim.create_dir(dir()).unwrap();
+    assert!(matches!(inspect_with(DIR, &env), Err(Error::UnsupportedFormat { .. })));
+}
+
 #[test]
 fn real_storage_reopen_and_inspect() {
     let tmp = tempfile::tempdir().unwrap();
