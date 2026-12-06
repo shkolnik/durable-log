@@ -537,7 +537,10 @@ impl Walk {
                     generation == g.generation
                         && g.first_seq == next_seq
                         && higher
-                        && need_gs.is_none_or(|want| want == g.generation)
+                        // At least the generation in this segment's header, not exactly it: an open can crash
+                        // after activating a new spare for generation G but before its `GenerationStart` reaches
+                        // disk; the next open resumes that segment and writes G + 1 there.
+                        && need_gs.is_none_or(|want| want <= g.generation)
                 }
                 _ if need_gs.is_some() => false,
                 Payload::Record(_) | Payload::ReapRef(_) => generation == self.cur_gen && seq == next_seq,

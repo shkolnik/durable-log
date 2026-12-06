@@ -345,7 +345,8 @@ syncs up to one segment (32 MiB by default; less the further E lies into its seg
 4. Walk frames forward from the start of the segment holding that certified position, through the later activated
    segments. Frame lengths are bounded by the bytes left in the segment, not by the current `max_record` (the option
    may have shrunk since). A frame continues the valid prefix only if its CRC is valid, its generation equals the
-   current one (a `GenerationStart` raises it, and must be strictly higher), and, for `Record` and `ReapRef`, its seq
+   current one (a `GenerationStart` raises it, and must be strictly higher; one that opens a segment must also be at
+   least the generation in that segment's header), and, for `Record` and `ReapRef`, its seq
    is the previous seq + 1. Frames without a seq (`Checkpoint`, `Reaped`, `GenerationStart`) carry seq 0 and do not
    take part in the seq rule. Every `Checkpoint` and `GenerationStart` met raises the certified position,
    `next_reap_id` and the clock reading; every `Checkpoint`, `GenerationStart` and `Reaped` raises `reaped_through`.
@@ -730,3 +731,8 @@ trigger, final pass) certifies; a kick after an internal frame only syncs (5.4, 
 zeros failed, the next open read zeros in the cache, skipped them, and certified a new generation on top of a stale
 tail still on disk; a power loss then made the journal refuse to open. Step 6 now writes zeros over the rest of E's
 segment on every open, at a cost of up to one segment write per open (8, 8.6).
+
+**Gate 3 review M2 (2026-12-06).** An open can crash after a new spare's activation (generation G) reaches disk but
+before its `GenerationStart` does; the next open resumes that segment and writes `GenerationStart` G + 1 there. A
+walk entering that segment from its predecessor wanted exactly G and stopped, so the inspector reported `Corrupt`.
+At a segment boundary the walk now accepts a `GenerationStart` at least as high as the header's generation (8.4).

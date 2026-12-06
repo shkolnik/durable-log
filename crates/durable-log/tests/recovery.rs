@@ -906,3 +906,45 @@ fn failed_tail_zeroing_sync_then_power_loss_opens() {
         fx.close().unwrap();
     }
 }
+
+/// Gate 3 review M2. E lies in the last bytes of segment 1, so `GenerationStart` goes to a new spare. Crash that
+/// reopen at each of its storage calls (kill or power loss), reopen again, use the journal and inspect it: the
+/// certified records survive and the inspector finds no problem. A crash can leave the spare's activation (with
+/// the lost generation) on disk without its `GenerationStart`; the next open writes a higher one there.
+#[test]
+fn generation_start_in_new_spare_crash_sweep() {
+    for power_loss in [false, true] {
+        let mut n = 1u64;
+        loop {
+            let mut fx = create(900, small_segments());
+            let a = fx.append(vec![1u8; 524_100]);
+            let b = fx.append_durable(vec![2u8; 524_000]);
+            fx.kill();
+            fx.sim.crash_at_op(n, if power_loss { Crash::PowerLoss(n) } else { Crash::Kill });
+            let r = fx.reopen(small_segments());
+            fx.sim.crash_at_op(u64::MAX, Crash::Kill);
+            if r.is_ok() {
+                // The reopen finished before call `n`: every call was covered.
+                fx.kill();
+                break;
+            }
+            let alive = fx.env.storage.exists(dir()).is_ok();
+            assert!(!alive, "op {n}: reopen failed without the crash: {:?}", r.err());
+            fx.journal = None;
+            fx.wait_threads();
+            let what = format!("power loss {power_loss}, crash at op {n}");
+            fx.reopen(small_segments()).unwrap_or_else(|e| panic!("{what}: second reopen: {e}"));
+            let records = fx.records();
+            assert!(records.contains_key(&a) && records.contains_key(&b), "{what}: certified records lost");
+            let c = fx.append_durable(record(900, n));
+            fx.close().unwrap();
+            let report = inspect_with(DIR, &fx.env).unwrap();
+            assert!(report.problems.is_empty(), "{what}: inspector problems: {:?}", report.problems);
+            fx.reopen(small_segments()).unwrap_or_else(|e| panic!("{what}: third reopen: {e}"));
+            assert!(fx.records().contains_key(&c), "{what}");
+            fx.close().unwrap();
+            n += 1;
+        }
+        assert!(n > 10, "power loss {power_loss}: the reopen finished after only {n} storage calls");
+    }
+}
