@@ -35,10 +35,12 @@ mod writer;
 pub mod testing;
 
 pub use error::{CorruptDetail, Error, FailCause, Result};
+pub use follow::Follower;
 pub use inspect::{InspectReport, SegmentReport, inspect};
 pub use journal::{Class, Info, Journal};
 pub use options::Options;
 pub use position::{Generation, Position};
+pub use read::{Batch, Limits, Record, Start};
 
 #[cfg(feature = "fault-injection")]
 #[doc(hidden)]
