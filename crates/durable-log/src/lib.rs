@@ -38,6 +38,7 @@ pub use error::{CorruptDetail, Error, FailCause, Result};
 pub use journal::{Class, Info, Journal};
 pub use options::Options;
 pub use position::{Generation, Position};
+pub use read::{Batch, Limits, Record, Start};
 
 #[cfg(feature = "fault-injection")]
 #[doc(hidden)]
