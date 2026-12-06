@@ -126,3 +126,9 @@ The review's estimate for the full design: 1,800-2,600 production and 2,800-4,20
    pattern with log systems. I would propose something like 10M as an initial setting." A sync starts early at
    10 MiB unsynced; appends never wait for it.
 6. Pre-filled segments write every byte twice. Decided 2026-12-05: "Yes it's ok".
+7. Power-loss and filesystem qualification. Decided 2026-12-05: "I'll install QEMU system for you. I think that path
+   makes sense. Let's keep the specs that run within a VM to a minimum, only the things that are really necessary to
+   test failure scenarios." Gate 6 runs them in a QEMU guest; everything else stays on the simulated disk.
+8. Followers after the last handle closes. Decided 2026-12-06: "On the open question I accept your recommendation."
+   A follower ends at once when every handle is gone, including `close` on the last one; records it had not read
+   stay on disk for a reader after reopen.
