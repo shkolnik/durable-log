@@ -20,20 +20,22 @@ pub(crate) struct ReaperOpts {
     pub reap_dir: PathBuf,
 }
 
-/// The reaper thread's body. A pass runs at once, then every `interval`, and on `reaper_kick`. Its idle wait is
-/// `Clock::sleep_until` on the kick only; the waits inside a pass (the writer's reply, the sync of the `Reaped`
-/// frame) are for work already under way (the idle-wait rule). It returns once the journal is no longer open.
+/// The reaper thread's body. A pass runs at once, then `interval` after the start of the previous one (at once if
+/// that pass ran longer), and on `reaper_kick`. Its idle wait is `Clock::sleep_until` on the kick only; the waits
+/// inside a pass (the writer's reply, the sync of the `Reaped` frame) are for work already under way (the idle-wait
+/// rule). It returns once the journal is no longer open.
 pub(crate) fn run_reaper(shared: Arc<Shared>, env: Env, opts: ReaperOpts, writer: WriterHandle, read: Arc<ReadState>) {
     let reaper = Reaper { shared, env, opts, writer, read };
     loop {
         if !matches!(*lock(&reaper.shared.lifecycle), Lifecycle::Open) {
             return;
         }
+        let clock = &reaper.env.clock;
+        let started = clock.now();
         if !reaper.pass() {
             return;
         }
-        let clock = &reaper.env.clock;
-        clock.sleep_until(clock.now() + reaper.opts.interval, &reaper.shared.reaper_kick);
+        clock.sleep_until(started + reaper.opts.interval, &reaper.shared.reaper_kick);
     }
 }
 
@@ -59,17 +61,17 @@ impl Reaper {
                 Step::Exit => return false,
             }
         }
-        // A clock running behind the journal's (spec 9): ask for a `Checkpoint` so the next open starts from a
-        // reading at least this high, while a segment is still waiting to expire.
-        if self.shared.journal_clock.behind() {
-            let waiting = {
-                let reap = lock_book(&self.shared.reap);
-                reap.activated.keys().any(|&id| id > reap.reaped_through)
-            };
-            if waiting {
-                self.shared.checkpoint_wanted.store(true, Ordering::SeqCst);
-                self.shared.sync_kick.kick();
-            }
+        // Spec 9: while an activated segment is not yet reaped, every pass asks for a `Checkpoint`, so a fresh clock
+        // reading reaches the log at least once per pass. After a crash, open starts journal time from the newest
+        // reading (plus `reap_interval` if the system clock is behind it), so an expired record stays hidden. With
+        // nothing left to reap, an idle journal writes nothing.
+        let waiting = {
+            let reap = lock_book(&self.shared.reap);
+            reap.activated.keys().any(|&id| id > reap.reaped_through)
+        };
+        if waiting {
+            self.shared.checkpoint_wanted.store(true, Ordering::SeqCst);
+            self.shared.sync_kick.kick();
         }
         true
     }
@@ -113,13 +115,15 @@ impl Reaper {
             if id > through {
                 continue;
             }
-            self.read.evict(SegmentKind::Reap, id);
             match storage.remove_file(&dir.join(&name)) {
                 Ok(()) => removed = true,
                 // A cancelled dedicated segment removes itself.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
+            // After the unlink: a reader that opened the file before it may have cached its handle since. Later
+            // readers see `reaped_through` (raised before this pass unlinks) and never cache one (spec 10).
+            self.read.evict(SegmentKind::Reap, id);
         }
         hit(&self.env.failpoints, "reaper.before_dir_sync")?;
         if removed {

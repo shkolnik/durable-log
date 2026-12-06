@@ -209,6 +209,7 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
 fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>) -> Result<Journal> {
     let storage = &*env.storage;
     let rec = recover(&env, dir, Mode::Repair)?;
+    let clock_start = start_reading(&env, &options, &rec);
     let mut generations = rec.generations;
     // Spec 5.5: higher than any generation in the table or on disk; the table entry is synced first.
     let generation = generations.entries.last().map_or(0, |e| e.generation).max(rec.max_generation) + 1;
@@ -223,11 +224,26 @@ fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn Loc
         resume: resume.map(|(id, size, end)| (id, size, end.end_offset)),
         next_main_id: rec.next_main_id,
         base: rec.certified,
-        journal_clock: Arc::new(JournalClock::new(env.clock.clone(), rec.certified.clock_reading)),
+        journal_clock: Arc::new(JournalClock::new(env.clock.clone(), clock_start)),
         reap_next_id: rec.reap_next_id,
         reap_activated: rec.reap_activated,
     };
     start_generation(dir, options, env, lock_guard, start)
+}
+
+/// Where journal time restarts (spec 9). `R` is the newest clock reading recovery found: in the valid prefix's
+/// `Checkpoint`, `GenerationStart` and `Reaped` frames, or as the activation time of a reap segment it kept. While
+/// a reap segment is unreaped, the reaper writes a reading at least once per pass, so the crash came at most about
+/// `reap_interval` after `R`. If the system clock is below `R` and a kept reap segment may hold an unexpired body,
+/// journal time starts at `R + reap_interval`: a record that expired before the crash then stays expired, and
+/// records may expire up to `reap_interval` early instead. Otherwise it starts at `max(system clock, R)`.
+fn start_reading(env: &Env, options: &Options, rec: &crate::recovery::Recovered) -> i64 {
+    let reading = rec.certified.clock_reading.max(rec.reap_clock);
+    if rec.reap_activated.is_empty() || env.clock.wall_nanos() >= reading {
+        return reading;
+    }
+    let interval = i64::try_from(options.reap_interval.as_nanos()).unwrap_or(i64::MAX);
+    reading.saturating_add(interval)
 }
 
 /// What a new generation starts from.

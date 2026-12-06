@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use durable_log::testing::{ScannedFrame, ScannedKind, all_synced, reap_bodies, scan_main};
+use durable_log::testing::{ScannedFrame, ScannedKind, all_synced, cached_reap_handles, reap_bodies, scan_main};
 use durable_log::{
     Class, Clock, Error, FailAction, Journal, Limits, Options, Position, Record, SimOp, SimStorage, Start, Storage,
     TestClock, TestEnv,
@@ -452,7 +452,10 @@ fn reaped_marker_synced_before_unlink() {
     wait_for("reap spare 2", || fx.reap_files() == vec![1, 2]);
     wait_for("everything synced", || all_synced(fx.j()));
     fx.seconds((TTL + ROLL).as_secs() - 1);
-    // Nothing is dirty, so the next main sync is the one for the `Reaped` frame.
+    // Each pass asked for a `Checkpoint` (a clock reading, spec 9); once it is synced and every thread is parked,
+    // nothing is dirty, so the next main sync is the one for the `Reaped` frame (the pass asks for its `Checkpoint`
+    // after the reap).
+    wait_for("the last pass's Checkpoint to be synced", || all_synced(fx.j()) && fx.clock.sleepers() == IDLE_SLEEPERS);
     fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
     fx.wait_sleepers(IDLE_SLEEPERS);
     let clock = fx.clock.clone();
@@ -468,11 +471,11 @@ fn reaped_marker_synced_before_unlink() {
     bounded(move || env.threads.wait_all_exited());
 }
 
-/// A reap id still in preparation is never covered by a `Reaped` frame, even when an expired segment above it asks
-/// the reaper to cover it (spec 9: the writer clamps `through`). Here spare 2 keeps its id across an ENOSPC retry
-/// while dedicated segment 3 is made, activated and expires.
+/// A standard spare id still in preparation is never covered by a `Reaped` frame, even when an expired segment above
+/// it asks the reaper to cover it (spec 9: the writer clamps `through`). Here spare 2 keeps its id across an ENOSPC
+/// retry while dedicated segment 3 is made, activated and expires.
 #[test]
-fn pending_dedicated_segment_not_reaped() {
+fn pending_spare_id_not_reaped() {
     let fx = open(6);
     // Spare 2's first create fails; its second fill (the first is dedicated segment 3's) holds.
     fx.sim.fail_next(SimOp::Create, "reap/", std::io::ErrorKind::StorageFull);
@@ -499,6 +502,92 @@ fn pending_dedicated_segment_not_reaped() {
     let active = reap_ref(frames.iter().find(|f| f.kind == ScannedKind::ReapRef && f.seq == seq_of(r)).unwrap()).0;
     assert!(active > 3, "body in reap segment {active}");
     assert_eq!(fx.positions(), vec![r]);
+    fx.close();
+}
+
+/// A dedicated segment's id is allocated when its large append starts, so a standard segment activated while that
+/// append is pending has a higher id (spec 9). Here the large append's future is polled once and then left alone:
+/// dedicated segment 2 is made but not activated. Segment 1 fills and the writer rolls to spare 3. Once 1 and 3
+/// expire, `Reaped` covers only 1: the writer clamps below pending id 2, so segment 3 waits, and its bound grows by
+/// the time the large append stays pending. The large append then completes and reads back, and segments 2 and 3
+/// go once 2 expires.
+#[test]
+fn pending_dedicated_segment_not_reaped() {
+    let fx = open(18);
+    let j = fx.j().clone();
+    let mut large = Box::pin(async move { j.append(bytes(9, LARGE), Class::Reapable).await });
+    // One poll sends the dedicated request.
+    fx.rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut large => panic!("the large append finished on its first poll"),
+            _ = std::future::ready(()) => {}
+        }
+    });
+    wait_for("dedicated segment 2", || fx.reap_files() == vec![1, 2]);
+    // Fill segment 1 so the next bodies roll to a new spare, above the dedicated id.
+    let small: Vec<Position> = (0..6).map(|i| fx.reap(bytes(i, 60 * KIB))).collect();
+    let frames = fx.cache_frames();
+    let id_of =
+        |p: Position| reap_ref(frames.iter().find(|f| f.kind == ScannedKind::ReapRef && f.seq == seq_of(p)).unwrap()).0;
+    assert_eq!((id_of(small[0]), id_of(small[5])), (1, 3));
+    fx.seconds((TTL + ROLL + INTERVAL).as_secs());
+    assert_eq!(fx.positions(), Vec::<Position>::new());
+    assert_eq!(max_reaped(&fx.cache_frames()), Some(1), "Reaped covers pending dedicated id 2");
+    assert_eq!(fx.reap_files(), vec![2, 3, 4], "segment 3 does not wait for pending id 2");
+    let p = fx.block(&mut large).expect("the large append");
+    let got = fx.read_all();
+    assert_eq!(got.iter().map(|r| r.position).collect::<Vec<_>>(), vec![p]);
+    assert!(got[0].bytes == bytes(9, LARGE));
+    let frames = fx.cache_frames();
+    assert_eq!(reap_ref(frames.iter().find(|f| f.kind == ScannedKind::ReapRef && f.seq == seq_of(p)).unwrap()).0, 2);
+    fx.seconds(TTL.as_secs() - 1);
+    assert!(fx.reap_files().contains(&3), "segment 3 went before segment 2 expired");
+    fx.seconds(1 + INTERVAL.as_secs());
+    assert!(max_reaped(&fx.cache_frames()) >= Some(3));
+    assert!(!fx.reap_files().contains(&2) && !fx.reap_files().contains(&3), "{:?}", fx.reap_files());
+    fx.close();
+}
+
+/// The reaper asks for a fresh clock reading on every pass only while an unreaped reap segment exists (spec 9).
+/// Once everything is reaped, an idle journal writes and syncs nothing.
+#[test]
+fn idle_journal_stops_checkpointing_after_reaping() {
+    let fx = open(19);
+    fx.reap_durable(bytes(1, 64));
+    let before = fx.cache_frames().len();
+    fx.seconds(5);
+    assert!(fx.cache_frames().len() >= before + 5, "no clock reading per pass while segment 1 is unreaped");
+    fx.seconds((TTL + ROLL + INTERVAL).as_secs());
+    assert!(!fx.reap_files().contains(&1));
+    wait_for("everything synced", || all_synced(fx.j()));
+    fx.wait_sleepers(IDLE_SLEEPERS);
+    let frames = fx.cache_frames().len();
+    let syncs = fx.sim.op_count(SimOp::SyncData);
+    fx.seconds(30);
+    assert_eq!(fx.cache_frames().len(), frames, "an idle journal with nothing to reap wrote frames");
+    assert_eq!(fx.sim.op_count(SimOp::SyncData), syncs, "an idle journal with nothing to reap synced");
+    fx.close();
+}
+
+/// A reader that opened a reap segment before the reaper unlinked it never leaves that handle in the cache (spec
+/// 10): the read holds between its open and the cache insert while the segment expires and is reaped.
+#[test]
+fn reader_never_caches_a_reaped_segment() {
+    let fx = open(20);
+    let r = fx.reap_durable(bytes(1, 64));
+    fx.seconds(TTL.as_secs() - 1);
+    fx.env.failpoints.set("read.before_cache_insert", FailAction::Hold, 0);
+    let j = fx.j().clone();
+    let reader = thread::spawn(move || j.read(Start::Beginning, ALL));
+    fx.env.failpoints.wait_until_held("read.before_cache_insert");
+    fx.seconds((ROLL + INTERVAL).as_secs() + 1);
+    assert!(!fx.reap_files().contains(&1), "segment 1 was not reaped");
+    fx.env.failpoints.release("read.before_cache_insert");
+    let batch = bounded(move || reader.join().unwrap()).expect("read");
+    // Its batch started before the expiry: the body was read through the handle opened before the unlink.
+    assert_eq!(batch.records.iter().map(|x| x.position).collect::<Vec<_>>(), vec![r]);
+    assert_eq!(cached_reap_handles(fx.j()), Vec::<u64>::new(), "a handle on unlinked segment 1 stays cached");
     fx.close();
 }
 
