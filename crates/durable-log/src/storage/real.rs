@@ -76,6 +76,7 @@ impl Storage for RealStorage {
 struct RealFile(File);
 
 impl StorageFile for RealFile {
+    #[cfg(any(test, feature = "fault-injection"))]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         self.0.read_at(buf, offset)
     }

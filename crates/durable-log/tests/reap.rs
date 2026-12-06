@@ -836,3 +836,81 @@ fn secret_bytes_gone_from_all_files_after_reap() {
     assert_eq!(holding(&*fx.sim), Vec::<PathBuf>::new());
     fx.close();
 }
+
+/// Internal frames served while the writer waits for a reap spare use main segment room the writer had already
+/// counted for the record (spec 6.2 step 1, 6.3). Here main segment 1 has room for exactly one `ReapRef` frame before
+/// its reserved tail, and the next reapable body needs reap spare 2, whose fill holds. Two `Checkpoint` frames land
+/// in segment 1 during the wait. The `ReapRef` must then go to a new main segment, and no segment file may grow past
+/// `segment_size` (that would be a size-changing write on the append path).
+#[test]
+fn internal_frames_during_reap_wait_do_not_overfill_main() {
+    const FRAME_HEAD: u64 = 28;
+    const RESERVED_TAIL: u64 = 136;
+    const REAP_REF_LEN: u64 = 28;
+    let frame_len = |payload: u64| (FRAME_HEAD + payload).next_multiple_of(8);
+    let size = options().segment_size;
+    let fx = open(31);
+    // Reap spare 1 is ready; the reap preparer's next fill (spare 2) holds.
+    fx.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+    // Four 60 KiB bodies fill most of reap segment 1; a fifth does not fit.
+    let bodies: Vec<Position> = (0..4).map(|i| fx.reap(bytes(i, 60 * KIB))).collect();
+    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    let frames = fx.cache_frames();
+    for p in &bodies {
+        let r = frames.iter().find(|f| f.kind == ScannedKind::ReapRef && f.seq == seq_of(*p)).unwrap();
+        assert_eq!(reap_ref(r).0, 1);
+    }
+    // Fill main segment 1 so exactly one `ReapRef` frame fits before the reserved tail.
+    let main_end = |frames: &[ScannedFrame]| {
+        let last = frames.last().unwrap();
+        assert_eq!(last.segment, 1, "main segment 1 rolled over during setup");
+        last.offset + frame_len(last.payload.len() as u64)
+    };
+    let target = size - RESERVED_TAIL - frame_len(REAP_REF_LEN);
+    let mut i = 100;
+    loop {
+        let left = target - main_end(&fx.cache_frames());
+        if left == 0 {
+            break;
+        }
+        let frame = if left > 512 * KIB as u64 { 256 * KIB as u64 } else { left };
+        assert!(frame >= frame_len(0));
+        fx.append(bytes(i, (frame - FRAME_HEAD) as usize), Class::Durable);
+        i += 1;
+    }
+    let checkpoints =
+        |frames: &[ScannedFrame]| frames.iter().filter(|f| f.segment == 1 && f.kind == ScannedKind::Checkpoint).count();
+    let before = checkpoints(&fx.cache_frames());
+    // The main room check passes; the body needs reap spare 2, so the writer waits for it.
+    let j = fx.j().clone();
+    let body = bytes(999, 60 * KIB);
+    let expected = body.clone();
+    let task = fx.rt.spawn(async move { j.append(body, Class::Reapable).await });
+    wait_for("the writer to wait for a reap spare", || fx.j().info().spare_waits == 1);
+    // Clock steps make the sync and the reaper ask for `Checkpoint` frames, which the waiting writer writes into
+    // main segment 1. The reap preparer is held, and the writer, waiting for its spare, parks on the clock instead.
+    for _ in 0..10 {
+        if checkpoints(&fx.cache_frames()) >= before + 2 {
+            break;
+        }
+        fx.step_with(IDLE_SLEEPERS, SECOND);
+    }
+    assert!(checkpoints(&fx.cache_frames()) >= before + 2, "two Checkpoint frames during the wait");
+    assert!(!task.is_finished());
+    fx.env.failpoints.release("preparer.after_fill");
+    let p = fx.block(task).unwrap().expect("the reapable append");
+    // The preparers finish their new spares and park, so no temporary file is renamed while the files are listed.
+    fx.wait_sleepers(IDLE_SLEEPERS);
+    let main = Path::new(DIR).join("main");
+    for name in fx.sim.list(&main).unwrap() {
+        let len = fx.sim.open(&main.join(&name), durable_log::OpenMode::Read).unwrap().len().unwrap();
+        assert!(len <= size, "main segment {name} grew to {len} bytes, past segment_size {size}");
+    }
+    let frames = fx.cache_frames();
+    let r = frames.iter().find(|f| f.kind == ScannedKind::ReapRef && f.seq == seq_of(p)).unwrap();
+    assert_eq!((r.segment, r.offset), (2, 64 + 88), "the ReapRef follows the opening Checkpoint of segment 2");
+    let got = fx.read_all();
+    assert_eq!(got.last().map(|r| r.position), Some(p));
+    assert!(got.last().unwrap().bytes == expected);
+    fx.close();
+}

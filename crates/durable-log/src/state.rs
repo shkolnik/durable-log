@@ -433,5 +433,4 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SyncOpts {
     pub interval: Duration,
-    pub trigger_bytes: u64,
 }

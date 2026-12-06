@@ -34,7 +34,8 @@ pub struct RunResult {
     pub barrier: Lat,
     /// bursty mode: time for one caller to write a whole burst of 12 records (one user action).
     pub burst: Lat,
-    /// Syncs started inside the measured window (for redb-immediate: Immediate commits).
+    /// Syncs started inside the measured window (for redb-immediate: Immediate commits; for durable-log-crate: the
+    /// change in the crate's sync-pass count, with no timing, so `sync_duration` and the overlap fields stay empty).
     pub syncs: u64,
     pub syncs_per_s: f64,
     pub sync_duration: Lat,

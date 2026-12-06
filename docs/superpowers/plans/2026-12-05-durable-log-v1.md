@@ -1399,3 +1399,19 @@ segment" case and both limits of spec 8.8 (N3). New tests: `clean_close_with_clo
 - `idle_journal_stops_checkpointing_after_reaping` failed once: `advance` waits only for the threads it woke, and
   the reaper's kick can wake the sync thread again after it parked, so the last step could return before that
   pass wrote its `Checkpoint`. The test now waits for the idle sleeper count first.
+
+**Gate 6 review (2026-12-06).** No blocker and no durability defect: the reviewer traced the sync pass, rollover,
+recovery, failed-sync restart, close and the reaper against "a barrier returns Ok, then a power loss removes the
+record". Fixed:
+
+- A reapable append that waited for a reap spare could be written past the end of its main segment: the wait serves
+  internal frames (`Checkpoint`, `Reaped`) that may use the reserved tail, and the record was not checked for room
+  again. The writer now checks the request again from the top after the wait. Guard test
+  `internal_frames_during_reap_wait_do_not_overfill_main` (reap): with the fix reverted it fails with "main segment
+  00000000000000000001.seg grew to 1048616 bytes, past segment_size 1048576"; with the fix it passes.
+- Results and README text: stale "pending" passages and counts, an observer runs before its own write can fail,
+  overlayfs power loss is inferred, the reap segment exists only with `reap_ttl`, the qualify seeds used.
+
+Accepted: `dlog-replay` checks a FLUSH entry with data after applying that data (still a legal crash state);
+`wait_durable` on a surviving earlier-generation position returns `Ok` on a failed journal; the crate store copies
+each record in the timed path, which slightly disfavors it.

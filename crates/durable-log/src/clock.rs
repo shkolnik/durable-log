@@ -291,7 +291,7 @@ impl JournalClock {
         self.reading().1
     }
     /// The system clock is behind journal time.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "fault-injection"))]
     pub(crate) fn behind(&self) -> bool {
         let (system, journal) = self.reading();
         system < journal

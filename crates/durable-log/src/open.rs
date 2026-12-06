@@ -446,7 +446,7 @@ fn start_generation(
         spawn("durable-log-writer", &env, &shared, &exits, None, move || run_writer(shared2, env2, setup))
             .map_err(io_err(dir))?;
     }
-    let sync_opts = SyncOpts { interval: options.sync_interval, trigger_bytes: options.sync_trigger_bytes };
+    let sync_opts = SyncOpts { interval: options.sync_interval };
     {
         let (shared2, env2, writer2) = (shared.clone(), env.clone(), writer.clone());
         let spawned = spawn("durable-log-sync", &env, &shared, &exits, Some(writer.clone()), move || {

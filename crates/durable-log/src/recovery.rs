@@ -69,7 +69,6 @@ pub(crate) struct Recovered {
 /// One segment as the inspector reports it.
 pub(crate) struct SegInfo {
     pub path: PathBuf,
-    pub kind: SegmentKind,
     pub id: u64,
     pub state: &'static str,
     pub frames: u64,
@@ -1070,15 +1069,7 @@ fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt) -> Vec<SegInfo>
                 Head::Spare => "spare",
                 Head::Damaged => "damaged",
             };
-            SegInfo {
-                path: s.path.clone(),
-                kind: SegmentKind::Main,
-                id: s.id,
-                state,
-                frames: c.frames,
-                first: c.first,
-                last: c.last,
-            }
+            SegInfo { path: s.path.clone(), id: s.id, state, frames: c.frames, first: c.first, last: c.last }
         })
         .collect()
 }

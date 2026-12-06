@@ -125,11 +125,13 @@ impl ThreadTracker {
         ThreadGuard { tracker: self.clone(), clock }
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn live(&self) -> usize {
         *self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Returns once no journal thread is alive.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn wait_all_exited(&self) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         while *live > 0 {

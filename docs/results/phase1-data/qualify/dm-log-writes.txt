@@ -1,0 +1,173 @@
+=== ext4 seed 1 (reapable 0): guest exit 0, 146 flush points checked, 0 failed
+Q: dm-log-writes: ext4, seed 1, 1500 records, reapable 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: workload start: seed 1, reapable false, fs_type ext4, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 710 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 533 writes (57360384 bytes), 150 flush or FUA entries, 63 marks, 0 discards; 146 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 433, flush+fua+metadata, after mark m20): CHECK ok: 1500 acknowledged, 500 records present, 10 barriers and durable up to g1.450 required, generations [2, 3]
+POINT ok point 100 (entry 593, flush, after mark m47): CHECK ok: 1500 acknowledged, 1200 records present, 23 barriers and durable up to g1.1150 required, generations [2, 3]
+POINT ok point 146 (entry 708, fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== ext4 seed 2 (reapable 1): guest exit 0, 255 flush points checked, 0 failed
+Q: dm-log-writes: ext4, seed 2, 1500 records, reapable 1
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: workload start: seed 2, reapable true, fs_type ext4, generation 1
+Q: workload done: 1500 records, 30 barriers, 60 syncs, 60 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 1070 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 819 writes (60751872 bytes), 259 flush or FUA entries, 62 marks, 0 discards; 255 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 438, flush+fua+metadata, after mark m11): CHECK ok: 1500 acknowledged, 250 records present, 5 barriers and durable up to g1.250 required, generations [2, 3]
+POINT ok point 100 (entry 588, flush+fua+metadata, after mark m27): CHECK ok: 1500 acknowledged, 700 records present, 13 barriers and durable up to g1.650 required, generations [2, 3]
+POINT ok point 150 (entry 757, flush+fua+metadata, after mark m39): CHECK ok: 1500 acknowledged, 1000 records present, 19 barriers and durable up to g1.950 required, generations [2, 3]
+POINT ok point 200 (entry 932, flush, after mark m49): CHECK ok: 1500 acknowledged, 1250 records present, 24 barriers and durable up to g1.1200 required, generations [2, 3]
+POINT ok point 250 (entry 1063, fua+metadata, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+POINT ok point 255 (entry 1068, fua+metadata, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== ext4 seed 3 (reapable 0): guest exit 0, 144 flush points checked, 0 failed
+Q: dm-log-writes: ext4, seed 3, 1500 records, reapable 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: workload start: seed 3, reapable false, fs_type ext4, generation 1
+Q: workload done: 1500 records, 30 barriers, 60 syncs, 60 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 705 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 531 writes (57417728 bytes), 148 flush or FUA entries, 62 marks, 0 discards; 144 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 431, flush, after mark m19): CHECK ok: 1500 acknowledged, 500 records present, 9 barriers and durable up to g1.450 required, generations [2, 3]
+POINT ok point 100 (entry 593, flush, after mark m47): CHECK ok: 1500 acknowledged, 1200 records present, 23 barriers and durable up to g1.1150 required, generations [2, 3]
+POINT ok point 144 (entry 703, fua+metadata, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== ext4 seed 4 (reapable 1): guest exit 0, 253 flush points checked, 0 failed
+Q: dm-log-writes: ext4, seed 4, 1500 records, reapable 1
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: workload start: seed 4, reapable true, fs_type ext4, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 1045 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 795 writes (60895232 bytes), 257 flush or FUA entries, 63 marks, 0 discards; 253 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 432, flush+fua+metadata, after mark m11): CHECK ok: 1500 acknowledged, 250 records present, 5 barriers and durable up to g1.250 required, generations [2, 3]
+POINT ok point 100 (entry 592, flush, after mark m23): CHECK ok: 1500 acknowledged, 600 records present, 11 barriers and durable up to g1.550 required, generations [2, 3]
+POINT ok point 150 (entry 752, flush, after mark m41): CHECK ok: 1500 acknowledged, 1049 records present, 20 barriers and durable up to g1.1000 required, generations [2, 3]
+POINT ok point 200 (entry 927, flush+fua+metadata, after mark m54): CHECK ok: 1500 acknowledged, 1300 records present, 26 barriers and durable up to g1.1300 required, generations [2, 3]
+POINT ok point 250 (entry 1040, fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+POINT ok point 253 (entry 1043, fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== ext4 seed 5 (reapable 0): guest exit 0, 146 flush points checked, 0 failed
+Q: dm-log-writes: ext4, seed 5, 1500 records, reapable 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: workload start: seed 5, reapable false, fs_type ext4, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 710 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 533 writes (57425920 bytes), 150 flush or FUA entries, 63 marks, 0 discards; 146 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 434, flush, after mark m19): CHECK ok: 1500 acknowledged, 469 records present, 9 barriers and durable up to g1.450 required, generations [2, 3]
+POINT ok point 100 (entry 593, flush, after mark m47): CHECK ok: 1500 acknowledged, 1200 records present, 23 barriers and durable up to g1.1150 required, generations [2, 3]
+POINT ok point 146 (entry 708, fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== ext4 seed 6 (reapable 1): guest exit 0, 261 flush points checked, 0 failed
+Q: dm-log-writes: ext4, seed 6, 1500 records, reapable 1
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: workload start: seed 6, reapable true, fs_type ext4, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 1081 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 826 writes (60915712 bytes), 265 flush or FUA entries, 63 marks, 0 discards; 261 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 427, fua+metadata, after mark m9): CHECK ok: 1500 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, generations [2, 3]
+POINT ok point 100 (entry 586, flush, after mark m27): CHECK ok: 1500 acknowledged, 650 records present, 13 barriers and durable up to g1.650 required, generations [2, 3]
+POINT ok point 150 (entry 748, flush, after mark m40): CHECK ok: 1500 acknowledged, 1000 records present, 19 barriers and durable up to g1.951 required, generations [2, 3]
+POINT ok point 200 (entry 924, fua+metadata, after mark m54): CHECK ok: 1500 acknowledged, 1300 records present, 26 barriers and durable up to g1.1300 required, generations [2, 3]
+POINT ok point 250 (entry 1068, fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+POINT ok point 261 (entry 1079, fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== xfs seed 1 (reapable 0): guest exit 0, 136 flush points checked, 0 failed
+Q: dm-log-writes: xfs, seed 1, 1500 records, reapable 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: workload start: seed 1, reapable false, fs_type xfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 60 syncs, 60 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 452 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 286 writes (91949568 bytes), 138 flush or FUA entries, 62 marks, 0 discards; 136 flush points checked, 0 failed
+POINT ok point 1 (entry 141, flush+fua+metadata, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 239, fua+metadata, after mark m19): CHECK ok: 1500 acknowledged, 500 records present, 9 barriers and durable up to g1.450 required, generations [2, 3]
+POINT ok point 100 (entry 349, flush, after mark m45): CHECK ok: 1500 acknowledged, 1150 records present, 22 barriers and durable up to g1.1100 required, generations [2, 3]
+POINT ok point 136 (entry 450, flush, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== xfs seed 2 (reapable 1): guest exit 0, 254 flush points checked, 0 failed
+Q: dm-log-writes: xfs, seed 2, 1500 records, reapable 1
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: workload start: seed 2, reapable true, fs_type xfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 634 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 389 writes (94567424 bytes), 256 flush or FUA entries, 63 marks, 0 discards; 254 flush points checked, 0 failed
+POINT ok point 1 (entry 141, flush+fua+metadata, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 226, flush+fua+metadata, after mark m10): CHECK ok: 1500 acknowledged, 250 records present, 5 barriers and durable up to g1.200 required, generations [2, 3]
+POINT ok point 100 (entry 323, fua+metadata, after mark m25): CHECK ok: 1500 acknowledged, 650 records present, 12 barriers and durable up to g1.600 required, generations [2, 3]
+POINT ok point 150 (entry 413, flush, after mark m37): CHECK ok: 1500 acknowledged, 900 records present, 18 barriers and durable up to g1.900 required, generations [2, 3]
+POINT ok point 200 (entry 502, flush, after mark m47): CHECK ok: 1500 acknowledged, 1200 records present, 23 barriers and durable up to g1.1150 required, generations [2, 3]
+POINT ok point 250 (entry 627, flush+fua+metadata, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+POINT ok point 254 (entry 632, flush, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== xfs seed 3 (reapable 0): guest exit 0, 142 flush points checked, 0 failed
+Q: dm-log-writes: xfs, seed 3, 1500 records, reapable 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: workload start: seed 3, reapable false, fs_type xfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 60 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 460 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 292 writes (92027904 bytes), 144 flush or FUA entries, 62 marks, 0 discards; 142 flush points checked, 0 failed
+POINT ok point 1 (entry 141, flush+fua+metadata, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 238, flush+fua+metadata, after mark m19): CHECK ok: 1500 acknowledged, 466 records present, 9 barriers and durable up to g1.450 required, generations [2, 3]
+POINT ok point 100 (entry 346, flush, after mark m43): CHECK ok: 1500 acknowledged, 1100 records present, 21 barriers and durable up to g1.1050 required, generations [2, 3]
+POINT ok point 142 (entry 458, flush, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== xfs seed 4 (reapable 1): guest exit 0, 246 flush points checked, 0 failed
+Q: dm-log-writes: xfs, seed 4, 1500 records, reapable 1
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: workload start: seed 4, reapable true, fs_type xfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 622 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 383 writes (94772736 bytes), 248 flush or FUA entries, 63 marks, 0 discards; 246 flush points checked, 0 failed
+POINT ok point 1 (entry 141, flush+fua+metadata, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 225, flush+fua+metadata, after mark m9): CHECK ok: 1500 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, generations [2, 3]
+POINT ok point 100 (entry 317, fua+metadata, after mark m23): CHECK ok: 1500 acknowledged, 550 records present, 11 barriers and durable up to g1.550 required, generations [2, 3]
+POINT ok point 150 (entry 417, flush+fua+metadata, after mark m39): CHECK ok: 1500 acknowledged, 950 records present, 19 barriers and durable up to g1.950 required, generations [2, 3]
+POINT ok point 200 (entry 511, flush+fua+metadata, after mark m52): CHECK ok: 1500 acknowledged, 1261 records present, 25 barriers and durable up to g1.1252 required, generations [2, 3]
+POINT ok point 246 (entry 620, flush, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== xfs seed 5 (reapable 0): guest exit 0, 142 flush points checked, 0 failed
+Q: dm-log-writes: xfs, seed 5, 1500 records, reapable 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: workload start: seed 5, reapable false, fs_type xfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 61 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 461 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 292 writes (92027904 bytes), 144 flush or FUA entries, 63 marks, 0 discards; 142 flush points checked, 0 failed
+POINT ok point 1 (entry 141, flush+fua+metadata, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 237, fua+metadata, after mark m19): CHECK ok: 1500 acknowledged, 450 records present, 9 barriers and durable up to g1.450 required, generations [2, 3]
+POINT ok point 100 (entry 346, fua+metadata, after mark m43): CHECK ok: 1500 acknowledged, 1100 records present, 21 barriers and durable up to g1.1050 required, generations [2, 3]
+POINT ok point 142 (entry 459, flush, after mark m61): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+=== xfs seed 6 (reapable 1): guest exit 0, 252 flush points checked, 0 failed
+Q: dm-log-writes: xfs, seed 6, 1500 records, reapable 1
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: workload start: seed 6, reapable true, fs_type xfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 61 syncs, 60 marks
+Q: witness: 1500 acknowledged, 30 barriers
+replay: log /dev/vdb has 627 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 386 writes (94684160 bytes), 254 flush or FUA entries, 62 marks, 0 discards; 252 flush points checked, 0 failed
+POINT ok point 1 (entry 141, flush+fua+metadata, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, generations [1, 2]
+POINT ok point 50 (entry 224, flush, after mark m9): CHECK ok: 1500 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, generations [2, 3]
+POINT ok point 100 (entry 319, fua+metadata, after mark m23): CHECK ok: 1500 acknowledged, 600 records present, 11 barriers and durable up to g1.550 required, generations [2, 3]
+POINT ok point 150 (entry 416, flush+fua+metadata, after mark m39): CHECK ok: 1500 acknowledged, 950 records present, 19 barriers and durable up to g1.950 required, generations [2, 3]
+POINT ok point 200 (entry 509, flush, after mark m51): CHECK ok: 1500 acknowledged, 1250 records present, 25 barriers and durable up to g1.1250 required, generations [2, 3]
+POINT ok point 250 (entry 623, flush+fua+metadata, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]
+POINT ok point 252 (entry 625, flush, after mark m60): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, generations [2, 3]

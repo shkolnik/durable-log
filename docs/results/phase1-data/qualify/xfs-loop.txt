@@ -1,0 +1,42 @@
+Q: guest kernel 6.12.118+deb13-amd64
+Q: 1. crash_process (process kills and an abort at a failure point) on ext4 and XFS
+Q: fs_type at /mnt/ext4/tmp: statfs magic 0xef53 (ext2/ext3)
+Q: test binary crash_process 
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.16s
+Q: test binary crash_process: exit 0
+Q: test binary crash_process 
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.88s
+Q: test binary crash_process: exit 0
+Q: fs_type at /mnt/xfs/tmp: statfs magic 0x58465342 (xfs)
+Q: test binary crash_process 
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.50s
+Q: test binary crash_process: exit 0
+Q: test binary crash_process 
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.81s
+Q: test binary crash_process: exit 0
+Q: 2. stable pages: append latency with stable_writes off and on (write-throttled disk)
+Q: ext4: stable_writes=0
+LATENCY ext4 stable_writes=0 run 1: fs ext4, 14497 appends, 196 syncs, p50 60 us, p99 270 us, p99.9 518 us, max 149097 us, >=1 ms 4, >=10 ms 4
+LATENCY ext4 stable_writes=0 run 2: fs ext4, 14511 appends, 196 syncs, p50 60 us, p99 267 us, p99.9 436 us, max 147217 us, >=1 ms 6, >=10 ms 3
+LATENCY ext4 stable_writes=0 run 3: fs ext4, 14719 appends, 196 syncs, p50 59 us, p99 246 us, p99.9 497 us, max 133363 us, >=1 ms 4, >=10 ms 4
+Q: ext4: stable_writes=1
+LATENCY ext4 stable_writes=1 run 1: fs ext4, 14485 appends, 196 syncs, p50 60 us, p99 401 us, p99.9 1017 us, max 147947 us, >=1 ms 17, >=10 ms 4
+LATENCY ext4 stable_writes=1 run 2: fs ext4, 14307 appends, 196 syncs, p50 60 us, p99 399 us, p99.9 951 us, max 148765 us, >=1 ms 11, >=10 ms 4
+LATENCY ext4 stable_writes=1 run 3: fs ext4, 14381 appends, 196 syncs, p50 60 us, p99 441 us, p99.9 1064 us, max 140369 us, >=1 ms 21, >=10 ms 4
+Q: workload start: seed 11, reapable false, fs_type ext4, generation 1
+Q: workload done: 2000 records, 40 barriers, 81 syncs, 80 marks
+CHECK ok: 2000 acknowledged, 2000 records present, 40 barriers and durable up to g1.1950 required, generations [2, 3]
+Q: xfs: stable_writes=0
+LATENCY xfs stable_writes=0 run 1: fs xfs, 15094 appends, 197 syncs, p50 61 us, p99 278 us, p99.9 456 us, max 764 us, >=1 ms 0, >=10 ms 0
+LATENCY xfs stable_writes=0 run 2: fs xfs, 15175 appends, 196 syncs, p50 61 us, p99 273 us, p99.9 444 us, max 566 us, >=1 ms 0, >=10 ms 0
+LATENCY xfs stable_writes=0 run 3: fs xfs, 15098 appends, 196 syncs, p50 61 us, p99 284 us, p99.9 476 us, max 1438 us, >=1 ms 1, >=10 ms 0
+Q: xfs: stable_writes=1
+LATENCY xfs stable_writes=1 run 1: fs xfs, 14557 appends, 197 syncs, p50 61 us, p99 410 us, p99.9 919 us, max 121843 us, >=1 ms 12, >=10 ms 3
+LATENCY xfs stable_writes=1 run 2: fs xfs, 14543 appends, 197 syncs, p50 60 us, p99 395 us, p99.9 950 us, max 121467 us, >=1 ms 12, >=10 ms 3
+LATENCY xfs stable_writes=1 run 3: fs xfs, 14767 appends, 197 syncs, p50 60 us, p99 439 us, p99.9 921 us, max 159168 us, >=1 ms 12, >=10 ms 3
+Q: workload start: seed 11, reapable false, fs_type xfs, generation 1
+Q: workload done: 2000 records, 40 barriers, 80 syncs, 80 marks
+CHECK ok: 2000 acknowledged, 2000 records present, 40 barriers and durable up to g1.1950 required, generations [2, 3]
+Q: xfs-loop: exit 0
+QUALIFY-EXIT 0
+[  188.233908] reboot: Power down
