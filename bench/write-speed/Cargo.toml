@@ -4,7 +4,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Phase 0 write-speed benchmark: redb, fjall and a bare append-only log under the same workload"
+description = "Write-speed benchmark: redb, fjall, a bare append-only log and the durable-log crate, same workload"
 
 [dependencies]
 redb = "=4.6.0"
@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = { version = "0.9", features = ["small_rng"] }
 libc = "0.2"
+durable-log = { path = "../../crates/durable-log" }
 
 [lints]
 workspace = true

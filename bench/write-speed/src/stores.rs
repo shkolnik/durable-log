@@ -36,6 +36,9 @@ pub enum Kind {
     LogPrewritten,
     /// As `LogBare`, writing into a file reserved with `fallocate` (unwritten extents) before the run.
     LogFallocate,
+    /// The durable-log crate itself, with `Options::default()` (32 MiB segments, 100 ms sync interval). Some appends
+    /// use the crate's durable barrier (the caller decides which). The crate times no syncs; only its count is read.
+    Crate,
 }
 
 impl Kind {
@@ -49,6 +52,7 @@ impl Kind {
             "durable-log-nosync" => Kind::LogNoSync,
             "durable-log-prewritten" => Kind::LogPrewritten,
             "durable-log-fallocate" => Kind::LogFallocate,
+            "durable-log-crate" => Kind::Crate,
             _ => return None,
         })
     }
@@ -62,7 +66,12 @@ impl Kind {
             Kind::LogNoSync => "durable-log-nosync",
             Kind::LogPrewritten => "durable-log-prewritten",
             Kind::LogFallocate => "durable-log-fallocate",
+            Kind::Crate => "durable-log-crate",
         }
+    }
+    /// Stores whose caller marks 1 append in 50 as a barrier.
+    pub fn has_barrier(self) -> bool {
+        matches!(self, Kind::LogBarrier | Kind::Crate)
     }
 }
 
@@ -154,6 +163,8 @@ pub struct Store {
     tx: Option<mpsc::Sender<Req>>,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<Result<(), String>>>,
+    /// Set for `Kind::Crate` only; the crate runs its own threads.
+    journal: Option<durable_log::Journal>,
 }
 
 impl Store {
@@ -162,7 +173,21 @@ impl Store {
         let (tx, rx) = mpsc::channel::<Req>();
         let shared = Shared::new();
         let mut threads = Vec::new();
+        let mut journal = None;
         match kind {
+            Kind::Crate => {
+                // The defaults: 32 MiB segments, so rollovers and the preparer run during a run; a 10 MiB sync trigger.
+                let mut options = durable_log::Options::default();
+                options.sync_interval = interval;
+                if options.segment_size != 32 << 20 {
+                    return Err(format!("expected 32 MiB default segments, got {} bytes", options.segment_size));
+                }
+                // Blocking open; this runs before the tokio runtime starts.
+                journal = Some(
+                    durable_log::Journal::open(dir.join("journal"), options)
+                        .map_err(|e| format!("journal open: {e}"))?,
+                );
+            }
             Kind::RedbImmediate | Kind::RedbNonePeriodic => {
                 let db =
                     Arc::new(redb::Database::create(dir.join("db.redb")).map_err(|e| format!("redb create: {e}"))?);
@@ -229,16 +254,26 @@ impl Store {
                 threads.push(spawn("log-writer", move || log_writer_at(file, s, rx)));
             }
         }
-        Ok(Store { kind, tx: Some(tx), shared, threads })
+        Ok(Store { kind, tx: Some(tx), shared, threads, journal })
     }
 
-    /// Append one record; returns its 1-based position once it is visible (and, with `barrier`, durable).
-    pub async fn append(&self, data: &'static [u8], barrier: bool) -> Result<u64, String> {
+    /// Append one record; returns once it is visible (and, with `barrier`, durable).
+    pub async fn append(&self, data: &'static [u8], barrier: bool) -> Result<(), String> {
+        if let Some(j) = &self.journal {
+            // The crate's async API, called on the tokio worker: it queues the record for the crate's writer thread
+            // and awaits the reply; a barrier awaits the published durable position. No fsync runs here.
+            let r = if barrier {
+                j.append_durable(data.to_vec(), durable_log::Class::Durable).await
+            } else {
+                j.append(data.to_vec(), durable_log::Class::Durable).await
+            };
+            return r.map(|_| ()).map_err(|e| format!("journal append: {e}"));
+        }
         let (reply, rx) = oneshot::channel();
         self.tx.as_ref().unwrap().send(Req { data, reply }).map_err(|_| "writer gone".to_string())?;
         let pos = rx.await.map_err(|_| "writer dropped reply".to_string())??;
         if barrier {
-            debug_assert_eq!(self.kind, Kind::LogBarrier);
+            debug_assert!(self.kind.has_barrier());
             let mut w = self.shared.durable.subscribe();
             if *w.borrow() < pos {
                 self.shared.kick();
@@ -248,11 +283,23 @@ impl Store {
                 }
             }
         }
-        Ok(pos)
+        Ok(())
     }
 
-    /// Stop all threads (no final sync is measured) and return the recorded syncs.
+    /// The crate's own count of sync passes that synced at least one file (`Info::syncs`). `None` for other stores,
+    /// which record each sync with its timing instead.
+    pub fn sync_count(&self) -> Option<u64> {
+        self.journal.as_ref().map(|j| j.info().syncs)
+    }
+
+    /// Stop all threads (no final sync is measured) and return the recorded syncs. The crate store closes its journal
+    /// cleanly (drain, final sync, lock released) and returns no sync events: the crate does not time its syncs.
     pub fn close(mut self) -> Result<Vec<SyncEvent>, String> {
+        if let Some(j) = self.journal.take() {
+            let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+            rt.block_on(j.close()).map_err(|e| format!("journal close: {e}"))?;
+            return Ok(Vec::new());
+        }
         self.tx.take();
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.kick();

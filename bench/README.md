@@ -1,7 +1,8 @@
 # Phase 0 write-speed benchmark
 
-Measures append latency and throughput for five stores under the same workload, to decide whether to build this
-crate. The brief is `CLAUDE.md` section 2; results go to `docs/results/phase0-write-speed.md`.
+Measures append latency and throughput for several stores under the same workload, to decide whether to build this
+crate. The brief is `CLAUDE.md` section 2; results go to `docs/results/phase0-write-speed.md`. Gate 6 adds
+`durable-log-crate`, the crate itself, for the acceptance check in spec section 16.
 
 ## Stores
 
@@ -15,9 +16,19 @@ crate. The brief is `CLAUDE.md` section 2; results go to `docs/results/phase0-wr
 | `durable-log-nosync` | Control: as bare with no sync thread. It measures what `write()` alone costs, including page-cache throttling under disk load. |
 | `durable-log-prewritten` | Follow-up: as bare, but the file is filled with zeros and synced before the run, and frames are written in place, so an append never changes the file size (bursty mode only; 512 MiB file). |
 | `durable-log-fallocate` | Follow-up: as prewritten, but the space is reserved with `fallocate` (unwritten extents) and not written. |
+| `durable-log-crate` | Gate 6: the real `durable-log` crate (path dependency), `Options::default()` with `sync_interval` 100 ms: 32 MiB segments with one pre-filled spare, so rollovers and the preparer run during a run; 10 MiB size trigger. Every record is `Class::Durable` via `Journal::append`; 1 append in 50 (as `durable-log-barrier`) uses `append_durable`. Closed with `Journal::close` after the run. |
 
 Every store writes on dedicated OS threads. Tokio callers send a request over a channel and await the reply, so no
-fsync runs on a tokio worker.
+fsync runs on a tokio worker. `durable-log-crate` calls the crate's async API straight from the tokio callers: the
+crate queues the record for its own writer thread and awaits the reply, and a barrier awaits the published durable
+position; its syncs run on its own sync thread.
+
+`durable-log-crate` counts its syncs but does not time them. Its `syncs` is the change in `Info::syncs` across the
+measured window: sync passes that synced at least one file. A pass may call `fdatasync` on more than one file, and
+the count includes the short passes that sync a `Checkpoint` frame after a barrier, so expect about two passes per
+barrier on top of the timer ticks. Spare-segment syncs by the preparer are not counted. For this store the JSON has
+`sync_duration` and `exposure` with `n = 0` and both overlap fields at 0, and the report prints `-` for them.
+`strace -f -c -e trace=fsync,fdatasync` (as in `verify-syncs.sh`) gives the kernel's count.
 
 ## Workload
 
@@ -47,6 +58,9 @@ bench/run-phase0.sh target/bench-results/phase0        # 3 cells x 6 stores x 2 
 target/release/write-speed report target/bench-results/phase0
 bench/verify-syncs.sh target/bench-results/verify      # cross-check sync counts with strace
 CELLS=cpu-fsync MODES=bursty STORES="durable-log-bare durable-log-prewritten" bench/run-phase0.sh OUT 30 3   # a subset
+# Gate 6 acceptance; run-phase0.sh writes OUT/tables.md with the report at the end.
+CELLS="quiet cpu-fsync" MODES=bursty STORES="durable-log-crate durable-log-nosync durable-log-prewritten" \
+  bench/run-phase0.sh target/bench-results/g6 30 3
 ```
 
 Cells: `quiet`; `cpu` (`bench/load/cpu-hogs.sh`, 2 hogs per core on all cores); `cpu-fsync` (the same plus
