@@ -21,6 +21,9 @@ const HANG: Duration = Duration::from_secs(60);
 const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
 const DIR: &str = "/j";
+/// The first segment, where these tests' records live. A sync fault aimed at `main/` alone could hit the preparer's
+/// spare instead.
+const ACTIVE_SEG: &str = "main/00000000000000000001.seg";
 
 fn dir() -> &'static Path {
     Path::new(DIR)
@@ -501,7 +504,7 @@ fn reads_after_failed() {
         }
     });
     want.extend(fx.append_many(13, 2));
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(want[5].0));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     let got = fx.read_all(Start::Beginning, Limits::default());

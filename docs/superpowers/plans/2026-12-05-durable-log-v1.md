@@ -1274,7 +1274,8 @@ spacing; index lists start only from the segment start and grow only without gap
 end must have passed the last visible record. The new tests are in the gate 4 test lists and teeth table. The long
 run also found `reads_after_failed` flaky (2 of 960 loaded runs): the kick-only pass after the barrier's
 `Checkpoint` could sync the next records before the fault was armed. The test now waits for `testing::all_synced`
-first.
+first. A second rare failure there (wait_durable `Ok`) came from `fail_next(SyncData, "main/")` also matching the
+preparer's spare sync; the read and follow tests now aim the fault at segment 1's file name, as write_path does.
 
 Gate 4 review, left open (for gates 5 and 6):
 - The book holds a handle for every unsynced rolled segment. With tiny segments and a paused clock the journal's

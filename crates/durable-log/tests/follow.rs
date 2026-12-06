@@ -20,6 +20,9 @@ const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
 const DIR: &str = "/j";
 const AFTER_READ: &str = "follow.after_read";
+/// The first segment, where these tests' records live. A sync fault aimed at `main/` alone could hit the preparer's
+/// spare instead.
+const ACTIVE_SEG: &str = "main/00000000000000000001.seg";
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
@@ -353,7 +356,7 @@ fn follower_reports_failure_once_caught_up() {
     let fx = open(9);
     let want = fx.append_many(9, 4);
     let mut follower = fx.journal.follow(Start::Beginning);
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(want[3].0));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     // Visible records still arrive; then the failure.
@@ -428,7 +431,7 @@ fn record_published_before_failure_is_returned() {
     let task = park_in_end_check(&fx, follower);
     // While the follower is parked: a record becomes visible, then the journal fails.
     let p = fx.append(b"last".to_vec());
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(p));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     fx.env.failpoints.release(END_CHECK);
@@ -451,7 +454,7 @@ fn batch_published_after_failure_comes_on_a_later_call() {
     let pending = fx.rt.spawn(async move { j.append(b"late".to_vec(), Class::Durable).await });
     wait_held(&fx.env, "writer.before_publish");
     // The journal fails; the follower has nothing unread, so it reports the failure.
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(before[2].0));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     let end = fx.block(follower.next_batch());
