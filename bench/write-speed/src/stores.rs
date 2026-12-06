@@ -1,0 +1,440 @@
+//! The stores under test. Each store runs its writes on dedicated OS threads; tokio callers only send a request
+//! over a channel and await a reply, so no fsync ever runs on a tokio worker.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{oneshot, watch};
+
+use crate::clock::now_ns;
+
+/// Durable-position value that marks a failed store.
+const FAILED: u64 = u64::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// redb, one write transaction per append, `Durability::Immediate`.
+    RedbImmediate,
+    /// redb, `Durability::None` per append plus an empty `Immediate` commit every interval when dirty.
+    RedbNonePeriodic,
+    /// fjall, default buffered inserts plus `persist(SyncData)` every interval when dirty.
+    Fjall,
+    /// One writer thread with an `O_APPEND` file, a sync thread that `fdatasync`s a cloned fd.
+    LogBare,
+    /// As `LogBare`; some appends wait for their durable position (the caller decides which).
+    LogBarrier,
+    /// Control: as `LogBare` with no sync thread at all (measures the cost of `write()` alone).
+    LogNoSync,
+    /// As `LogBare`, writing into a file whose blocks were written with zeros and synced before the run, so an
+    /// append changes no file size or extent (bursty mode only; the file holds `PREALLOC_BYTES`).
+    LogPrewritten,
+    /// As `LogBare`, writing into a file reserved with `fallocate` (unwritten extents) before the run.
+    LogFallocate,
+}
+
+impl Kind {
+    pub fn parse(s: &str) -> Option<Kind> {
+        Some(match s {
+            "redb-immediate" => Kind::RedbImmediate,
+            "redb-none-periodic" => Kind::RedbNonePeriodic,
+            "fjall" => Kind::Fjall,
+            "durable-log-bare" => Kind::LogBare,
+            "durable-log-barrier" => Kind::LogBarrier,
+            "durable-log-nosync" => Kind::LogNoSync,
+            "durable-log-prewritten" => Kind::LogPrewritten,
+            "durable-log-fallocate" => Kind::LogFallocate,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::RedbImmediate => "redb-immediate",
+            Kind::RedbNonePeriodic => "redb-none-periodic",
+            Kind::Fjall => "fjall",
+            Kind::LogBare => "durable-log-bare",
+            Kind::LogBarrier => "durable-log-barrier",
+            Kind::LogNoSync => "durable-log-nosync",
+            Kind::LogPrewritten => "durable-log-prewritten",
+            Kind::LogFallocate => "durable-log-fallocate",
+        }
+    }
+}
+
+/// One sync (fsync-like call made by a sync or flush thread): when it ran, and how long the oldest record it
+/// covered had been visible but not durable when it finished (the power-loss exposure of that record).
+#[derive(Clone, Copy, Debug)]
+pub struct SyncEvent {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub exposure_ns: u64,
+}
+
+struct Req {
+    data: &'static [u8],
+    reply: oneshot::Sender<Result<u64, String>>,
+}
+
+/// Visible-but-not-durable bookkeeping shared by a writer and its sync thread.
+#[derive(Default)]
+struct Dirty {
+    written: u64,
+    /// Time the oldest not-yet-synced record became visible; 0 when clean.
+    first_unsynced_ns: u64,
+}
+
+struct Shared {
+    dirty: Mutex<Dirty>,
+    kick: Condvar,
+    kicked: Mutex<bool>,
+    stop: AtomicBool,
+    syncs: Mutex<Vec<SyncEvent>>,
+    durable: watch::Sender<u64>,
+}
+
+impl Shared {
+    fn new() -> Arc<Shared> {
+        Arc::new(Shared {
+            dirty: Mutex::new(Dirty::default()),
+            kick: Condvar::new(),
+            kicked: Mutex::new(false),
+            stop: AtomicBool::new(false),
+            syncs: Mutex::new(Vec::new()),
+            durable: watch::channel(0).0,
+        })
+    }
+    /// Called by a writer after a record is visible. `seq` is 1-based.
+    fn mark_written(&self, seq: u64) {
+        let mut d = self.dirty.lock().unwrap();
+        d.written = seq;
+        if d.first_unsynced_ns == 0 {
+            d.first_unsynced_ns = now_ns().max(1);
+        }
+    }
+    /// Take the completed prefix to be covered by the next sync. None when clean.
+    fn capture(&self) -> Option<(u64, u64)> {
+        let mut d = self.dirty.lock().unwrap();
+        if d.first_unsynced_ns == 0 {
+            return None;
+        }
+        let t0 = d.first_unsynced_ns;
+        d.first_unsynced_ns = 0;
+        Some((d.written, t0))
+    }
+    /// Sleep until the next tick of a fixed-rate schedule (`next`, advanced by `interval`), a barrier kick, or stop.
+    /// Fixed rate: a slow sync does not push later ticks back; ticks missed during a long sync are skipped. A kick
+    /// does not move the schedule.
+    fn wait_tick(&self, next: &mut Instant, interval: Duration) {
+        let g = self.kicked.lock().unwrap();
+        let timeout = next.saturating_duration_since(Instant::now());
+        let (mut g, _) = self.kick.wait_timeout_while(g, timeout, |k| !*k).unwrap();
+        *g = false;
+        let now = Instant::now();
+        while *next <= now {
+            *next += interval;
+        }
+    }
+    /// Mark the store failed: every current and future barrier waiter sees `FAILED` and returns an error.
+    fn fail(&self) {
+        self.durable.send_replace(FAILED);
+    }
+    fn kick(&self) {
+        *self.kicked.lock().unwrap() = true;
+        self.kick.notify_one();
+    }
+}
+
+pub struct Store {
+    pub kind: Kind,
+    tx: Option<mpsc::Sender<Req>>,
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<Result<(), String>>>,
+}
+
+impl Store {
+    pub fn open(kind: Kind, dir: &Path, interval: Duration) -> Result<Store, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        let (tx, rx) = mpsc::channel::<Req>();
+        let shared = Shared::new();
+        let mut threads = Vec::new();
+        match kind {
+            Kind::RedbImmediate | Kind::RedbNonePeriodic => {
+                let db = Arc::new(
+                    redb::Database::create(dir.join("db.redb")).map_err(|e| format!("redb create: {e}"))?,
+                );
+                let none = kind == Kind::RedbNonePeriodic;
+                let (d, s) = (db.clone(), shared.clone());
+                threads.push(spawn("redb-writer", move || redb_writer(d, s, rx, none)));
+                if none {
+                    let s = shared.clone();
+                    threads.push(spawn("redb-flusher", move || redb_flusher(db, s, interval)));
+                }
+            }
+            Kind::Fjall => {
+                let db = fjall::Database::builder(dir.join("fjall")).open().map_err(|e| format!("fjall open: {e}"))?;
+                let ks = db
+                    .keyspace("records", fjall::KeyspaceCreateOptions::default)
+                    .map_err(|e| format!("fjall keyspace: {e}"))?;
+                let s = shared.clone();
+                threads.push(spawn("fjall-writer", move || fjall_writer(ks, s, rx)));
+                let s = shared.clone();
+                threads.push(spawn("fjall-persist", move || fjall_persister(db, s, interval)));
+            }
+            Kind::LogBare | Kind::LogBarrier | Kind::LogNoSync => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("journal.log"))
+                    .map_err(|e| format!("open log: {e}"))?;
+                if kind != Kind::LogNoSync {
+                    let clone = file.try_clone().map_err(|e| format!("clone fd: {e}"))?;
+                    let s = shared.clone();
+                    threads.push(spawn("log-sync", move || log_syncer(clone, s, interval)));
+                }
+                let s = shared.clone();
+                threads.push(spawn("log-writer", move || log_writer(file, s, rx)));
+            }
+            Kind::LogPrewritten | Kind::LogFallocate => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(dir.join("journal.log"))
+                    .map_err(|e| format!("open log: {e}"))?;
+                if kind == Kind::LogPrewritten {
+                    let zeros = vec![0u8; 1 << 20];
+                    let mut w = &file;
+                    for _ in 0..(PREALLOC_BYTES >> 20) {
+                        w.write_all(&zeros).map_err(|e| format!("prewrite: {e}"))?;
+                    }
+                } else {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: plain syscall on a file descriptor we own.
+                    let r = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, PREALLOC_BYTES as libc::off_t) };
+                    if r != 0 {
+                        return Err(format!("fallocate: {}", std::io::Error::last_os_error()));
+                    }
+                }
+                file.sync_all().map_err(|e| format!("prealloc sync: {e}"))?;
+                let clone = file.try_clone().map_err(|e| format!("clone fd: {e}"))?;
+                let s = shared.clone();
+                threads.push(spawn("log-sync", move || log_syncer(clone, s, interval)));
+                let s = shared.clone();
+                threads.push(spawn("log-writer", move || log_writer_at(file, s, rx)));
+            }
+        }
+        Ok(Store { kind, tx: Some(tx), shared, threads })
+    }
+
+    /// Append one record; returns its 1-based position once it is visible (and, with `barrier`, durable).
+    pub async fn append(&self, data: &'static [u8], barrier: bool) -> Result<u64, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.as_ref().unwrap().send(Req { data, reply }).map_err(|_| "writer gone".to_string())?;
+        let pos = rx.await.map_err(|_| "writer dropped reply".to_string())??;
+        if barrier {
+            debug_assert_eq!(self.kind, Kind::LogBarrier);
+            let mut w = self.shared.durable.subscribe();
+            if *w.borrow() < pos {
+                self.shared.kick();
+                let d = *w.wait_for(|d| *d >= pos).await.map_err(|_| "sync thread gone".to_string())?;
+                if d == FAILED {
+                    return Err("store failed: sync error".into());
+                }
+            }
+        }
+        Ok(pos)
+    }
+
+    /// Stop all threads (no final sync is measured) and return the recorded syncs.
+    pub fn close(mut self) -> Result<Vec<SyncEvent>, String> {
+        self.tx.take();
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.kick();
+        for t in self.threads.drain(..) {
+            t.join().map_err(|_| "store thread panicked".to_string())??;
+        }
+        Ok(std::mem::take(&mut *self.shared.syncs.lock().unwrap()))
+    }
+}
+
+fn spawn(
+    name: &str,
+    f: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> JoinHandle<Result<(), String>> {
+    std::thread::Builder::new().name(name.into()).spawn(f).expect("spawn thread")
+}
+
+/// Shared sync loop: every `interval` (or at once on a barrier kick), if anything is dirty, capture the completed
+/// prefix, run `sync`, then publish that prefix as durable.
+fn sync_loop(
+    shared: &Shared,
+    interval: Duration,
+    mut sync: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut next = Instant::now() + interval;
+    while !shared.stop.load(Ordering::SeqCst) {
+        shared.wait_tick(&mut next, interval);
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some((covered, t0)) = shared.capture() else { continue };
+        let start = now_ns();
+        if let Err(e) = sync() {
+            shared.fail();
+            return Err(e);
+        }
+        let end = now_ns();
+        shared.syncs.lock().unwrap().push(SyncEvent { start_ns: start, end_ns: end, exposure_ns: end - t0 });
+        shared.durable.send_replace(covered);
+    }
+    Ok(())
+}
+
+const TABLE: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("records");
+
+fn redb_writer(
+    db: Arc<redb::Database>,
+    shared: Arc<Shared>,
+    rx: mpsc::Receiver<Req>,
+    none: bool,
+) -> Result<(), String> {
+    let mut seq = 0u64;
+    while let Ok(req) = rx.recv() {
+        seq += 1;
+        let r = (|| -> Result<(), String> {
+            let mut tx = db.begin_write().map_err(|e| e.to_string())?;
+            if none {
+                tx.set_durability(redb::Durability::None).map_err(|e| e.to_string())?;
+            }
+            {
+                let mut t = tx.open_table(TABLE).map_err(|e| e.to_string())?;
+                t.insert(seq, req.data).map_err(|e| e.to_string())?;
+            }
+            let start = now_ns();
+            tx.commit().map_err(|e| e.to_string())?;
+            if !none {
+                // Every Immediate commit is one sync; record it so fsyncs/s is comparable.
+                let end = now_ns();
+                shared.syncs.lock().unwrap().push(SyncEvent { start_ns: start, end_ns: end, exposure_ns: 0 });
+            }
+            Ok(())
+        })();
+        if none && r.is_ok() {
+            shared.mark_written(seq);
+        }
+        let failed = r.is_err();
+        let _ = req.reply.send(r.map(|_| seq));
+        if failed {
+            return Err("redb append failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn redb_flusher(db: Arc<redb::Database>, shared: Arc<Shared>, interval: Duration) -> Result<(), String> {
+    let mut next = Instant::now() + interval;
+    while !shared.stop.load(Ordering::SeqCst) {
+        shared.wait_tick(&mut next, interval);
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if shared.dirty.lock().unwrap().first_unsynced_ns == 0 {
+            continue;
+        }
+        // begin_write waits for the writer's open transaction; after it returns, every earlier None commit is
+        // included in this Immediate commit. The sync is timed from here: the commit is what stalls writers.
+        let tx = db.begin_write().map_err(|e| e.to_string())?;
+        let start = now_ns();
+        let Some((_, t0)) = shared.capture() else { continue };
+        tx.commit().map_err(|e| e.to_string())?;
+        let end = now_ns();
+        shared.syncs.lock().unwrap().push(SyncEvent { start_ns: start, end_ns: end, exposure_ns: end - t0 });
+    }
+    Ok(())
+}
+
+fn fjall_writer(ks: fjall::Keyspace, shared: Arc<Shared>, rx: mpsc::Receiver<Req>) -> Result<(), String> {
+    let mut seq = 0u64;
+    while let Ok(req) = rx.recv() {
+        seq += 1;
+        let r = ks.insert(seq.to_be_bytes(), req.data).map_err(|e| e.to_string());
+        if r.is_ok() {
+            shared.mark_written(seq);
+        }
+        let failed = r.is_err();
+        let _ = req.reply.send(r.map(|_| seq));
+        if failed {
+            return Err("fjall insert failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn fjall_persister(db: fjall::Database, shared: Arc<Shared>, interval: Duration) -> Result<(), String> {
+    sync_loop(&shared, interval, || db.persist(fjall::PersistMode::SyncData).map_err(|e| e.to_string()))
+}
+
+fn log_writer(mut file: File, shared: Arc<Shared>, rx: mpsc::Receiver<Req>) -> Result<(), String> {
+    let mut seq = 0u64;
+    let mut frame = Vec::with_capacity(1 << 20);
+    while let Ok(req) = rx.recv() {
+        seq += 1;
+        frame.clear();
+        frame.extend_from_slice(&(req.data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(req.data).to_le_bytes());
+        frame.extend_from_slice(req.data);
+        let r = file.write_all(&frame).map_err(|e| e.to_string());
+        if r.is_ok() {
+            shared.mark_written(seq);
+        }
+        let failed = r.is_err();
+        let _ = req.reply.send(r.map(|_| seq));
+        if failed {
+            return Err("log write failed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Size of the preallocated file for the prewritten / fallocate variants.
+pub const PREALLOC_BYTES: u64 = 512 << 20;
+
+/// As `log_writer`, but writes each frame at the next offset inside a preallocated file (no size change).
+fn log_writer_at(file: File, shared: Arc<Shared>, rx: mpsc::Receiver<Req>) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    let mut seq = 0u64;
+    let mut off = 0u64;
+    let mut frame = Vec::with_capacity(1 << 20);
+    while let Ok(req) = rx.recv() {
+        seq += 1;
+        frame.clear();
+        frame.extend_from_slice(&(req.data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(req.data).to_le_bytes());
+        frame.extend_from_slice(req.data);
+        let r = if off + frame.len() as u64 > PREALLOC_BYTES {
+            Err("preallocated file full (use bursty mode)".to_string())
+        } else {
+            file.write_all_at(&frame, off).map_err(|e| e.to_string())
+        };
+        if r.is_ok() {
+            off += frame.len() as u64;
+            shared.mark_written(seq);
+        }
+        let failed = r.is_err();
+        let _ = req.reply.send(r.map(|_| seq));
+        if failed {
+            return Err("log write failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn log_syncer(file: File, shared: Arc<Shared>, interval: Duration) -> Result<(), String> {
+    sync_loop(&shared, interval, || file.sync_data().map_err(|e| e.to_string()))
+}

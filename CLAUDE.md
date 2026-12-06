@@ -111,7 +111,13 @@ The review's estimate for the full design: 1,800-2,600 production and 2,800-4,20
 
 ## 6. Open owner decisions
 
-1. After phase 0: build this crate, adopt fjall, or stay on redb (tuned)?
-2. Position contract (section 3).
-3. Power-loss window target (proposed: sync every 100 ms when dirty, stated as best effort).
-4. Physical deletion bound for reapable records as a stated guarantee.
+1. After phase 0: build this crate, adopt fjall, or stay on redb (tuned)? Open; Phase 0 results and a
+   recommendation are in `docs/results/phase0-write-speed.md`. Meanwhile (owner, 2026-12-05): "please continue
+   through spec review cycles as if we are proceeding with our own library. Just pause before starting to build."
+2. Position contract (section 3). Decided 2026-12-05: "a generation number or other offset jump after restart is
+   acceptable."
+3. Power-loss window target. Decided 2026-12-05: "100ms power loss window is acceptable (up to 500ms), but
+   presumably this should be configurable". Phase 0 measured the real window under heavy fsync load at
+   0.4-0.7 s with a 100 ms interval (one fsync can take hundreds of ms), so it is stated as best effort.
+4. Physical deletion bound for reapable records as a stated guarantee. Decided 2026-12-05: "Flexible, can relax if
+   it becomes an issue".
