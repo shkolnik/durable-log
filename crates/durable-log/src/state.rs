@@ -129,6 +129,8 @@ impl ReapBook {
 pub(crate) struct CheckpointReq {
     pub position: Option<Position>,
     pub at: FrameAt,
+    /// The final pass at close: the frame carries `CLOSE_MARK` (spec 9).
+    pub close: bool,
 }
 
 /// Internal frames bypass admission (spec 6.1).

@@ -236,10 +236,12 @@ fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn Loc
 /// a reap segment is unreaped, the reaper writes a reading at least once per pass, so the crash came at most about
 /// `reap_interval` after `R`. If the system clock is below `R` and a kept reap segment may hold an unexpired body,
 /// journal time starts at `R + reap_interval`: a record that expired before the crash then stays expired, and
-/// records may expire up to `reap_interval` early instead. Otherwise it starts at `max(system clock, R)`.
+/// records may expire up to `reap_interval` early instead. Otherwise it starts at `max(system clock, R)`. After a
+/// clean close the valid prefix ends with the close-marked `Checkpoint`, whose reading is the time of the stop, so
+/// there is no bump: repeated clean restarts never move journal time ahead.
 fn start_reading(env: &Env, options: &Options, rec: &crate::recovery::Recovered) -> i64 {
     let reading = rec.certified.clock_reading.max(rec.reap_clock);
-    if rec.reap_activated.is_empty() || env.clock.wall_nanos() >= reading {
+    if rec.clean_close || rec.reap_activated.is_empty() || env.clock.wall_nanos() >= reading {
         return reading;
     }
     let interval = i64::try_from(options.reap_interval.as_nanos()).unwrap_or(i64::MAX);

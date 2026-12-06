@@ -8,6 +8,9 @@
 pub(crate) const FRAME_HEAD: usize = 28;
 /// Room for one `Checkpoint` (88 bytes) and one `Reaped` (48 bytes) frame.
 pub(crate) const RESERVED_TAIL: u64 = 136;
+/// The seq field of the `Checkpoint` that `close` writes as its last frame (spec 5.2, 9). Every other seq-less
+/// frame carries 0. Readers that do not know the mark see an ordinary `Checkpoint`.
+pub(crate) const CLOSE_MARK: u64 = 1;
 pub(crate) const MAIN_MAGIC: u16 = 0xD1A6;
 pub(crate) const REAP_MAGIC: u16 = 0xD1A7;
 

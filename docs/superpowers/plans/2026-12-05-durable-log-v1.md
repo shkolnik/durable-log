@@ -1218,6 +1218,11 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 | `latest` reads every candidate's body (review m5) | `latest_walk_back_reads_one_body` |
 | No check of a `ReapRef`'s expiry against `expires-at` (review m8) | `reapref_expiring_after_its_segment` |
 | Thread counted only once it starts (review fixes, crash_sim flake) | `spawned_thread_counts_before_it_starts` |
+| Open bumps journal time after a clean close (re-review N1) | `clean_close_with_clock_behind_does_not_expire_early` |
+| `close` writes no close mark (re-review N1) | `clean_close_with_clock_behind_does_not_expire_early` |
+| Final pass skips its `Checkpoint` when nothing is new (re-review N1) | same; `sync::tests` (2 tests) |
+| Unnamed header below `next_reap_id` kept (re-review N3) | `torn_dedicated_activation_below_newer_segment_is_deleted` |
+| Read of history before the walk ignores its `ReapRef`s (re-review N3) | `bad_reap_header_is_corrupt` (fifth case) |
 
 Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 
@@ -1374,3 +1379,21 @@ threads that had not started yet; they then wrote a `Checkpoint` while the inspe
 `Checkpoint` made that visible. `Env::spawn` now counts the thread before the spawn. Seen by a diagnostic copy that
 delays each thread's start (journal writes after `stop` returned at seed 1; none with the fix), and guarded by
 `spawned_thread_counts_before_it_starts`.
+
+Gate 5 re-review fixes (2026-12-06): the final pass at close always writes a `Checkpoint`, with seq `CLOSE_MARK`
+(1). When the valid prefix ends with it, open starts journal time at `max(system clock, R)` with no
+`reap_interval` bump, so clean restarts with the clock behind no longer expire records early (N1; spec 5.2, 9). No
+format version change: older frames carry seq 0 and get the bump; older readers ignore the seq. Spec 9 states that
+the bump uses the new open's `reap_interval` (N2). A damaged reap header is deleted when no `ReapRef` in the valid
+prefix names it: the walk's refs, plus, unless its id is at or above the start's `next_reap_id`, a walk of the main
+segments before the walk start that reads their `ReapRef`s. Otherwise it is `Corrupt`. This replaces the "newest
+segment" case and both limits of spec 8.8 (N3). New tests: `clean_close_with_clock_behind_does_not_expire_early`,
+`torn_dedicated_activation_below_newer_segment_is_deleted` and a fifth case in `bad_reap_header_is_corrupt`
+(reap_recovery). The guard tests are in the gate 5 teeth table. Two test races, root-caused and fixed:
+- The new N3 test, run with the whole file, failed 5 times in 20 runs: the large append took seq 1 in id 2. Its one
+  poll got through acceptance when the preparer made the dedicated segment before the poll returned. The poll now
+  runs while the preparer holds at `preparer.after_fill`. `pending_dedicated_segment_not_reaped` had the same race
+  and gets the same fix.
+- `idle_journal_stops_checkpointing_after_reaping` failed once: `advance` waits only for the threads it woke, and
+  the reaper's kick can wake the sync thread again after it parked, so the last step could return before that
+  pass wrote its `Checkpoint`. The test now waits for the idle sleeper count first.
