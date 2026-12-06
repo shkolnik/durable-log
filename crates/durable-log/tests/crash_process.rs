@@ -1,0 +1,257 @@
+#![cfg(feature = "fault-injection")]
+//! Process crashes on real storage, checked by the witness (spec 16; plan gate 3, unit B).
+//!
+//! The test binary re-executes itself as a child that appends `record(seed, i)` in a loop and prints `ACK <position>
+//! <i>` per append and `BARRIER <position>` after every 50th append's barrier. The parent kills the child through
+//! its exact `Child` handle (or the child aborts at a failure point), then reopens the journal and checks the witness.
+//! A process crash keeps the page cache, so every acknowledged record must survive.
+
+mod support;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
+
+use durable_log::testing::scan_main;
+use durable_log::{Class, FailPoints, Journal, Options, Position, TestEnv};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use support::{KIB, MIB, Witness, record};
+
+/// Hang guard only: turns a hang into a failure. Never a timing assertion.
+const HANG: Duration = Duration::from_secs(60);
+/// The child stops on its own after this many records, so it can never fill the disk.
+const CHILD_MAX_RECORDS: u64 = 5_000;
+const ROLE: &str = "DLOG_CRASH_ROLE";
+const CHILD_DIR: &str = "DLOG_CRASH_DIR";
+const CHILD_SEED: &str = "DLOG_CRASH_SEED";
+const FAILPOINT_VAR: &str = "DLOG_FAILPOINT";
+/// SIGABRT on Linux.
+const SIGABRT: i32 = 6;
+
+/// 1 MiB segments so the child rolls over.
+fn options() -> Options {
+    let mut o = Options::default();
+    o.segment_size = MIB as u64;
+    o.max_record = 512 * KIB;
+    o.queue_bytes = 4 * MIB;
+    o
+}
+
+/// The child's body. Returns at once unless this process is a crash child.
+#[test]
+fn crash_child_entry() {
+    if std::env::var(ROLE).as_deref() != Ok("child") {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var(CHILD_DIR).expect("DLOG_CRASH_DIR"));
+    let seed: u64 = std::env::var(CHILD_SEED).expect("DLOG_CRASH_SEED").parse().expect("a numeric seed");
+    let env = TestEnv::real(FailPoints::from_env(FAILPOINT_VAR));
+    let journal = Journal::open_with(&dir, options(), &env).expect("child open");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let mut out = std::io::stdout().lock();
+    rt.block_on(async {
+        for i in 0..CHILD_MAX_RECORDS {
+            let p = journal.append(record(seed, i), Class::Durable).await.expect("child append");
+            // The parent closed the pipe: stop.
+            if writeln!(out, "ACK {p} {i}").and_then(|()| out.flush()).is_err() {
+                return;
+            }
+            if i % 50 == 49 {
+                journal.wait_durable(p).await.expect("child barrier");
+                if writeln!(out, "BARRIER {p}").and_then(|()| out.flush()).is_err() {
+                    return;
+                }
+            }
+        }
+        journal.close().await.expect("child close");
+    });
+}
+
+/// One line from the child.
+enum Line {
+    Ack(Position, u64),
+    Barrier(Position),
+}
+
+/// Parses an `ACK` or `BARRIER` line. The test harness may print other text, also on the same line before ours.
+fn parse(line: &str) -> Option<Line> {
+    let line = line.trim_end_matches('\n');
+    if let Some(at) = line.find("ACK ") {
+        let mut parts = line[at + 4..].split(' ');
+        let p = parts.next()?.parse().ok()?;
+        let i = parts.next()?.parse().ok()?;
+        return Some(Line::Ack(p, i));
+    }
+    if let Some(at) = line.find("BARRIER ") {
+        return Some(Line::Barrier(line[at + 8..].parse().ok()?));
+    }
+    None
+}
+
+/// Starts the child on a journal in `dir`, with `failpoint` (or none) in `DLOG_FAILPOINT`.
+fn spawn_child(dir: &Path, seed: u64, failpoint: Option<&str>) -> Child {
+    let exe = std::env::current_exe().expect("the test binary");
+    let mut cmd = Command::new(exe);
+    cmd.args(["crash_child_entry", "--exact", "--nocapture"])
+        .env(ROLE, "child")
+        .env(CHILD_DIR, dir)
+        .env(CHILD_SEED, seed.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match failpoint {
+        Some(spec) => cmd.env(FAILPOINT_VAR, spec),
+        None => cmd.env_remove(FAILPOINT_VAR),
+    };
+    cmd.spawn().expect("spawn the crash child")
+}
+
+/// Reads the child's stdout on a thread: each parsed line is sent; the channel closes at end of file. Only complete
+/// lines count: a line cut by the kill was never fully printed.
+fn read_lines(child: &mut Child) -> Receiver<Line> {
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match reader.read_line(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(_) if !buf.ends_with('\n') => return,
+                Ok(_) => {
+                    if let Some(line) = parse(&buf)
+                        && tx.send(line).is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Collects the child's stderr on a thread, for failure messages.
+fn read_stderr(child: &mut Child) -> thread::JoinHandle<String> {
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    })
+}
+
+fn note(w: &mut Witness, line: Line) {
+    match line {
+        Line::Ack(p, i) => w.acked(p, i),
+        Line::Barrier(p) => w.barrier(p),
+    }
+}
+
+/// Receives every remaining line until the child's stdout closes. Then marks the next record in flight: the child
+/// appends one record at a time and prints every acknowledgement in order, so records `0..n` are acknowledged and
+/// record `n` may have been written before the child died without its line.
+fn drain(rx: &Receiver<Line>, w: &mut Witness) {
+    loop {
+        match rx.recv_timeout(HANG) {
+            Ok(line) => note(w, line),
+            Err(RecvTimeoutError::Disconnected) => {
+                w.inflight(w.acked_count() as u64);
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => panic!("the child's stdout stayed open"),
+        }
+    }
+}
+
+/// Checks the journal in `dir` after the child died. A process crash keeps the page cache, so every acknowledged
+/// record must be present: first in a plain scan before any reopen, then after a reopen with recovery.
+fn verify(seed: u64, what: &str, dir: &Path, w: &Witness, status: ExitStatus, stderr: &str) {
+    let ctx =
+        || format!("seed {seed} ({what}), child {status}, {} acked, {} barriers", w.acked_count(), w.barrier_count());
+    let real = TestEnv::real(FailPoints::new());
+    let all_acked = w.max_acked();
+    let before = scan_main(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan before reopen: {e}", ctx()));
+    if let Err(msg) = w.check_survivors(seed, &before, all_acked) {
+        panic!("{}: before reopen: {msg}\nchild stderr:\n{stderr}", ctx());
+    }
+    let journal = Journal::open(dir, options()).unwrap_or_else(|e| panic!("{}: reopen failed: {e}", ctx()));
+    let generation = journal.info().generation;
+    let after = scan_main(&*real.storage, dir).unwrap_or_else(|e| panic!("{}: scan after reopen: {e}", ctx()));
+    let checked = w.check(seed, &after, all_acked, generation);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") })
+        .unwrap_or_else(|e| panic!("{}: close after reopen: {e}", ctx()));
+    if let Err(msg) = checked {
+        panic!("{}: after reopen: {msg}", ctx());
+    }
+}
+
+/// The child appends until the parent has read `K` lines (K from the seed), then the parent kills it with SIGKILL
+/// through its `Child` handle. 50 iterations.
+#[test]
+fn sigkill_child_witness() {
+    for iteration in 0..50u64 {
+        let seed = 1_000 + iteration;
+        let k = StdRng::seed_from_u64(seed).random_range(1..=400usize);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("j");
+        let mut child = spawn_child(&dir, seed, None);
+        let rx = read_lines(&mut child);
+        let stderr = read_stderr(&mut child);
+        let mut w = Witness::new();
+        let mut early_end = false;
+        for _ in 0..k {
+            match rx.recv_timeout(HANG) {
+                Ok(line) => note(&mut w, line),
+                Err(RecvTimeoutError::Disconnected) => {
+                    early_end = true;
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("seed {seed}: the child printed nothing for a long time");
+                }
+            }
+        }
+        // Kill this exact child, never by name or pattern.
+        child.kill().expect("kill the child");
+        let status = child.wait().expect("wait for the child");
+        // Lines the child printed before it died are acknowledgements too.
+        drain(&rx, &mut w);
+        let stderr = stderr.join().unwrap_or_default();
+        assert!(!early_end, "seed {seed}: the child ended before {k} lines ({status}):\n{stderr}");
+        assert_eq!(status.signal(), Some(9), "seed {seed}: the child was not killed: {status}\n{stderr}");
+        assert!(w.acked_count() >= 1, "seed {seed}: no acknowledgements");
+        verify(seed, "SIGKILL", &dir, &w, status, &stderr);
+    }
+}
+
+/// The child aborts at a seeded hit of `sync.before_publish`: after a sync and its `Checkpoint`, before the barrier
+/// is released.
+#[test]
+fn abort_at_failpoint_witness() {
+    for iteration in 0..10u64 {
+        let seed = 2_000 + iteration;
+        let k = StdRng::seed_from_u64(seed).random_range(0..=6u64);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("j");
+        let spec = format!("sync.before_publish:abort:{k}");
+        let mut child = spawn_child(&dir, seed, Some(&spec));
+        let rx = read_lines(&mut child);
+        let stderr = read_stderr(&mut child);
+        let mut w = Witness::new();
+        drain(&rx, &mut w);
+        let status = child.wait().expect("wait for the child");
+        let stderr = stderr.join().unwrap_or_default();
+        assert_eq!(status.signal(), Some(SIGABRT), "seed {seed} ({spec}): the child did not abort: {status}\n{stderr}");
+        verify(seed, &spec, &dir, &w, status, &stderr);
+    }
+}
