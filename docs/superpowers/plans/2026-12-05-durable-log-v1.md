@@ -1008,6 +1008,8 @@ or skipped)`; a position in another generation than the catalog knows returns `U
   all: `open_handles()` never exceeds 4 + 4 + 2); `index_bounds_lookup_reads` (second lookup in a segment: at most 2
   `Read` ops); `latest_returns_last_visible`; `durable_flag`; `reads_after_failed` (inject a SyncData failure:
   `read` still returns visible records, `durable` false for the unsynced ones); RF1 `zero_and_max_size_read_back`.
+  Review fixes: `record_out_of_seq_order_is_corrupt`; `frames_ending_before_the_last_visible_record_are_corrupt`;
+  unit tests `walk_notes_stay_within_the_index_spacing` and `index_lists_have_no_holes`.
 - [ ] FAIL, implement, PASS. Commit `Reads, handle cache and sparse index`.
 
 ### Unit B (after A): followers
@@ -1033,7 +1035,10 @@ or drop.
 - [ ] **Tests first:** `follower_sees_every_record_once` (5,000 appends; collected equals appended, in order);
   `wakeup_between_read_and_wait_is_not_lost` (follower caught up; hold `follow.after_read` on an empty read; append;
   release; `next_batch` returns the new record); `slow_follower_catches_up`; `follower_ends_on_close`;
-  `follower_does_not_keep_journal_alive`; `follower_does_not_block_close`.
+  `follower_does_not_keep_journal_alive`; `follower_does_not_block_close`. Review fixes:
+  `record_published_before_close_is_returned` and `record_published_before_failure_is_returned` (hold
+  `follow.before_end_check`; append, then close or fail; release: the record comes before the end);
+  `batch_published_after_failure_comes_on_a_later_call`.
 - [ ] FAIL, implement, PASS. Commit `Followers`.
 
 ### Gate 4 teeth
@@ -1044,6 +1049,13 @@ or drop.
 | Skip the sealed-segment continuity check | `sealed_segment_continuity_checked` |
 | Follower marks the watch seen after reading | `wakeup_between_read_and_wait_is_not_lost` |
 | Handle cache never evicts | `handle_cache_is_bounded` |
+| `changed` ends on `Closed` without checking the watch again | `record_published_before_close_is_returned` |
+| `changed` ends on `Failed` without checking the watch again | `record_published_before_failure_is_returned` |
+| A sync pass keeps its file handles until it returns | `handle_cache_is_bounded` (fails 215 of 960 loaded runs) |
+| A walk notes every record frame | `walk_notes_stay_within_the_index_spacing` |
+| A walk from an entry starts or extends an index list past a gap | `index_lists_have_no_holes` |
+| Skip the seq check inside a segment | `record_out_of_seq_order_is_corrupt` |
+| Skip the visible-end seq check | `frames_ending_before_the_last_visible_record_are_corrupt` |
 
 Long-run: `for i in $(seq 1 200); do cargo test -q -p durable-log --features fault-injection --test follow ||
 break; done`.
@@ -1248,3 +1260,19 @@ Gate 2 final review (2026-12-06), left open on purpose:
   guard for that row is `internal_frame_kick_only_syncs`.
 - In the writer, one request sits on the stack between `pop_front` and `done.push_back`; a panic in `encode_main`
   there (allocation only) drops its sender before `Drop` fails the journal.
+
+Gate 4 review fixes (2026-12-06): `Follower::changed` reads the lifecycle, then checks the watch again, so a record
+published just before close or failure is returned before the end (new failure point `follow.before_end_check`);
+`Follower` documents how it ends and that read errors repeat at the same cursor. A sync pass drops its file handles
+before it publishes, so `handle_cache_is_bounded` reads a settled baseline. A walk keeps index notes at the index
+spacing; index lists start only from the segment start and grow only without gaps; a walk that reaches the visible
+end must have passed the last visible record. The new tests are in the gate 4 test lists and teeth table.
+
+Gate 4 review, left open (for gates 5 and 6):
+- The book holds a handle for every unsynced rolled segment. With tiny segments and a paused clock the journal's
+  own handle count is not bounded by `open_files` (a reviewer saw 19).
+- Only the current segment's handle is pinned per batch. Revisit with reaping: opening a later segment after its
+  unlink gives `Io`.
+- `UnknownPosition` for a target below the first segment is built from `(first.generation, target)`; unreachable
+  until reaping removes the first segments.
+- `check_position` in `read.rs` repeats the next-seq logic in `journal.rs`; share it.
