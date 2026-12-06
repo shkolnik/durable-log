@@ -18,9 +18,10 @@ use crate::storage::StorageFile;
 /// under `catch_unwind` and signals exit. Idle waits are `Clock::sleep_until(next, &shared.sync_kick)` only; a
 /// woken tick never blocks on anything that waits for time (the idle-wait rule).
 ///
-/// A pass certifies (capture, sync, `Checkpoint`, publish) only for a certify reason: a timer tick, a barrier or the
-/// size trigger (`Shared::certify_wanted`), the reaper's `checkpoint_wanted`, or the final pass. A pass woken only by
-/// the writer's kick after an internal frame syncs that frame and stops, so passes do not chain (spec 5.4).
+/// A pass certifies (capture, sync, `Checkpoint`, publish) only for a certify reason: a timer tick (any wake at or
+/// past the deadline, even one a pending kick returned), a barrier or the size trigger (`Shared::certify_wanted`),
+/// the reaper's `checkpoint_wanted`, or the final pass. A pass woken only by the writer's kick after an internal
+/// frame syncs that frame and stops, so passes do not chain (spec 5.4).
 ///
 /// It exits after its final pass once the writer set `drained`, or at once when the journal failed. On every exit,
 /// panics included, it sets `sync_done` and sends `Wake`.
@@ -49,9 +50,10 @@ pub(crate) fn run_sync(shared: Arc<Shared>, env: Env, opts: SyncOpts, writer: Wr
         let wake = clock.sleep_until(next, &shared.sync_kick);
         // Consumed after the wake and before the capture. A reason set later also kicked, so the next wake sees it.
         let wanted = shared.certify_wanted.swap(false, Ordering::SeqCst);
-        certify = Some(wake == Wake::Deadline || wanted);
-        // Fixed rate: a kick does not move the schedule, and ticks missed during a slow sync are skipped.
+        // A passed deadline is a tick whatever the wake: a kick pending when a long pass ends must not hide it.
         let now = clock.now();
+        certify = Some(wake == Wake::Deadline || now >= next || wanted);
+        // Fixed rate: a kick does not move the schedule, and ticks missed during a slow sync are skipped.
         while next <= now {
             next += opts.interval;
         }
@@ -674,6 +676,38 @@ mod tests {
         rig.append(SegmentKind::Main, 40, Some(2));
         rig.tick(INTERVAL);
         assert_eq!(rig.counting.deadlines.load(Ordering::SeqCst), 2);
+        assert_eq!(rig.durable(), pos(2));
+        rig.finish();
+    }
+
+    /// Gate 2 re-review MJ1: a pass outlasts an interval and the writer's kick is pending when it ends. The deadline
+    /// has passed, so the next wake is a tick and certifies, whatever woke it.
+    #[test]
+    fn pending_kick_does_not_swallow_a_tick() {
+        let rig = Rig::start(Answer::Manual);
+        rig.append(SegmentKind::Main, 40, Some(1));
+        rig.kick();
+        // The pass waits for this reply: held without a `Hold` point, so `advance` is allowed.
+        let (req, reply) = rig.next_checkpoint();
+        assert_eq!(req.position, pos(1));
+        assert_eq!(rig.clock.sleepers(), 0);
+        rig.clock.advance(INTERVAL);
+        rig.append(SegmentKind::Main, 40, Some(2));
+        // As the writer kicks after a `Checkpoint` frame: no certify reason of its own.
+        rig.shared.sync_kick.kick();
+        reply.expect("reply").send(InternalReply::Written(FrameAt::default())).unwrap();
+        // The next pass either asks for a `Checkpoint` (answered here) or parks without one.
+        let mut asked = Vec::new();
+        let deadline = Instant::now() + HANG;
+        while rig.clock.sleepers() == 0 {
+            assert!(Instant::now() < deadline, "the sync thread never parked");
+            if let Ok(Event::Checkpoint(req, Some(reply))) = rig.events.try_recv() {
+                asked.push(req.position);
+                reply.send(InternalReply::Written(FrameAt::default())).unwrap();
+            }
+            thread::yield_now();
+        }
+        assert_eq!(asked, vec![pos(2)], "the tick that passed during the pass did not certify");
         assert_eq!(rig.durable(), pos(2));
         rig.finish();
     }

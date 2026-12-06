@@ -779,13 +779,59 @@ fn admission_waiters_fail_when_the_writer_dies() {
     }
     assert!(is_failed(&fx.block(first).unwrap()));
     drop(waiters);
-    // Unwinding drops the batch's reply senders before the writer's own guard runs, so the first cause is either
-    // the panic or the caller seeing its reply channel lost (both are failure causes, spec 7).
+    // The writer keeps its batch in itself, so its drop fails the journal with the panic before any reply sender
+    // drops: the caller never sees its reply channel lost first.
     let closed = fx.close();
-    assert!(
-        matches!(&closed, Err(Error::Failed(c)) if c.what.contains("panicked") || c.what.contains("reply channel")),
-        "{closed:?}"
-    );
+    assert!(matches!(&closed, Err(Error::Failed(c)) if c.what == "writer thread panicked"), "{closed:?}");
+}
+
+/// Records the journal's failure cause at the moment it is dropped.
+struct DropProbe {
+    check: Box<dyn Fn() -> Option<String> + Send>,
+    seen: Arc<Mutex<Option<Option<String>>>>,
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        *self.seen.lock().unwrap() = Some((self.check)());
+    }
+}
+
+/// Gate 2 re-review minor 2: the writer panics with requests of its batch still in hand (here during a rollover).
+/// It fails the journal with the panic before any of them is dropped, so no caller can see its reply channel lost
+/// while the journal still looks open.
+#[test]
+fn writer_panic_fails_the_journal_before_its_batch_drops() {
+    let fx = open(31, small_segments());
+    wait_for("spare 2", || fx.sim.exists(&seg_path(2)).unwrap());
+    let big = |i: u64| vec![i as u8; 256 * KIB];
+    // Three per segment: the next big record needs a rollover.
+    for i in 0..3u64 {
+        assert_eq!(fx.append(big(i)).unwrap(), g1(i + 1));
+    }
+    fx.env.failpoints.set("writer.activate_header", FailAction::Panic, 0);
+    let (gate, entered, go) = writer_gate();
+    let j = fx.journal.clone();
+    let held = fx.rt.spawn(async move { j.append_observed(vec![7], Class::Durable, gate).await });
+    entered.recv_timeout(HANG).expect("the writer never ran the observer");
+    // The next batch: one append that needs the rollover, and one behind it whose observer is never run.
+    let mut needs_spare = Box::pin(fx.journal.append(big(9), Class::Durable));
+    assert!(poll_once(needs_spare.as_mut()).is_pending());
+    let seen = Arc::new(Mutex::new(None));
+    let probe = DropProbe { check: Box::new(durable_log::testing::failure_check(&fx.journal)), seen: seen.clone() };
+    let mut behind = Box::pin(fx.journal.append_observed(vec![8], Class::Durable, move |_| drop(probe)));
+    assert!(poll_once(behind.as_mut()).is_pending());
+    go.send(()).unwrap();
+    assert_eq!(fx.block(held).unwrap().unwrap(), g1(4));
+    let threads = fx.env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    let panicked = Some("writer thread panicked".to_string());
+    assert_eq!(*seen.lock().unwrap(), Some(panicked), "a request was dropped before the journal failed");
+    for r in [fx.block(needs_spare), fx.block(behind)] {
+        assert!(matches!(&r, Err(Error::Failed(c)) if c.what == "writer thread panicked"), "{r:?}");
+    }
+    let closed = fx.close();
+    assert!(matches!(&closed, Err(Error::Failed(c)) if c.what == "writer thread panicked"), "{closed:?}");
 }
 
 /// Gate 2 review M4: with no spare and a full disk, the append that needs a new segment and every append already
@@ -845,6 +891,30 @@ fn wait_durable_accepts_a_position_its_observer_holds() {
     assert_eq!(fx.block(append).unwrap().unwrap(), p);
     fx.block(barrier).unwrap();
     assert!(fx.journal.durable() >= Some(p));
+    fx.close().unwrap();
+}
+
+/// Gate 2 re-review minor 1: an observer that panics does not consume its seq, so the position it was offered is not
+/// issued. A barrier on it is refused at once, not left to wait for a later record that takes the same seq.
+#[test]
+fn observer_panic_withdraws_the_offered_position() {
+    let fx = open(30, Options::default());
+    assert_eq!(fx.append(record(30, 0)).unwrap(), g1(1));
+    let (pos_tx, pos_rx) = std::sync::mpsc::channel();
+    let observer = move |p: Position| {
+        let _ = pos_tx.send(p);
+        panic!("observer");
+    };
+    let refused = fx.block(fx.journal.append_observed(record(30, 1), Class::Durable, observer));
+    assert!(matches!(refused, Err(Error::ObserverPanicked)), "{refused:?}");
+    let p = pos_rx.recv_timeout(HANG).expect("the observer never ran");
+    assert_eq!(p, g1(2));
+    let mut barrier = Box::pin(fx.journal.wait_durable(p));
+    match poll_once(barrier.as_mut()) {
+        Poll::Ready(Err(Error::UnknownPosition(q))) => assert_eq!(q, p),
+        other => panic!("a barrier on a withdrawn position returned {other:?}"),
+    }
+    drop(barrier);
     fx.close().unwrap();
 }
 

@@ -289,8 +289,10 @@ on this thread.
   3. If `P` is above `durable`: ask the writer to append a `Checkpoint` for it and wait for the writer's reply
      (section 6.1), then publish `durable = P` on a watch channel (barriers waiting for `<= P` complete). Internal
      waiters (the reaper waiting for its `Reaped` frame) wait for a synced offset, not a position.
-- Step 3 runs only for a certify reason: a tick, a waiting barrier, the size trigger or the final pass at close. A
-  wake by the writer's kick after an internal frame runs steps 1 and 2 only (section 5.4).
+- Step 3 runs only for a certify reason: a tick, a waiting barrier, the size trigger, the final pass at close, or the
+  reaper asking for a fresh clock reading (section 9; that `Checkpoint` is written even when `P` is not above
+  `durable`). A wake at or past the tick's deadline counts as the tick, even if a pending kick ended the wait. A
+  wake by the writer's kick after an internal frame, alone, runs steps 1 and 2 only (section 5.4).
 - `wait_durable(position)` (the barrier) returns once `durable >= position`, or an error if the journal failed. A
   position from an earlier generation that survived recovery is already durable; a lost one returns `PositionLost`.
   `append_durable(record)` is `append` then `wait_durable`.
