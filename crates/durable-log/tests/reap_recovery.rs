@@ -911,3 +911,22 @@ fn reapref_expiring_after_its_segment() {
         }
     }
 }
+
+/// Spec 9: a kept reap segment's activation time counts as a clock reading at open. After a long idle period with
+/// no reading in the log, a reapable append activates a segment and a kill comes before any newer reading. With the
+/// clock behind at the next open, journal time restarts after that activation, not at the old reading, so the
+/// record expires one TTL of running time after its append.
+#[test]
+fn reopen_clock_starts_after_reap_activation() {
+    let mut fx = open(17);
+    fx.step(Duration::from_secs(1000));
+    let r = fx.reap(bytes(1, 64));
+    assert_eq!(ref_of(&fx.cache_frames(), r).3, fx.t0 + nanos(Duration::from_secs(1000) + TTL));
+    fx.kill();
+    fx.clock.set_wall(fx.t0 - nanos(Duration::from_secs(3600)));
+    fx.reopen();
+    assert_eq!(fx.positions(), vec![r]);
+    fx.step(TTL);
+    assert_eq!(fx.positions(), Vec::<Position>::new(), "journal time restarted below the reap segment's activation");
+    fx.close();
+}

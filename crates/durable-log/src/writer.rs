@@ -410,9 +410,10 @@ impl Writer {
                 Some(spare) => spare,
                 None => self.wait_for_spare(&preparer)?,
             };
-            // Reap ids are activated in increasing order, so `Reaped.through` never has to wait for a segment
-            // activated after a later one expired. A spare made before a dedicated segment with a higher id is
-            // dropped instead (it holds no body).
+            // Standard spares are activated in increasing id order, so `Reaped.through` never waits for a spare
+            // activated after a later segment expired. A spare made before a dedicated segment with a higher id is
+            // dropped instead (it holds no body). A dedicated segment itself can be activated after higher ids;
+            // segments above it then wait for it (spec 9).
             let newest = {
                 let reap = lock(&self.shared.reap);
                 reap.activated.keys().next_back().copied().unwrap_or(0).max(reap.reaped_through)

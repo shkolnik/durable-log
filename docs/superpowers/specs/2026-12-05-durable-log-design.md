@@ -359,9 +359,9 @@ before E's in the range to its end, so when E has crossed into a later segment a
      8-byte boundary, for a valid `Checkpoint` (salted CRC) naming a position above E. If one exists, records below
      its certified position were lost: `Corrupt`.
    - Each `ReapRef` at or below the certified position must point into a reap segment that exists with a valid,
-     activated header (with `expires-at`) and a body frame whose position matches, or into one covered by the final
-     `reaped_through`. Otherwise `Corrupt`. Above the certified position, a failed check (including a reap header
-     that still reads as spare) ends the valid prefix there.
+     activated header (with `expires-at` at or above the `ReapRef`'s expiry) and a body frame whose position
+     matches, or into one covered by the final `reaped_through`. Otherwise `Corrupt`. Above the certified position,
+     a failed check (including a reap header that still reads as spare) ends the valid prefix there.
    - Missing ids, damaged headers, spare headers between activated segments, and non-zero bytes that are not frames
      are `Corrupt` at or below the certified position; above it they end the prefix.
    Apart from the table rewrite of step 2, nothing is changed before this step completes. Inspect mode skips the
@@ -386,8 +386,17 @@ before E's in the range to its end, so when E has crossed into a later segment a
 8. Reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker
    and the unlink, or the unlink was not durable), and those whose header was never activated (no accepted
    `ReapRef` can name one: 8.5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a stale
-   body is a secret to delete), and those whose header does not parse with an id above every id a walked `ReapRef`
-   names (a torn activation; any other damaged or foreign header is `Corrupt`); fsync `reap/`. No reap segment is
+   body is a secret to delete), and those whose header does not parse and can only be a torn activation; fsync
+   `reap/`. A header that does not parse is a torn activation when no walked `ReapRef` names its id and either its
+   id is at or above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when that
+   checkpoint was written, so every `ReapRef` that could name it lies in the walk, and there is none: deleting it
+   loses nothing), or its id is above every id a walked `ReapRef` names and no reap segment with a higher id has a
+   valid activated header (it is the newest reap segment, as one whose activation a crash cut is). Any other
+   damaged header, and any header with another journal's salt, is `Corrupt`. What remains: damage to the header of
+   the newest reap segment, allocated before the walk's starting checkpoint and with every `ReapRef` to it before
+   the walk, reads as a torn activation and is deleted; a later read of one of its unexpired records then returns
+   `Corrupt`. And a crash that tears the activation of a dedicated segment activated after a higher id (section 9)
+   reads as `Corrupt` when the dedicated id was allocated before the walk's starting checkpoint. No reap segment is
    resumed: the writer activates a new one for the next reapable append. The next reap id is `max(next_reap_id,
    highest id on disk + 1, reaped_through + 1, highest id named by any walked ReapRef + 1)`, counted before any
    deletion, `.tmp` files included.
@@ -429,19 +438,43 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
      id covers the current spare, the writer drops it and the preparer makes a new spare with a higher id.
   3. Unlink those segments, then fsync `reap/`.
   Readers that still hold an unlinked segment open keep its blocks until they release it (section 10).
-- Stated bound (target, D4): physically unlinked within `reap_ttl + reap_roll + reap_interval` plus the time a reader
-  pins it, while the journal is running; at the next open if it was stopped or failed. Unlinking frees blocks; it does
-  not overwrite them.
+- Stated bound (target, D4, relaxed as owner decision 4 allows): `Reaped.through` is a prefix, so a reap segment
+  is unlinked only once it and every activated segment below it have expired and no lower id is still held by a
+  pending large append. While the journal runs, a segment is unlinked within `reap_interval` after the latest
+  `expires-at` among itself and the activated segments below it, plus the time a reader pins it. With one TTL and no
+  pending large append, that is within `reap_ttl + reap_roll + reap_interval` after the last append into it. Two
+  cases stretch it:
+  - After a reopen with a shorter TTL, new segments wait for older ones with a later `expires-at`, up to the older
+    segments' own bound.
+  - A large reapable append holds its dedicated id from the start of its preparation until it is accepted or
+    dropped (section 6.1). Standard segments activated meanwhile get higher ids and wait for it: once activated, the
+    dedicated segment must expire too. Their bound grows by up to the time the append stayed pending.
+  If the journal was stopped or failed, the segment goes at the next open. Unlinking frees blocks; it does not
+  overwrite them.
 - Clock: expiry uses wall-clock time so it survives restarts, through a journal clock that never goes back and never
   freezes. Journal time is `max(system clock, last reading + monotonic time elapsed since that reading)`; the
-  reading is carried in every `Checkpoint`, `GenerationStart` and `Reaped` frame, and the monotonic part restarts at
-  each open. While the system clock is behind journal time and an unreaped reap segment exists, each reaper pass
-  persists a fresh reading (a `Checkpoint`), so a kill after a long idle period cannot restart journal time from an
-  old reading. So:
-  - a clock stepping back never makes an expired record readable again;
+  reading is carried in every `Checkpoint`, `GenerationStart` and `Reaped` frame and in each reap segment's
+  activation header, and the monotonic part restarts at each open. While an activated reap segment is unreaped,
+  every reaper pass asks for a fresh reading (a `Checkpoint`); passes start `reap_interval` apart, or back to back
+  when one runs longer. With nothing left to reap, an idle journal writes nothing. At open, let R be the newest
+  reading recovery found (in the valid prefix, or as the activation time of a reap segment it kept). If the system
+  clock is below R and an unreaped reap segment exists, journal time starts at `R + reap_interval`; otherwise at
+  `max(system clock, R)`. R lags a crash by at most `reap_interval` plus a lag L: how much longer than
+  `reap_interval` the last reaper pass ran, plus the time the sync thread took to write its `Checkpoint` (one slow
+  fsync under load) and, for a power loss, to sync it. A `Checkpoint` that finds no room (section 5.4) is skipped
+  and adds a pass. So:
+  - while the journal runs, a clock stepping back never makes an expired record readable again;
+  - across a crash, an expired record can be readable again only if the system clock at the next open is behind
+    the time of the crash. With the clock below R, only a record that expired less than L before the crash; with
+    the clock at or above R, only one that expired after that clock reading, less than `reap_interval` plus L
+    before the crash. It is hidden again once journal time passes its expiry, at most that long after the open, and
+    the reaper deletes it on its usual bound;
+  - an open with the clock below R moves journal time up to `reap_interval` ahead, so records may expire that much
+    early (the safe direction); repeated opens like that add up;
   - a clock stepping far forward and then corrected neither freezes expiry nor stops it: journal time keeps running
     at the real rate from the high reading (records appended before the jump expire early, which cannot be undone);
-  - time the journal spends stopped while the system clock is behind its last reading does not count toward expiry.
+  - time the journal spends stopped while the system clock is behind its last reading counts toward expiry for at
+    most `reap_interval` per open.
   Sync ticks and timeouts use the monotonic clock. Both clocks come through an injectable `Clock` so tests never wait
   on real time.
 - Cost with defaults and a 24 h TTL: `reap_roll` is 10 min, so at most about 150 reap segments of 1 MiB exist at
@@ -465,9 +498,14 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   otherwise it is `Corrupt`, never a short or empty batch.
 - API: `read(start, limits) -> Batch { records, next }`, where `start` is `Start::Beginning`, `Start::At(Position)`
   or `Start::After(Position)`, `limits` caps records and bytes, and `next` is the cursor to continue from (it
-  advances past skipped gaps, so a reader always makes progress). `latest()` returns the last visible record a read
-  would return: it skips expired and reaped records like any read, and is `None` only when no visible record is left
-  (section 19, gate 5 unit C).
+  advances past skipped gaps, so a reader always makes progress). Skipped records do not count toward the limits,
+  so one batch passes a whole run of them, however long: a batch's time is not bounded by its limits (accepted for
+  v1). `latest()` returns the last visible record a read would return: it skips expired and reaped records like any
+  read, and is `None` only when no visible record is left (section 19, gate 5 unit C). When the newest records are
+  skipped it walks back a segment at a time; in each segment it notes the last candidate frame and reads only that
+  record's bytes.
+- A reader never caches a handle on a reap segment at or below `reaped_through`: the reaper raises it before the
+  unlink and evicts the cached handle after it, so no cached handle outlives an unlink.
 - Followers: `follow(start)` returns a `Follower` whose `next_batch().await` returns the next records, waiting on the
   visible-state watch when caught up. A watch keeps only the newest value, so a slow follower never misses a wake-up;
   it reads more next time (requirement 4). The file reads behind `next_batch` run under `tokio::task::spawn_blocking`
@@ -762,9 +800,12 @@ At a segment boundary the walk now accepts a `GenerationStart` at least as high 
 - `Reaped.through` is the highest *activated* segment that has expired with no unexpired one below it. Never-activated
   ids below it are covered; ids above it are not. Covering every never-activated id would reap the idle spare, and
   the preparer would remake it, on every pass.
-- Reap ids are activated in increasing order: the writer drops a spare whose id is at or below the newest activated
-  id (a spare made before a dedicated segment). Otherwise a spare activated late could hold a lower id than an
-  expired dedicated segment and delay its unlink past the bound.
+- Standard spares are activated in increasing id order: the writer drops a spare whose id is at or below the newest
+  activated id (a spare made before a dedicated segment). Otherwise a spare activated late could hold a lower id
+  than an expired dedicated segment and delay its unlink past the bound. A dedicated segment is not covered by this:
+  its id is allocated when its large append starts, and it is activated when the append is accepted, after any
+  standard segment activated meanwhile. The clamp keeps those higher segments unreaped until it has expired, so
+  their bound grows by the time the append stays pending (9; corrected by the gate 5 review fixes).
 - The writer also clamps `through` below the lowest activated segment that has not expired, so no stale view of the
   reaper's can cover a live segment. A clamped `through` that covers nothing new writes no frame (`Unchanged`).
 - An expired active segment needs no separate retire request: no new body fits its `expires-at`, so the reaper
@@ -781,12 +822,14 @@ At a segment boundary the walk now accepts a `GenerationStart` at least as high 
 - A reap header can tear at a crash like any write. A header that does not parse, with an id above every id a walked
   `ReapRef` names, is a torn activation: step 8 deletes it. At or below such an id, or with another journal's salt,
   it is `Corrupt`. Limit: bit rot in the header of an old reap segment whose `ReapRef`s lie before the walk start,
-  and whose id is above every walked one, cannot be told from a torn activation and is deleted.
+  and whose id is above every walked one, cannot be told from a torn activation and is deleted. (The gate 5 review
+  fixes replaced this rule; see there and 8.8.)
 - The next reap id counts every reap file on disk, `.tmp` included, before step 8 deletes any, so no id is reused.
 - Step 7 rewrites and syncs the reap headers and bodies before the main segments.
 - The inspector reports a reap segment covered by `reaped_through` that still exists as state `reaped`, not as a
   problem: a crash between the `Reaped` frame and the unlink leaves it legally.
 - Recovery does not check a `ReapRef`'s expiry against its segment's `expires-at`; the append path enforces it.
+  (The gate 5 review fixes added the check.)
 
 **Gate 5 unit C (2026-12-06).** Settled while testing reads at gaps (10, 11):
 - `latest()` returned `None` when the last visible record was an expired reapable one, though earlier records were
@@ -797,3 +840,21 @@ At a segment boundary the walk now accepts a `GenerationStart` at least as high 
   position is an error. Skipped records do not count toward `max_records` or `max_bytes`, so one batch passes a
   whole run of them, however long. A batch of only skipped records is empty and moves `next` past the run; a
   follower then waits on the watch instead of reading again.
+
+**Gate 5 review fixes (2026-12-06).** Findings and what changed:
+
+| # | Finding | Change |
+|---|---|---|
+| M1 | After a kill, a system clock behind at reopen made an expired record readable again: a reading was persisted only while the clock was behind, and open restarted from the last one. | Every reaper pass persists a reading while a reap segment is unreaped; reap activation headers count as readings; with the clock below the newest reading, open starts at it plus `reap_interval`. The window left is stated exactly (9). |
+| m1 | The stated bound failed after a reopen with a shorter TTL. | Bound restated: a segment waits for the activated segments below it (9). |
+| m2 | "Reap ids are activated in increasing order" is false for dedicated segments. | Texts fixed; a pending large append stretches the bound of later segments (9). |
+| m3 | A damaged reap header was deleted when its id was above every walked one, so bit rot in an old header could delete live bodies. | Deleted only when unnamed and at or above the walk start's `next_reap_id`, or the newest reap segment above every named id; else `Corrupt`. Remaining limits stated (8.8). |
+| m4 | A reader could cache a handle on a reap segment the reaper had just unlinked. | No cached handle at or below `reaped_through`; evict after the unlink (10). |
+| m5 | `latest()` walking back read every live body in the segment. | It notes the last candidate frame and reads one body (10). |
+| m6 | A batch's skipped run is unbounded. | Accepted for v1; stated (10). |
+| m8 | Recovery did not check a `ReapRef`'s expiry against its segment's `expires-at`. | Checked: `Corrupt` at or below certified, prefix end above (8.5). |
+
+The reviewer's M1 rule (start at the reading plus `reap_interval` only when the clock is below it) is kept as
+asked, so a normal restart with a correct clock does not move journal time. The m3 rule adds a second case (the
+newest segment, above every named id) to the reviewer's: a spare allocated before the walk's starting checkpoint and
+torn while it is activated is a legal crash state in the simulator, and the reviewer's rule alone made it `Corrupt`.

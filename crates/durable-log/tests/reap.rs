@@ -736,8 +736,8 @@ fn clock_back_never_resurrects() {
     fx.close();
 }
 
-/// While the system clock is behind journal time and an unreaped reap segment exists, each reaper pass persists a
-/// fresh clock reading, so a kill after a long idle period cannot restart journal time from an old reading.
+/// While an unreaped reap segment exists, each reaper pass persists a fresh clock reading (spec 9), so a kill after
+/// a long idle period with the clock behind cannot restart journal time from an old reading.
 #[test]
 fn clock_back_then_idle_then_kill_never_resurrects() {
     let mut fx = open(14);
