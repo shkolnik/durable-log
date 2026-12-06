@@ -20,6 +20,9 @@ const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
 const DIR: &str = "/j";
 const AFTER_READ: &str = "follow.after_read";
+/// The first segment, where these tests' records live. A sync fault aimed at `main/` alone could hit the preparer's
+/// spare instead.
+const ACTIVE_SEG: &str = "main/00000000000000000001.seg";
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap()
@@ -272,6 +275,32 @@ fn follower_does_not_keep_journal_alive() {
 }
 
 #[test]
+fn changed_is_false_once_every_handle_is_dropped() {
+    // The journal's threads can outlive its last handle, and a record they publish then changes the watch. A
+    // follower cannot read once the handles are gone, so `changed` still reports the end.
+    let fx = open(14);
+    fx.append_many(14, 2);
+    let mut idle = fx.journal.follow(Start::After(fx.journal.latest().unwrap().unwrap().position));
+    let mut follower = fx.journal.follow(Start::Beginning);
+    // The writer parks after it publishes the next record and before it replies.
+    fx.env.failpoints.set("writer.before_reply", FailAction::Hold, 0);
+    let j = fx.journal.clone();
+    let pending = fx.rt.spawn(async move { j.append(b"published".to_vec(), Class::Durable).await });
+    wait_held(&fx.env, "writer.before_reply");
+    // Drop every handle: the parked append's (by cancelling it) and the test's.
+    pending.abort();
+    assert!(fx.block(pending).unwrap_err().is_cancelled());
+    let Fx { env, rt, journal, .. } = fx;
+    drop(journal);
+    let changed = rt.block_on(async { tokio::time::timeout(HANG, idle.changed()).await.expect("hung") });
+    assert!(matches!(changed, Ok(false)), "{changed:?}");
+    let end = rt.block_on(async { tokio::time::timeout(HANG, follower.next_batch()).await.expect("hung") });
+    assert!(matches!(end, Ok(None)), "{end:?}");
+    env.failpoints.release("writer.before_reply");
+    bounded(move || env.threads.wait_all_exited());
+}
+
+#[test]
 fn follower_does_not_block_close() {
     let fx = open(7);
     let want = fx.append_many(7, 20);
@@ -327,7 +356,7 @@ fn follower_reports_failure_once_caught_up() {
     let fx = open(9);
     let want = fx.append_many(9, 4);
     let mut follower = fx.journal.follow(Start::Beginning);
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(want[3].0));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     // Visible records still arrive; then the failure.
@@ -345,5 +374,99 @@ fn follower_start_errors() {
     let mut follower = fx.journal.follow(Start::At("g1.50".parse().unwrap()));
     let r = fx.block(follower.next_batch());
     assert!(matches!(r, Err(Error::UnknownPosition(_))), "{r:?}");
+    // The cursor stays: the error repeats.
+    let r = fx.block(follower.next_batch());
+    assert!(matches!(r, Err(Error::UnknownPosition(_))), "{r:?}");
     fx.close().unwrap();
+}
+
+const END_CHECK: &str = "follow.before_end_check";
+
+type NextResult = durable_log::Result<Option<Batch>>;
+
+/// Parks a caught-up follower in `changed`, after its first watch check and before it reads the lifecycle. The
+/// returned task calls `next_batch` twice.
+fn park_in_end_check(fx: &Fx, mut follower: Follower) -> tokio::task::JoinHandle<(NextResult, NextResult)> {
+    fx.env.failpoints.set(END_CHECK, FailAction::Hold, 0);
+    let task = fx.rt.spawn(async move {
+        let first = follower.next_batch().await;
+        let second = follower.next_batch().await;
+        (first, second)
+    });
+    wait_held(&fx.env, END_CHECK);
+    task
+}
+
+#[test]
+fn record_published_before_close_is_returned() {
+    let fx = open(11);
+    let before = fx.append_many(11, 3);
+    let other = fx.journal.clone();
+    let mut follower = fx.journal.follow(Start::Beginning);
+    assert_same(&pairs(&fx.block(follower.next_batch()).unwrap().unwrap()), &before);
+    let task = park_in_end_check(&fx, follower);
+    // While the follower is parked: a record becomes visible, then the journal closes.
+    let p = fx.append(b"last".to_vec());
+    let env = fx.env.clone();
+    let Fx { rt, journal, .. } = fx;
+    rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") }).unwrap();
+    bounded({
+        let env = env.clone();
+        move || env.threads.wait_all_exited()
+    });
+    env.failpoints.release(END_CHECK);
+    let (first, second) = rt.block_on(async { tokio::time::timeout(HANG, task).await.expect("hung") }).unwrap();
+    let first = first.unwrap().expect("the follower ended with a visible record unread");
+    assert_same(&pairs(&first), &[(p, b"last".to_vec())]);
+    assert!(matches!(second, Ok(None)), "{second:?}");
+    drop(other);
+}
+
+#[test]
+fn record_published_before_failure_is_returned() {
+    let fx = open(12);
+    let before = fx.append_many(12, 3);
+    let mut follower = fx.journal.follow(Start::Beginning);
+    assert_same(&pairs(&fx.block(follower.next_batch()).unwrap().unwrap()), &before);
+    let task = park_in_end_check(&fx, follower);
+    // While the follower is parked: a record becomes visible, then the journal fails.
+    let p = fx.append(b"last".to_vec());
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
+    let r = fx.block(fx.journal.wait_durable(p));
+    assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
+    fx.env.failpoints.release(END_CHECK);
+    let (first, second) = fx.block(task).unwrap();
+    let first = first.expect("the follower failed with a visible record unread").unwrap();
+    assert_same(&pairs(&first), &[(p, b"last".to_vec())]);
+    assert!(matches!(second, Err(Error::Failed(_))), "{second:?}");
+    assert!(matches!(fx.close(), Err(Error::Failed(_))));
+}
+
+#[test]
+fn batch_published_after_failure_comes_on_a_later_call() {
+    let fx = open(13);
+    let before = fx.append_many(13, 3);
+    let mut follower = fx.journal.follow(Start::Beginning);
+    assert_same(&pairs(&fx.block(follower.next_batch()).unwrap().unwrap()), &before);
+    // The writer parks with a record in the file but not yet visible.
+    fx.env.failpoints.set("writer.before_publish", FailAction::Hold, 0);
+    let j = fx.journal.clone();
+    let pending = fx.rt.spawn(async move { j.append(b"late".to_vec(), Class::Durable).await });
+    wait_held(&fx.env, "writer.before_publish");
+    // The journal fails; the follower has nothing unread, so it reports the failure.
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
+    let r = fx.block(fx.journal.wait_durable(before[2].0));
+    assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
+    let end = fx.block(follower.next_batch());
+    assert!(matches!(end, Err(Error::Failed(_))), "{end:?}");
+    // The writer publishes its batch after the failure: the next call returns it, then the failure again.
+    fx.env.failpoints.release("writer.before_publish");
+    let _ = fx.block(pending).unwrap();
+    let late = fx.journal.latest().unwrap().unwrap();
+    assert_eq!(late.bytes, b"late");
+    let batch = fx.block(follower.next_batch()).unwrap().unwrap();
+    assert_same(&pairs(&batch), &[(late.position, b"late".to_vec())]);
+    let end = fx.block(follower.next_batch());
+    assert!(matches!(end, Err(Error::Failed(_))), "{end:?}");
+    assert!(matches!(fx.close(), Err(Error::Failed(_))));
 }

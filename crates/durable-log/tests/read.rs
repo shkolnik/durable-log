@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use durable_log::testing::{ScannedFrame, ScannedKind, scan_main};
+use durable_log::testing::{ScannedFrame, ScannedKind, TestFrame, all_synced, overwrite_main_frame, scan_main};
 use durable_log::{
     Batch, Class, Error, FailAction, Journal, Limits, Options, Position, Record, SimOp, SimStorage, Start, TestEnv,
 };
@@ -21,6 +21,9 @@ const HANG: Duration = Duration::from_secs(60);
 const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
 const DIR: &str = "/j";
+/// The first segment, where these tests' records live. A sync fault aimed at `main/` alone could hit the preparer's
+/// spare instead.
+const ACTIVE_SEG: &str = "main/00000000000000000001.seg";
 
 fn dir() -> &'static Path {
     Path::new(DIR)
@@ -330,12 +333,61 @@ fn corrupt_frame_in_old_segment_is_corrupt_on_read() {
 }
 
 #[test]
+fn record_out_of_seq_order_is_corrupt() {
+    let fx = open(15, small_segments());
+    let want = fx.append_many(15, 20);
+    let victim = fx.cache_frames().into_iter().find(|f| f.kind == ScannedKind::Record && f.seq == 10).unwrap();
+    // A valid frame, checksum and all, with the wrong seq.
+    let frame = TestFrame::Record { generation: victim.generation, seq: 30, bytes: &victim.payload };
+    let len = overwrite_main_frame(&*fx.sim, dir(), victim.segment, victim.offset, frame).unwrap();
+    assert_eq!(len, frame_len(victim.payload.len()));
+    for start in [Start::Beginning, Start::At(want[9].0), Start::At(want[4].0), Start::After(want[8].0)] {
+        match fx.journal.read(start, Limits::default()) {
+            Err(Error::Corrupt(d)) => {
+                assert_eq!((d.path.as_path(), d.offset), (seg_path(victim.segment).as_path(), victim.offset));
+                assert!(d.detail.contains("expected"), "{start:?}: {}", d.detail);
+            }
+            other => panic!("{start:?}: expected Corrupt, got {:?}", other.map(|b| b.records.len())),
+        }
+    }
+    // Records before the damage still read when the batch stops before it.
+    assert_same(&fx.journal.read(Start::Beginning, limits(9, MIB)).unwrap().records, &want[..9]);
+    fx.close().unwrap();
+}
+
+#[test]
+fn frames_ending_before_the_last_visible_record_are_corrupt() {
+    let fx = open(16, small_segments());
+    let want = fx.append_many(16, 5);
+    let last = fx.append(vec![7; 56]);
+    let victim = fx.cache_frames().into_iter().find(|f| f.kind == ScannedKind::Record && f.seq == 6).unwrap();
+    // The last visible record's frame becomes a valid `Checkpoint` of the same length: the frames now end one
+    // record early, with nothing else wrong.
+    let frame = TestFrame::Checkpoint { generation: victim.generation };
+    let len = overwrite_main_frame(&*fx.sim, dir(), victim.segment, victim.offset, frame).unwrap();
+    assert_eq!(len, frame_len(56));
+    for start in [Start::Beginning, Start::At(last), Start::After(want[4].0)] {
+        match fx.journal.read(start, Limits::default()) {
+            Err(Error::Corrupt(d)) => {
+                assert_eq!((d.path.as_path(), d.position), (seg_path(victim.segment).as_path(), Some(last)));
+            }
+            other => panic!("{start:?}: expected Corrupt, got {:?}", other.map(|b| b.records.len())),
+        }
+    }
+    assert!(matches!(fx.journal.latest(), Err(Error::Corrupt(_))));
+    // A batch that stops before the visible end does not reach the check.
+    assert_same(&fx.journal.read(Start::Beginning, limits(5, MIB)).unwrap().records, &want);
+    fx.close().unwrap();
+}
+
+#[test]
 fn handle_cache_is_bounded() {
     let mut options = small_segments();
     options.open_files = 4;
     let fx = open(8, options);
     let mut want = fill_to_segment(&fx, 20);
-    // Sync, so the writer's bookkeeping lets go of the old segments' handles.
+    // A barrier: it returns at the publish, and by then the book and the sync pass let go of the old segments'
+    // handles (the pass drops them before it publishes).
     let p = fx.block(fx.journal.append_durable(b"synced".to_vec(), Class::Durable)).unwrap();
     want.push((p, b"synced".to_vec()));
     let baseline = fx.sim.open_handles();
@@ -443,8 +495,16 @@ fn reads_after_failed() {
     let mut want = fx.append_many(12, 3);
     let p = fx.block(fx.journal.append_durable(b"four".to_vec(), Class::Durable)).unwrap();
     want.push((p, b"four".to_vec()));
+    // The barrier's `Checkpoint` frame kicks one more sync pass. Wait until it is done, or it could sync the next
+    // two records before the fault is armed, and then a certify pass with nothing to sync would publish them.
+    let journal = fx.journal.clone();
+    bounded(move || {
+        while !all_synced(&journal) {
+            thread::yield_now();
+        }
+    });
     want.extend(fx.append_many(13, 2));
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    fx.sim.fail_next(SimOp::SyncData, ACTIVE_SEG, std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(want[5].0));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     let got = fx.read_all(Start::Beginning, Limits::default());
