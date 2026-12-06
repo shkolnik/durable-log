@@ -221,6 +221,13 @@ pre-filled file. Values are the median of 3 runs, with [min-max]; latencies in m
 - Which reading the spec means is an owner decision (listed below). The coordinator's reading: the comparison is
   like for like only for plain appends, because the control has no barriers.
 
+**Independent re-run.** A second agent re-ran the cpu-fsync cell (crate and no-sync, 3 runs of 30 s) from a clean
+clone. Plain-append p99: crate 8.91 ms [7.38-32.8], no-sync 13.7 ms; all appends p99 182 ms [169-213]; barrier p50 182
+ms, p99 456 ms; 465 appends/s against 839. The plain-append result holds; the barrier tail moves with the fsync load
+from run to run. It also re-ran the long `crash_sim` runs (20,000 seeds, with and without reapable records: 27 passed,
+0 failed each) and a shorter qualification pass (2 seeds, 5 kills per filesystem: 802 flush points, 10 kills, all
+passed).
+
 **Other results (measured unless marked).**
 
 - Quiet (requirement 18): plain appends p99 0.29 ms, the same as the no-sync control; barrier appends p50 1.85 ms,
