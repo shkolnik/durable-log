@@ -718,6 +718,36 @@ fn generation_never_reused() {
     fx.close().unwrap();
 }
 
+/// Generation 2 is known only from frames after E: its table entry is damaged (read as a torn last entry) and its
+/// damaged `GenerationStart` ends the valid prefix, so only the step 5 scan sees its records. The next generation
+/// must still be 3 (spec 5.5).
+#[test]
+fn generation_seen_only_after_e_is_not_reused() {
+    let mut fx = create(27, Options::default());
+    for i in 0..3 {
+        fx.append(record(27, i));
+    }
+    fx.close().unwrap();
+    fx.reopen(Options::default()).unwrap();
+    assert_eq!(fx.generation(), 2);
+    // No barrier, no tick, no size trigger: no Checkpoint follows the `GenerationStart`.
+    for i in 3..6 {
+        fx.append(record(27, i));
+    }
+    fx.kill();
+    let gs = fx.frames().into_iter().find(|f| f.kind == ScannedKind::GenerationStart && f.generation == 2).unwrap();
+    fx.sim.flip_bit(&seg_path(1), gs.offset + 40, 0);
+    // Entry 1 (generation 2) of the table: header 32 bytes, entries 32 bytes each.
+    fx.sim.flip_bit(&dir().join("generations"), 64 + 3, 0);
+    let before = inspect_with(DIR, &fx.env.after_crash(&fx.sim)).unwrap();
+    assert_eq!(before.generations.iter().map(|(g, _)| g.get()).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(before.last, Some(pos("g1.3")));
+    fx.reopen(Options::default()).unwrap();
+    assert_eq!(fx.generation(), 3, "generation 2 was issued again");
+    assert_eq!(fx.append(record(27, 9)), pos("g3.4"));
+    fx.close().unwrap();
+}
+
 #[test]
 fn barrier_on_earlier_generation() {
     let mut fx = create(22, Options::default());
