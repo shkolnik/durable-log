@@ -182,6 +182,13 @@ impl WriterHandle {
     pub fn send(&self, msg: WriterMsg) -> bool {
         self.tx.send(msg).is_ok()
     }
+
+    /// Sends `Wake` and kicks `kick`, so the writer looks at the shared state also while it waits for a spare
+    /// (a failure, a stop, or the sync thread gone).
+    pub fn wake(&self) {
+        self.send(WriterMsg::Wake);
+        self.kick.kick();
+    }
 }
 
 /// State every journal thread and handle shares.

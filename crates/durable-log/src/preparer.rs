@@ -409,14 +409,14 @@ impl Preparer {
         let _ = self.shared.storage.remove_file(&path);
     }
 
-    /// Idempotent. The thread is joined in `Drop`. Queued spares stay on disk for the next open.
+    /// Idempotent. The thread is joined by `join` or in `Drop`. Queued spares stay on disk for the next open.
     pub fn stop(&self) {
         self.shared.mark_stopped();
     }
-}
 
-impl Drop for Preparer {
-    fn drop(&mut self) {
+    /// Stops the thread and waits for it to exit. Idempotent. Never joins from the preparer thread itself (an
+    /// `on_failure` that drops the last handle runs there).
+    pub fn join(&self) {
         self.stop();
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
@@ -425,6 +425,12 @@ impl Drop for Preparer {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+impl Drop for Preparer {
+    fn drop(&mut self) {
+        self.join();
     }
 }
 
