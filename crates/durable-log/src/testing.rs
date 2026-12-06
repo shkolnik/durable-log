@@ -146,6 +146,12 @@ pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {
     book.files.iter().filter(|f| f.kind == crate::format::header::SegmentKind::Main).map(|f| (f.id, f.active)).collect()
 }
 
+/// True when every byte the writer's bookkeeping counts as written is synced: no sync pass has work left.
+pub fn all_synced(journal: &crate::Journal) -> bool {
+    let book = journal.inner.shared.book.lock().unwrap_or_else(|e| e.into_inner());
+    book.files.iter().all(|f| f.written == f.synced)
+}
+
 /// A valid main frame for [`overwrite_main_frame`].
 #[derive(Clone, Copy, Debug)]
 pub enum TestFrame<'a> {

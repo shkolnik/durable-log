@@ -1271,7 +1271,10 @@ state outlives its exit report, so the watch's sender could still be alive and c
 `Ok(false)` first when every handle is gone. A sync pass drops its file handles
 before it publishes, so `handle_cache_is_bounded` reads a settled baseline. A walk keeps index notes at the index
 spacing; index lists start only from the segment start and grow only without gaps; a walk that reaches the visible
-end must have passed the last visible record. The new tests are in the gate 4 test lists and teeth table.
+end must have passed the last visible record. The new tests are in the gate 4 test lists and teeth table. The long
+run also found `reads_after_failed` flaky (2 of 960 loaded runs): the kick-only pass after the barrier's
+`Checkpoint` could sync the next records before the fault was armed. The test now waits for `testing::all_synced`
+first.
 
 Gate 4 review, left open (for gates 5 and 6):
 - The book holds a handle for every unsynced rolled segment. With tiny segments and a paused clock the journal's

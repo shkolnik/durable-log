@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use durable_log::testing::{ScannedFrame, ScannedKind, TestFrame, overwrite_main_frame, scan_main};
+use durable_log::testing::{ScannedFrame, ScannedKind, TestFrame, all_synced, overwrite_main_frame, scan_main};
 use durable_log::{
     Batch, Class, Error, FailAction, Journal, Limits, Options, Position, Record, SimOp, SimStorage, Start, TestEnv,
 };
@@ -492,6 +492,14 @@ fn reads_after_failed() {
     let mut want = fx.append_many(12, 3);
     let p = fx.block(fx.journal.append_durable(b"four".to_vec(), Class::Durable)).unwrap();
     want.push((p, b"four".to_vec()));
+    // The barrier's `Checkpoint` frame kicks one more sync pass. Wait until it is done, or it could sync the next
+    // two records before the fault is armed, and then a certify pass with nothing to sync would publish them.
+    let journal = fx.journal.clone();
+    bounded(move || {
+        while !all_synced(&journal) {
+            thread::yield_now();
+        }
+    });
     want.extend(fx.append_many(13, 2));
     fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
     let r = fx.block(fx.journal.wait_durable(want[5].0));
