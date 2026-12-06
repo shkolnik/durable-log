@@ -24,8 +24,11 @@ struct State {
     /// Armed points: the action and the hits left before it fires.
     armed: HashMap<String, (FailAction, u64)>,
     hits: HashMap<String, u64>,
-    /// Points where a thread is parked.
+    /// Points where a thread parked since the last release.
     held: HashSet<String>,
+    /// Releases per point. A parked thread waits until this moves past the count it saw when it parked, so a
+    /// release followed by a re-arm and a new park cannot strand it.
+    releases: HashMap<String, u64>,
 }
 
 impl FailPoints {
@@ -46,9 +49,28 @@ impl FailPoints {
     /// Lets the parked thread continue; the point is disarmed.
     pub fn release(&self, name: &str) {
         let mut state = self.lock();
+        self.release_locked(&mut state, name);
+    }
+
+    fn release_locked(&self, state: &mut State, name: &str) {
         state.armed.remove(name);
         state.held.remove(name);
+        *state.releases.entry(name.to_string()).or_insert(0) += 1;
         self.changed.notify_all();
+    }
+
+    /// Marks a thread parked at `name`; returns its ticket for `wait_park`.
+    fn begin_park(&self, state: &mut State, name: &str) -> u64 {
+        state.held.insert(name.to_string());
+        self.changed.notify_all();
+        state.releases.get(name).copied().unwrap_or(0)
+    }
+
+    /// Waits until the park that returned `ticket` is released.
+    fn wait_park<'a>(&'a self, mut state: MutexGuard<'a, State>, name: &str, ticket: u64) {
+        while state.releases.get(name).copied().unwrap_or(0) == ticket {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
     /// Parses `site:error|panic|abort|hold:N,...`.
     pub fn from_env(var: &str) -> Arc<FailPoints> {
@@ -125,11 +147,8 @@ impl FailPoints {
             FailAction::Abort => std::process::abort(),
             FailAction::Hold => {
                 // Stays armed while parked, so `release` both wakes this thread and disarms the point.
-                state.held.insert(name.to_string());
-                self.changed.notify_all();
-                while state.held.contains(name) {
-                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
+                let ticket = self.begin_park(&mut state, name);
+                self.wait_park(state, name, ticket);
                 Ok(())
             }
         }
@@ -264,5 +283,42 @@ mod tests {
         assert!(hit(&fp, "writer.before_publish").is_ok());
         assert_eq!(fp.hits("writer.before_reply"), 0);
         assert_eq!(fp.hits("writer.before_publish"), 0);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn hold_rearm_does_not_strand_first_thread() {
+        // Hang guard only: turns a stranded thread into a failure. Never a timing assertion.
+        const HANG: Duration = Duration::from_secs(60);
+        let name = "writer.before_publish";
+        let fp = FailPoints::new();
+        fp.set(name, FailAction::Hold, 0);
+        let (tx, rx) = mpsc::channel();
+        let fp_a = fp.clone();
+        let a = thread::spawn(move || {
+            hit(&fp_a, name).unwrap();
+            tx.send("a released").unwrap();
+        });
+        fp.wait_until_held(name);
+        // Under one lock, so thread A cannot run in between: release A, re-arm, and park a second thread B.
+        let ticket = {
+            let mut state = fp.lock();
+            fp.release_locked(&mut state, name);
+            state.armed.insert(name.to_string(), (FailAction::Hold, 0));
+            fp.begin_park(&mut state, name)
+        };
+        // A was released before B parked, so A goes on while B stays parked.
+        assert_eq!(rx.recv_timeout(HANG).expect("first thread stranded"), "a released");
+        a.join().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let fp_b = fp.clone();
+        thread::spawn(move || {
+            let state = fp_b.lock();
+            fp_b.wait_park(state, name, ticket);
+            tx.send("b released").unwrap();
+        });
+        fp.wait_until_held(name);
+        fp.release(name);
+        assert_eq!(rx.recv_timeout(HANG).expect("second thread stranded"), "b released");
     }
 }
