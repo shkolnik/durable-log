@@ -4,22 +4,40 @@ use std::time::Duration;
 
 use crate::error::{Error, Result};
 
-/// Options for opening a journal. `Options::default()` gives the documented defaults.
+/// Options for opening a journal. `Options::default()` gives the documented defaults. `open` checks them and returns
+/// `InvalidOptions` when one is out of range.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
+    /// How often the background sync runs when there is new data. Default 100 ms; 10 ms to 5 s.
     pub sync_interval: Duration,
+    /// Unsynced bytes that start a sync before the next tick; appends never wait for it. Default 10 MiB; at least
+    /// 64 KiB.
     pub sync_trigger_bytes: u64,
+    /// Size of a main segment file. Default 32 MiB; a multiple of 64 KiB, at least 1 MiB. Existing segments keep
+    /// their size after a change.
     pub segment_size: u64,
+    /// Size of a reap side segment. Default 1 MiB; a multiple of 64 KiB, at least 256 KiB. A larger reapable record
+    /// gets a segment of its own.
     pub reap_segment_size: u64,
+    /// Largest record accepted; a larger one is `TooLarge`. Default 16 MiB; at most `segment_size / 2`.
     pub max_record: usize,
+    /// Bytes of accepted appends that may wait for the writer; further appends wait for room. Default 32 MiB; at
+    /// least `max_record + 64`, at most `u32::MAX`.
     pub queue_bytes: usize,
+    /// Most bytes the writer takes from the queue for one write. Default 1 MiB; at least 64 KiB.
     pub max_batch_bytes: usize,
+    /// Time to live of reapable records. Default none: reapable appends are refused with `NoReapTtl`.
     pub reap_ttl: Option<Duration>,
+    /// How long one reap side segment takes new bodies. Default `reap_ttl / 16`, clamped to 10 s to 10 min.
     pub reap_roll: Option<Duration>,
+    /// How often the reaper runs. Default 30 s; at least 1 s.
     pub reap_interval: Duration,
+    /// Segments of each kind kept prepared ahead of the writer. Default 1; at least 1.
     pub spare_segments: usize,
+    /// Read file handles kept open. Default 32; at least 4.
     pub open_files: usize,
+    /// Segments whose sparse read index stays in memory (about 8 KiB each). Default 16; 0 keeps none.
     pub index_cache_segments: usize,
 }
 

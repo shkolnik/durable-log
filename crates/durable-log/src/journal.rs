@@ -41,7 +41,9 @@ pub struct Info {
     pub fs_type: Option<String>,
     /// Times the writer waited for a spare segment.
     pub spare_waits: u64,
+    /// Sync passes completed since open.
     pub syncs: u64,
+    /// Append requests the writer finished since open.
     pub appends: u64,
     /// `Checkpoint` frames skipped for lack of room.
     pub skipped_checkpoints: u64,
