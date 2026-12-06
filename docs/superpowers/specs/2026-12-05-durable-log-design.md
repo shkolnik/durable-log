@@ -141,6 +141,9 @@ Rules:
 - The first frame of every activated main segment is a `Checkpoint` carrying the latest certified state. It bounds
   how far back recovery must look (section 8).
 - An unknown format version or frame kind is `UnsupportedFormat`, never a torn tail.
+- Seq-less frames carry seq 0, except the `Checkpoint` that `close` writes last: it carries seq 1, the close mark
+  (section 9). A reader that does not know the mark sees an ordinary `Checkpoint`, and a journal written without it
+  reads as one that crashed, so the mark needs no new format version.
 
 ### 5.3 Ordering of writes within a record
 
@@ -291,8 +294,9 @@ on this thread.
      waiters (the reaper waiting for its `Reaped` frame) wait for a synced offset, not a position.
 - Step 3 runs only for a certify reason: a tick, a waiting barrier, the size trigger, the final pass at close, or the
   reaper asking for a fresh clock reading (section 9; that `Checkpoint` is written even when `P` is not above
-  `durable`). A wake at or past the tick's deadline counts as the tick, even if a pending kick ended the wait. A
-  wake by the writer's kick after an internal frame, alone, runs steps 1 and 2 only (section 5.4).
+  `durable`, and so is the close-marked one of the final pass). A wake at or past the tick's deadline counts as the
+  tick, even if a pending kick ended the wait. A wake by the writer's kick after an internal frame, alone, runs
+  steps 1 and 2 only (section 5.4).
 - `wait_durable(position)` (the barrier) returns once `durable >= position`, or an error if the journal failed. A
   position from an earlier generation that survived recovery is already durable; a lost one returns `PositionLost`.
   `append_durable(record)` is `append` then `wait_durable`.
@@ -331,6 +335,7 @@ the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of app
 100 GiB of history. Step 6 also writes zeros over the rest of E's segment on every open, so each open writes and
 syncs up to one segment (32 MiB by default; less the further E lies into its segment). Step 7 rewrites any segment
 before E's in the range to its end, so when E has crossed into a later segment an open writes up to one more.
+Step 8 reads the older history once more only when a damaged reap header needs it (rare).
 
 1. Take `LOCK` with `try_lock` (fail `Locked` at once) before reading or changing anything. Keep the handle until
    the journal is fully shut down.
@@ -348,11 +353,11 @@ before E's in the range to its end, so when E has crossed into a later segment a
    may have shrunk since). A frame continues the valid prefix only if its CRC is valid, its generation equals the
    current one (a `GenerationStart` raises it, and must be strictly higher; one that opens a segment must also be at
    least the generation in that segment's header), and, for `Record` and `ReapRef`, its seq
-   is the previous seq + 1. Frames without a seq (`Checkpoint`, `Reaped`, `GenerationStart`) carry seq 0 and do not
-   take part in the seq rule. Every `Checkpoint` and `GenerationStart` met raises the certified position,
-   `next_reap_id` and the clock reading; every `Checkpoint`, `GenerationStart` and `Reaped` raises `reaped_through`.
-   At the end of a segment, zeros continue the prefix only if the next segment's activation `first seq` equals the
-   next seq.
+   is the previous seq + 1. Frames without a seq (`Checkpoint`, `Reaped`, `GenerationStart`) carry seq 0 (1 for the
+   close mark, 5.2) and do not take part in the seq rule. Every `Checkpoint` and `GenerationStart` met raises the
+   certified position, `next_reap_id` and the clock reading; every `Checkpoint`, `GenerationStart` and `Reaped`
+   raises `reaped_through`. At the end of a segment, zeros continue the prefix only if the next segment's activation
+   `first seq` equals the next seq.
 5. Where the walk stops is the end of the valid prefix, E. Then, after the whole walk:
    - If E is below the certified position, it is `Corrupt { segment, offset, position, detail }`.
    - Otherwise scan the remaining bytes of E's segment and of every later segment, whatever its header says, at every
@@ -386,18 +391,20 @@ before E's in the range to its end, so when E has crossed into a later segment a
 8. Reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker
    and the unlink, or the unlink was not durable), and those whose header was never activated (no accepted
    `ReapRef` can name one: 8.5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a stale
-   body is a secret to delete), and those whose header does not parse and can only be a torn activation; fsync
-   `reap/`. A header that does not parse is a torn activation when no walked `ReapRef` names its id and either its
-   id is at or above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when that
-   checkpoint was written, so every `ReapRef` that could name it lies in the walk, and there is none: deleting it
-   loses nothing), or its id is above every id a walked `ReapRef` names and no reap segment with a higher id has a
-   valid activated header (it is the newest reap segment, as one whose activation a crash cut is). Any other
-   damaged header, and any header with another journal's salt, is `Corrupt`. What remains: damage to the header of
-   the newest reap segment, allocated before the walk's starting checkpoint and with every `ReapRef` to it before
-   the walk, reads as a torn activation and is deleted; a later read of one of its unexpired records then returns
-   `Corrupt`. And a crash that tears the activation of a dedicated segment activated after a higher id (section 9)
-   reads as `Corrupt` when the dedicated id was allocated before the walk's starting checkpoint. No reap segment is
-   resumed: the writer activates a new one for the next reapable append. The next reap id is `max(next_reap_id,
+   body is a secret to delete), and those whose header does not parse and that no `ReapRef` in the valid prefix
+   names; fsync `reap/`. A header that does not parse is deleted when no walked `ReapRef` names its id and either
+   its id is at or above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when
+   that checkpoint was written, so no `ReapRef` before the walk can name it), or a walk of the main segments before
+   the walk start, from segment 1 with the rules of step 4 as the inspector walks, reads every `ReapRef` there and
+   none names it. Deleting it then loses nothing: no record in the valid prefix has its body there. That walk reads
+   the older history once, only for such a header, so its cost is paid rarely. If it cannot reach the walk start
+   (damage or a gap in that history), nothing can be ruled out. Any other damaged header, and any header with
+   another journal's salt, is `Corrupt`. This covers every torn activation, a dedicated segment activated after a
+   higher id (section 9) included: a crash cuts an activation only while the `ReapRef`s to it are above the
+   certified position, and the checks of step 5 end the prefix before the first of them. Bit rot in the header of a
+   reap segment that no record in the valid prefix references reads the same way and is deleted too; it held no
+   body anyone can read, so nothing is lost (the inspector reports it). No reap segment is resumed: the writer
+   activates a new one for the next reapable append. The next reap id is `max(next_reap_id,
    highest id on disk + 1, reaped_through + 1, highest id named by any walked ReapRef + 1)`, counted before any
    deletion, `.tmp` files included.
 9. Start the new generation (section 5.5), then the threads: preparer, writer, sync, reaper. The reaper runs a pass
@@ -457,11 +464,15 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   activation header, and the monotonic part restarts at each open. While an activated reap segment is unreaped,
   every reaper pass asks for a fresh reading (a `Checkpoint`); passes start `reap_interval` apart, or back to back
   when one runs longer. With nothing left to reap, an idle journal writes nothing. At open, let R be the newest
-  reading recovery found (in the valid prefix, or as the activation time of a reap segment it kept). If the system
-  clock is below R and an unreaped reap segment exists, journal time starts at `R + reap_interval`; otherwise at
-  `max(system clock, R)`. R lags a crash by at most `reap_interval` plus a lag L: how much longer than
-  `reap_interval` the last reaper pass ran, plus the time the sync thread took to write its `Checkpoint` (one slow
-  fsync under load) and, for a power loss, to sync it. A `Checkpoint` that finds no room (section 5.4) is skipped
+  reading recovery found (in the valid prefix, or as the activation time of a reap segment it kept). If the valid
+  prefix ends with the close-marked `Checkpoint` (5.2), the previous run closed cleanly and R is the time it
+  stopped: journal time starts at `max(system clock, R)`. Otherwise (a crash, a failure, or a close that found no
+  room for its last `Checkpoint`, 5.4: a "crash open"), if the system clock is below R and an unreaped reap segment
+  exists, journal time starts at `R + reap_interval` (the bump); otherwise at `max(system clock, R)`. The bump uses
+  the new open's `reap_interval`. If the run that crashed used a longer one, R can lag the crash by that longer
+  interval, and the windows below grow by the difference. R lags a crash by at most `reap_interval` plus a lag L:
+  how much longer than `reap_interval` the last reaper pass ran, plus the time the sync thread took to write its
+  `Checkpoint` (one slow fsync under load) and, for a power loss, to sync it. A `Checkpoint` that finds no room (section 5.4) is skipped
   and adds a pass. So:
   - while the journal runs, a clock stepping back never makes an expired record readable again;
   - across a crash, an expired record can be readable again only if the system clock at the next open is behind
@@ -469,12 +480,15 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
     the clock at or above R, only one that expired after that clock reading, less than `reap_interval` plus L
     before the crash. It is hidden again once journal time passes its expiry, at most that long after the open, and
     the reaper deletes it on its usual bound;
-  - an open with the clock below R moves journal time up to `reap_interval` ahead, so records may expire that much
-    early (the safe direction); repeated opens like that add up;
+  - only a crash open with the clock below R moves journal time ahead, by up to `reap_interval`, so records may
+    expire that much early (the safe direction); repeated crash opens like that add up. A lead over the system
+    clock carries into later runs and shrinks by the length of each stop. A clean close and reopen never adds to
+    it, so a restart loop of clean stops does not expire records early;
+  - across a clean close, no expired record is readable again and none expires early: R is exact;
   - a clock stepping far forward and then corrected neither freezes expiry nor stops it: journal time keeps running
     at the real rate from the high reading (records appended before the jump expire early, which cannot be undone);
   - time the journal spends stopped while the system clock is behind its last reading counts toward expiry for at
-    most `reap_interval` per open.
+    most `reap_interval` per crash open, and not at all after a clean close.
   Sync ticks and timeouts use the monotonic clock. Both clocks come through an injectable `Clock` so tests never wait
   on real time.
 - Cost with defaults and a 24 h TTL: `reap_roll` is 10 min, so at most about 150 reap segments of 1 MiB exist at
@@ -554,8 +568,9 @@ pub struct Generation(u64);                                 // field private
 1. Set `Closing`: new appends fail with `Closed`.
 2. The writer drains every accepted request.
 3. The sync thread runs a final sync; that sync's `Checkpoint` is written by the writer and synced by the sync
-   thread (the writer never fsyncs), so everything is certified on disk (unless there is no room, section 5.4). The
-   first error, if any, is `close`'s result.
+   thread (the writer never fsyncs), so everything is certified on disk (unless there is no room, section 5.4). It
+   is written even with nothing new to certify, and carries the close mark (5.2, 9). The first error, if any, is
+   `close`'s result.
 4. Threads stop and are joined; followers' `next_batch` returns end-of-journal; nothing waits for readers.
 5. Release `LOCK`.
 
@@ -862,3 +877,22 @@ torn while it is activated is a legal crash state in the simulator, and the revi
 The test harness counted a journal thread as live only once it ran, so waiting for every thread to exit could
 return before threads that had not started; their writes then raced a later check. A thread now counts from
 before it is spawned.
+
+**Gate 5 re-review fixes (2026-12-06).** Findings and what changed:
+
+- N1 (measured). Every open with the clock below R bumped journal time by `reap_interval`, clean closes included,
+  so a restart loop of clean stops expired records early. Change: `close` writes a close-marked final `Checkpoint`
+  (seq 1), even with nothing new. When the valid prefix ends with it, open starts at `max(system clock, R)`
+  (5.2, 9, 12).
+- N2. The bump uses the new open's `reap_interval`; after a longer old interval the window is the old one.
+  Change: stated (9).
+- N3 (measured). A torn activation of a dedicated segment activated after a higher id, allocated before the walk's
+  starting checkpoint, made open fail. Change: a damaged header is deleted when no `ReapRef` in the valid prefix
+  names it; the refs before the walk are read by a walk from segment 1, only when needed. Both limits of 8.8 are
+  gone.
+
+The close mark uses the seq field, which seq-less frames left at 0, so the format version does not change: frames
+from a writer without the mark read as a crash (the safe direction), and a reader without it sees an ordinary
+`Checkpoint`. A close whose last `Checkpoint` finds no room, or becomes the opening frame of a new segment, leaves
+no mark; the next open treats it as a crash. The N3 rule replaces the m3 rule of the gate 5 review fixes, its
+"newest segment" case included.

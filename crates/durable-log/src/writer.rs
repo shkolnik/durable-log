@@ -14,7 +14,8 @@ use crate::env::Env;
 use crate::error::{Error, FailCause, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    CheckpointState, MainFrame, Payload, RESERVED_TAIL, ReapRef, Reaped, encode_main, encode_reap_body, frame_len,
+    CLOSE_MARK, CheckpointState, MainFrame, Payload, RESERVED_TAIL, ReapRef, Reaped, encode_main, encode_reap_body,
+    frame_len,
 };
 use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
 use crate::format::names::segment_name;
@@ -583,8 +584,11 @@ impl Writer {
                 clock_reading: self.shared.journal_clock.now_wall(),
                 ..self.reap_state(self.certified)
             };
+            // The close mark tells the next open the close was clean (spec 9). If this `Checkpoint` becomes the opening
+            // frame of a new segment, it carries no mark, and the next open treats the stop as a crash.
+            let seq = if req.close { CLOSE_MARK } else { 0 };
             // `None`: the journal failed; dropping `tx` tells the requester.
-            if let Some(reply) = self.write_internal(Payload::Checkpoint(state), Some(state)) {
+            if let Some(reply) = self.write_internal(Payload::Checkpoint(state), Some(state), seq) {
                 let _ = tx.send(reply);
             }
         }
@@ -598,7 +602,7 @@ impl Writer {
             if through <= current {
                 let _ = tx.send(InternalReply::Unchanged);
             } else if let Some(reply) =
-                self.write_internal(Payload::Reaped(Reaped { through, clock_reading: now }), None)
+                self.write_internal(Payload::Reaped(Reaped { through, clock_reading: now }), None, 0)
             {
                 if matches!(reply, InternalReply::Written(_)) {
                     self.reaped(through);
@@ -627,13 +631,19 @@ impl Writer {
     }
 
     /// Writes an internal frame; it may use the reserved tail. With no room left: a ready spare is activated (a
-    /// `Checkpoint` then becomes its opening frame), else `NoRoom` (spec 5.4). `None` if the journal failed.
-    fn write_internal(&mut self, payload: Payload<'_>, checkpoint: Option<CheckpointState>) -> Option<InternalReply> {
+    /// `Checkpoint` then becomes its opening frame), else `NoRoom` (spec 5.4). `None` if the journal failed. `seq`
+    /// is 0, or `CLOSE_MARK` for the final `Checkpoint` of a close.
+    fn write_internal(
+        &mut self,
+        payload: Payload<'_>,
+        checkpoint: Option<CheckpointState>,
+        seq: u64,
+    ) -> Option<InternalReply> {
         if self.shared.failed().is_some() {
             return None;
         }
         let mut buf = Vec::new();
-        encode_main(self.salt, &MainFrame { generation: self.generation, seq: 0, payload }, &mut buf);
+        encode_main(self.salt, &MainFrame { generation: self.generation, seq, payload }, &mut buf);
         if self.end + buf.len() as u64 > self.active.size {
             let spare = if self.waiting_for_spare { None } else { self.preparer.try_take() };
             let Some(spare) = spare else {
@@ -883,7 +893,7 @@ mod tests {
         let at = FrameAt { segment_id: 1, end_offset: end };
         let mut ask = || {
             let (tx, rx) = sync_channel(1);
-            assert!(handle.internal(InternalReq::Checkpoint(CheckpointReq { position, at }, tx)));
+            assert!(handle.internal(InternalReq::Checkpoint(CheckpointReq { position, at, close: false }, tx)));
             writer.serve_internal();
             rx.try_recv().expect("a reply")
         };

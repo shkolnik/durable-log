@@ -516,7 +516,9 @@ fn pending_dedicated_segment_not_reaped() {
     let fx = open(18);
     let j = fx.j().clone();
     let mut large = Box::pin(async move { j.append(bytes(9, LARGE), Class::Reapable).await });
-    // One poll sends the dedicated request.
+    // One poll sends the dedicated request. The preparer holds after the fill, so the segment cannot be ready during
+    // that poll and the append cannot get past it; once released, the segment waits for a poll that never comes.
+    fx.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
     fx.rt.block_on(async {
         tokio::select! {
             biased;
@@ -524,6 +526,8 @@ fn pending_dedicated_segment_not_reaped() {
             _ = std::future::ready(()) => {}
         }
     });
+    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    fx.env.failpoints.release("preparer.after_fill");
     wait_for("dedicated segment 2", || fx.reap_files() == vec![1, 2]);
     // Fill segment 1 so the next bodies roll to a new spare, above the dedicated id.
     let small: Vec<Position> = (0..6).map(|i| fx.reap(bytes(i, 60 * KIB))).collect();
@@ -557,6 +561,10 @@ fn idle_journal_stops_checkpointing_after_reaping() {
     fx.reap_durable(bytes(1, 64));
     let before = fx.cache_frames().len();
     fx.seconds(5);
+    // `advance` waits only for the threads it woke. The reaper's kick can wake the sync thread again after it
+    // parked, so the last step may return before that pass writes its `Checkpoint`. A kicked thread stops counting
+    // as a sleeper at once, and it writes the frame before it parks again.
+    fx.wait_sleepers(IDLE_SLEEPERS);
     assert!(fx.cache_frames().len() >= before + 5, "no clock reading per pass while segment 1 is unreaped");
     fx.seconds((TTL + ROLL + INTERVAL).as_secs());
     assert!(!fx.reap_files().contains(&1));

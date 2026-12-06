@@ -656,12 +656,17 @@ fn reap_temp_file_deleted_and_id_not_reused() {
 }
 
 /// A reap segment with another journal's salt is `Corrupt` (as a main one is). A damaged header is `Corrupt` too
-/// unless it can only be a torn activation (spec 8.8): here each one was allocated before the walk's starting
-/// checkpoint, and a walked `ReapRef` names its id or a higher one, or a newer activated segment sits above it. The
-/// inspector reports every case.
+/// when a `ReapRef` in the valid prefix names it (spec 8.8): here each one was allocated before the walk's starting
+/// checkpoint, and a `ReapRef` names it, in the walk or before it. The inspector reports every case.
 #[test]
 fn bad_reap_header_is_corrupt() {
-    let damages = ["foreign salt", "damaged header", "old damaged header", "damaged header below a newer segment"];
+    let damages = [
+        "foreign salt",
+        "damaged header",
+        "old damaged header",
+        "damaged header below a newer segment",
+        "newest damaged header named before the walk",
+    ];
     for damage in damages {
         let mut fx = open(11);
         let r1 = fx.reap_durable(bytes(1, 64));
@@ -714,8 +719,8 @@ fn bad_reap_header_is_corrupt() {
             }
             "damaged header below a newer segment" => {
                 // Every `ReapRef` lies before the segment recovery's walk starts in, so the walk names no reap id.
-                // Segment 1 was allocated before the walk's starting checkpoint, and a newer activated segment sits
-                // above it: a torn activation cannot leave that, so it is damage, not a header to delete.
+                // Segment 1 was allocated before the walk's starting checkpoint, a newer activated segment sits above
+                // it, and the read of the older history finds its `ReapRef`: damage, not a header to delete.
                 fx.reopen();
                 let r2 = fx.reap_durable(bytes(2, 64));
                 assert!(ref_of(&fx.cache_frames(), r2).0 > 1);
@@ -735,6 +740,35 @@ fn bad_reap_header_is_corrupt() {
                 // A `GenerationStart` holds its state after four u64 fields.
                 let at = if opening.kind == ScannedKind::GenerationStart { 32 } else { 0 };
                 let walk_from = u64::from_le_bytes(opening.payload[at + 16..at + 24].try_into().unwrap());
+                let last_ref = frames.iter().filter(|f| f.kind == ScannedKind::ReapRef).map(|f| f.segment).max();
+                assert!(
+                    walk_from > last_ref.unwrap(),
+                    "a ReapRef is in segment {last_ref:?}; the walk starts at {walk_from}"
+                );
+                fx.sim.flip_bit(&reap_path(1), 20, 0);
+            }
+            "newest damaged header named before the walk" => {
+                // Segment 1 is the newest reap segment and no walked `ReapRef` names any id, but its `ReapRef` lies
+                // before the walk start. Only the read of the older main segments finds it (gate 5 re-review N3).
+                fx.reopen();
+                for i in 0..56 {
+                    if i % 4 == 3 {
+                        fx.durable(bytes(10 + i, 64 * KIB));
+                    } else {
+                        fx.append(bytes(10 + i, 64 * KIB), Class::Durable);
+                    }
+                }
+                fx.close();
+                fx.reopen();
+                fx.close();
+                let frames = fx.cache_frames();
+                let last_seg = frames.last().unwrap().segment;
+                let opening = frames.iter().find(|f| f.segment == last_seg && f.offset == HEADER_LEN as u64).unwrap();
+                let at = if opening.kind == ScannedKind::GenerationStart { 32 } else { 0 };
+                let walk_from = u64::from_le_bytes(opening.payload[at + 16..at + 24].try_into().unwrap());
+                let refs: Vec<u64> =
+                    frames.iter().filter(|f| f.kind == ScannedKind::ReapRef).map(|f| reap_ref(f).0).collect();
+                assert_eq!(refs, vec![1]);
                 let last_ref = frames.iter().filter(|f| f.kind == ScannedKind::ReapRef).map(|f| f.segment).max();
                 assert!(
                     walk_from > last_ref.unwrap(),
@@ -780,8 +814,8 @@ fn recovery_syncs_reap_bodies() {
 }
 
 /// A torn activation of a reap spare made before the walk's starting checkpoint (spec 8.8): the spare's id is below
-/// that checkpoint's `next_reap_id`, but it is the newest reap segment and no walked `ReapRef` names it, so it is
-/// deleted, not `Corrupt`. Spare 1 is made at open; a main rollover writes an opening `Checkpoint` that counts it;
+/// that checkpoint's `next_reap_id`, but no `ReapRef` in the valid prefix names it, so it is deleted, not
+/// `Corrupt`. Spare 1 is made at open; a main rollover writes an opening `Checkpoint` that counts it;
 /// then a reapable append activates it and the crash keeps only part of that header write.
 #[test]
 fn torn_activation_of_spare_made_before_checkpoint_is_deleted() {
@@ -928,5 +962,82 @@ fn reopen_clock_starts_after_reap_activation() {
     assert_eq!(fx.positions(), vec![r]);
     fx.step(TTL);
     assert_eq!(fx.positions(), Vec::<Position>::new(), "journal time restarted below the reap segment's activation");
+    fx.close();
+}
+
+/// Spec 9 (gate 5 re-review N1): a clean close ends with a close-marked `Checkpoint` whose reading is the time of the
+/// close, so the next open starts journal time at `max(system clock, R)`, with no `reap_interval` bump. TTL 60 s,
+/// interval 30 s, and the clock stepped back 1 s while the journal is stopped. Three clean close and reopen cycles
+/// with no running time keep the record; before the fix each open moved journal time 30 s ahead and the record
+/// was gone. It still expires one TTL after its append.
+#[test]
+fn clean_close_with_clock_behind_does_not_expire_early() {
+    let mut o = options();
+    o.reap_interval = Duration::from_secs(30);
+    let mut fx = open_with(19, o.clone());
+    let r = fx.reap_durable(bytes(1, 64));
+    assert_eq!(ref_of(&fx.cache_frames(), r).3, fx.t0 + nanos(TTL));
+    fx.close();
+    fx.clock.set_wall(fx.clock.wall_nanos() - nanos(SECOND));
+    for cycle in 0..3 {
+        fx.reopen_with(o.clone());
+        assert_eq!(fx.positions(), vec![r], "cycle {cycle}: a clean reopen expired the record early");
+        fx.close();
+        let last = fx.cache_frames().pop().unwrap();
+        assert_eq!((last.kind, last.seq), (ScannedKind::Checkpoint, 1), "cycle {cycle}: no close mark at the end");
+    }
+    fx.reopen_with(o);
+    fx.step(TTL);
+    assert_eq!(fx.positions(), Vec::<Position>::new(), "the record outlived its TTL");
+    fx.close();
+}
+
+/// Spec 8.8 (gate 5 re-review N3): a large reapable append holds dedicated id 2 while standard segment 3 is
+/// activated; main rolls, so the walk's starting checkpoint counts id 3; the large append completes; a kill tears
+/// id 2's activation. Its `ReapRef` lies above the certified position and ends the prefix, so no `ReapRef` in the
+/// valid prefix names id 2: the open succeeds and the torn file is deleted, though id 2 is below the starting
+/// checkpoint's `next_reap_id` and below the newest activated segment.
+#[test]
+fn torn_dedicated_activation_below_newer_segment_is_deleted() {
+    let mut fx = open(20);
+    let j = fx.j().clone();
+    let mut large = Box::pin(async move { j.append(bytes(9, LARGE), Class::Reapable).await });
+    // One poll sends the dedicated request. The preparer holds after the fill, so the segment cannot be ready during
+    // that poll and the append cannot get past it; once released, the segment waits for a poll that never comes.
+    fx.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+    fx.rt.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut large => panic!("the large append finished on its first poll"),
+            _ = std::future::ready(()) => {}
+        }
+    });
+    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    fx.env.failpoints.release("preparer.after_fill");
+    wait_for("dedicated segment 2", || fx.reap_files() == vec![1, 2]);
+    // Fill segment 1 so the next bodies roll to standard segment 3, above the dedicated id.
+    let mut want: Vec<Position> = (0..6).map(|i| fx.reap(bytes(i, 60 * KIB))).collect();
+    let frames = fx.cache_frames();
+    assert_eq!((ref_of(&frames, want[0]).0, ref_of(&frames, want[5]).0), (1, 3));
+    // Main rolls; the opening checkpoint of its new segment counts id 3, and the barrier certifies it.
+    for i in 0..17 {
+        want.push(fx.append(bytes(20 + i, 64 * KIB), Class::Durable));
+    }
+    want.push(fx.durable(bytes(40, 64)));
+    let frames = fx.cache_frames();
+    let last_seg = frames.last().unwrap().segment;
+    assert!(last_seg >= 2, "main did not roll");
+    let opening = frames.iter().find(|f| f.segment == last_seg && f.offset == HEADER_LEN as u64).unwrap();
+    assert_eq!(opening.kind, ScannedKind::Checkpoint);
+    assert!(u64::from_le_bytes(opening.payload[40..48].try_into().unwrap()) > 3, "next_reap_id in the checkpoint");
+    let p = fx.block(&mut large).expect("the large append");
+    assert_eq!(ref_of(&fx.cache_frames(), p).0, 2);
+    fx.kill();
+    // Only part of the activation reached the header.
+    write_cache(&fx.sim, &reap_path(2), 32, &[0u8; 16]);
+    fx.reopen();
+    assert_eq!(fx.positions(), want);
+    assert!(!fx.reap_files().contains(&2));
+    assert!(fx.sim.read_disk(&reap_path(2)).is_none(), "the torn segment is still on disk");
     fx.close();
 }

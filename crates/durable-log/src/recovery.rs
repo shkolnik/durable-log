@@ -3,7 +3,7 @@
 //! In `Mode::Repair` nothing changes before step 6 except the table rewrite of step 2. In `Mode::Inspect` nothing
 //! changes at all, and every problem is collected instead of returned.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use crate::env::Env;
 use crate::error::{CorruptDetail, Error, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload, frame_len,
-    parse_head,
+    CLOSE_MARK, CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload,
+    frame_len, parse_head,
 };
 use crate::format::generations::Generations;
 use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
@@ -53,6 +53,9 @@ pub(crate) struct Recovered {
     pub reap_activated: BTreeMap<u64, i64>,
     /// The highest `activated_at` among `reap_activated`, or 0: a journal clock reading too (spec 9).
     pub reap_clock: i64,
+    /// The valid prefix ends with the close-marked `Checkpoint` of a clean close, so its clock reading is the time
+    /// the previous run stopped (spec 9).
+    pub clean_close: bool,
     /// Inspect mode only.
     pub problems: Vec<String>,
     /// The seq the next record gets.
@@ -369,10 +372,11 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     // Step 8's plan: which reap segments go, and which stay in the reap book.
     let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
     let reap_next_id = reap.max_id.max(named) + 1;
-    let newest_active = reap.segs.iter().rev().find(|(_, s)| matches!(s.head, ReapHead::Active(_))).map(|(&id, _)| id);
     let mut reap_delete = Vec::new();
     let mut reap_activated = BTreeMap::new();
     let mut reap_clock = 0;
+    // The reap ids `ReapRef`s before the walk start name, read only if a damaged header needs it.
+    let mut before: Option<Option<BTreeSet<u64>>> = None;
     for (&id, s) in &reap.segs {
         match s.head {
             // Intentionally deleted: whatever the file holds, it goes.
@@ -384,15 +388,32 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             // No accepted `ReapRef` names it (the checks above end the prefix before one that does), and a stale
             // body in it is a secret to delete.
             ReapHead::Spare => reap_delete.push(id),
-            ReapHead::Damaged(why)
-                if why != FOREIGN_SALT && torn_activation(id, &walk, &lower_bound, newest_active) =>
-            {
-                if mode == Mode::Inspect {
-                    ctx.problems.push(format!("{}: {why} (deleted at the next open)", s.path.display()));
-                }
-                reap_delete.push(id);
+            ReapHead::Damaged(why) if why == FOREIGN_SALT => {
+                ctx.corrupt(&s.path, 0, None, format!("reap segment: {why}"))?;
             }
-            ReapHead::Damaged(why) => ctx.corrupt(&s.path, 0, None, format!("reap segment: {why}"))?,
+            // Spec 8.8: deleted only when no `ReapRef` in the valid prefix names it, so deleting it loses nothing.
+            ReapHead::Damaged(why) => {
+                let unnamed = if walk.refs.iter().any(|r| r.r.reap_id == id) {
+                    false
+                } else if id >= lower_bound.next_reap_id {
+                    // Allocated after the walk's starting checkpoint: no `ReapRef` before the walk can name it.
+                    true
+                } else {
+                    let named = match &before {
+                        Some(named) => named,
+                        None => before.insert(refs_before(&segs, start, salt, &mut ctx)?),
+                    };
+                    named.as_ref().is_some_and(|named| !named.contains(&id))
+                };
+                if unnamed {
+                    if mode == Mode::Inspect {
+                        ctx.problems.push(format!("{}: {why} (deleted at the next open)", s.path.display()));
+                    }
+                    reap_delete.push(id);
+                } else {
+                    ctx.corrupt(&s.path, 0, None, format!("reap segment: {why}"))?;
+                }
+            }
         }
     }
     let segments = if mode == Mode::Inspect { seg_infos(&segs, &walk, e_at) } else { Vec::new() };
@@ -426,6 +447,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         reap_next_id,
         reap_activated,
         reap_clock,
+        clean_close: end.is_some() && walk.closed,
         problems: ctx.problems,
         next_seq,
         max_generation,
@@ -607,21 +629,22 @@ fn check_ref(reap: &ReapDir, at: &RefAt, salt: u64) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Step 8: whether reap segment `id`, whose header does not parse, can only be a torn activation, so deleting it
-/// loses nothing (spec 8.8). No walked `ReapRef` may name it, and either:
-/// - its id is at or above the `next_reap_id` of `start`, the checkpoint the walk starts from: it was allocated
-///   after that checkpoint was written, so every `ReapRef` that could name it comes later, and the walk met none; or
-/// - its id is above every id a walked `ReapRef` names, and no reap segment with a higher id has a valid activated
-///   header: it is the newest reap segment, as one whose activation a crash cut is. Standard spares are activated
-///   in increasing order; a spare made before a later activated id is dropped, never activated.
-///
-/// Anything else is `Corrupt`.
-fn torn_activation(id: u64, walk: &Walk, start: &CheckpointState, newest_active: Option<u64>) -> bool {
-    if walk.refs.iter().any(|r| r.r.reap_id == id) {
-        return false;
+/// Step 8: the reap ids that `ReapRef`s in the main segments before `start`, the segment the walk starts in, name
+/// (spec 8.8). Read only for a damaged reap header that the walk and the starting checkpoint cannot clear, so its
+/// cost (a read of that history) is paid rarely. It walks from segment 1 with the walk's rules, as the inspector
+/// does, and stops at the start of `start`. `None` if it does not get there (damage or a gap in that history): no
+/// id can then be ruled out.
+fn refs_before(segs: &BTreeMap<u64, Seg>, start: u64, salt: u64, ctx: &mut Ctx) -> Result<Option<BTreeSet<u64>>> {
+    if start <= 1 {
+        return Ok(Some(BTreeSet::new()));
     }
-    let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
-    id >= start.next_reap_id || (id > named && newest_active.is_none_or(|n| n < id))
+    if !matches!(segs.get(&1), Some(s) if matches!(s.head, Head::Active(_))) {
+        return Ok(None);
+    }
+    let stop = FrameAt { segment_id: start, end_offset: HEADER_LEN };
+    let mut walk = Walk::new(salt, nothing_certified(), Some(stop));
+    let end = walk.run(segs, 1, ctx)?;
+    Ok((end == stop).then(|| walk.refs.iter().map(|r| r.r.reap_id).collect()))
 }
 
 /// Step 8: unlink the reap segments `delete` names (covered by `reaped_through`, never activated, or with a torn
@@ -693,6 +716,8 @@ struct Walk {
     /// `(generation, first seq)` of every `GenerationStart` met.
     gs_seen: Vec<(u64, u64)>,
     counts: BTreeMap<u64, Counts>,
+    /// The last frame accepted is a `Checkpoint` with `CLOSE_MARK`: the previous run closed cleanly (spec 9).
+    closed: bool,
 }
 
 /// How a segment's frames ended.
@@ -716,6 +741,7 @@ impl Walk {
             limit,
             gs_seen: Vec::new(),
             counts: BTreeMap::new(),
+            closed: false,
         }
     }
 
@@ -818,6 +844,7 @@ impl Walk {
                 return Ok(SegEnd::Stop(off));
             }
             *first_of_walk = false;
+            self.closed = matches!(payload, Payload::Checkpoint(_)) && seq == CLOSE_MARK;
             let counts = self.counts.entry(seg.id).or_default();
             counts.frames += 1;
             match payload {
