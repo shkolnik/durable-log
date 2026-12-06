@@ -80,13 +80,90 @@ impl Journal {
         read_batch(&self.inner, &start, &limits)
     }
 
-    /// The last visible record, if any. Blocking, like [`Journal::read`].
+    /// The last visible record a read would return, if any. Blocking, like [`Journal::read`].
+    ///
+    /// An expired or reaped reapable record is skipped, as in every read: when the last visible record is one, this
+    /// returns the last record before it that is not. `None` means no visible record is left to read. When the
+    /// newest records are skipped, it walks back one segment at a time from the end, so its cost grows with that
+    /// run of skipped records.
     pub fn latest(&self) -> Result<Option<Record>> {
         let Some(last) = self.inner.shared.visible.borrow().last else {
             return Ok(None);
         };
         let batch = read_batch(&self.inner, &Start::At(last), &Limits { max_records: 1, max_bytes: 0 })?;
-        Ok(batch.records.into_iter().next())
+        if let Some(record) = batch.records.into_iter().next() {
+            return Ok(Some(record));
+        }
+        latest_unskipped(&self.inner)
+    }
+}
+
+/// The last visible record that is not skipped: each segment from the visible one back to the first is walked
+/// whole, keeping only its last record, until one holds a record that is not skipped.
+fn latest_unskipped(inner: &Inner) -> Result<Option<Record>> {
+    let shared = &inner.shared;
+    let visible = *shared.visible.borrow();
+    let catalog = lock(&shared.catalog).clone();
+    let Some(last) = visible.last else {
+        return Ok(None);
+    };
+    let segments = &catalog.main[..catalog.main.partition_point(|s| s.id <= visible.segment_id)];
+    let mut walk = Walk {
+        inner,
+        records: Vec::new(),
+        bytes: 0,
+        target: 0,
+        expect_at: None,
+        max_records: usize::MAX,
+        max_bytes: usize::MAX,
+        keep_last: true,
+        durable: shared.durable.borrow().durable,
+        done: false,
+        last_seen: None,
+        now: shared.journal_clock.now_wall(),
+    };
+    for (i, &seg) in segments.iter().enumerate().rev() {
+        let sealed = seg.id < visible.segment_id;
+        let limit = if sealed { seg.size } else { visible.end_offset };
+        let end = walk.segment(seg, sealed, limit, HEADER_LEN, seg.first_seq, Some(seg.generation))?;
+        check_segment_end(inner, segments, i, sealed, &end, last)?;
+        if let Some(record) = walk.records.pop() {
+            return Ok(Some(record));
+        }
+    }
+    Ok(None)
+}
+
+/// Checks where a walk left segment `i`: at the visible end, just after the last visible record; at the end of a
+/// sealed segment, where the next segment's first seq continues its frames. Anything else is `Corrupt` (spec 10).
+fn check_segment_end(
+    inner: &Inner,
+    segments: &[SegMeta],
+    i: usize,
+    sealed: bool,
+    end: &SegEnd,
+    last: Position,
+) -> Result<()> {
+    let seg = segments[i];
+    if !sealed {
+        if end.next_seq != last.seq() + 1 {
+            let detail = format!("the frames end before seq {}, but the last visible record is {last}", end.next_seq);
+            return Err(corrupt(&seg_path(inner, seg.id), end.offset, Some(last), detail));
+        }
+        return Ok(());
+    }
+    match segments.get(i + 1).copied() {
+        Some(n) if n.id == seg.id + 1 && n.first_seq == end.next_seq => Ok(()),
+        next => {
+            let detail = match next {
+                Some(n) => format!(
+                    "sealed segment {} ends before seq {}, but segment {} starts at seq {}",
+                    seg.id, end.next_seq, n.id, n.first_seq
+                ),
+                None => format!("sealed segment {} has no successor", seg.id),
+            };
+            Err(corrupt(&seg_path(inner, seg.id), end.offset, None, detail))
+        }
     }
 }
 
@@ -142,6 +219,7 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         },
         max_records,
         max_bytes: limits.max_bytes,
+        keep_last: false,
         durable,
         done: false,
         last_seen: None,
@@ -157,29 +235,10 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         if walk.done {
             break;
         }
+        // At the visible end, or the end of a sealed segment, which the next one must continue.
+        check_segment_end(inner, segments, i, sealed, &end, last)?;
         if !sealed {
-            // The walk reached the visible end: its frames must end just after the last visible record.
-            if end.next_seq != last.seq() + 1 {
-                let detail =
-                    format!("the frames end before seq {}, but the last visible record is {last}", end.next_seq);
-                return Err(corrupt(&seg_path(inner, seg.id), end.offset, Some(last), detail));
-            }
             break;
-        }
-        // The end of a sealed segment: the next segment's first seq must continue its frames.
-        let next = segments.get(i + 1).copied();
-        match next {
-            Some(n) if n.id == seg.id + 1 && n.first_seq == end.next_seq => {}
-            _ => {
-                let detail = match next {
-                    Some(n) => format!(
-                        "sealed segment {} ends before seq {}, but segment {} starts at seq {}",
-                        seg.id, end.next_seq, n.id, n.first_seq
-                    ),
-                    None => format!("sealed segment {} has no successor", seg.id),
-                };
-                return Err(corrupt(&seg_path(inner, seg.id), end.offset, None, detail));
-            }
         }
         i += 1;
         offset = HEADER_LEN;
@@ -226,6 +285,8 @@ struct Walk<'a> {
     expect_at: Option<Position>,
     max_records: usize,
     max_bytes: usize,
+    /// For `latest`: keep only the last record returned, with no limits.
+    keep_last: bool,
     durable: Option<Position>,
     /// The limits are reached.
     done: bool,
@@ -336,6 +397,10 @@ impl Walk<'_> {
                             // Expired or reaped (spec 10): skipped, not counted toward the limits.
                             None => self.last_seen = Some(at),
                             Some((class, bytes)) => {
+                                if self.keep_last {
+                                    self.records.clear();
+                                    self.bytes = 0;
+                                }
                                 if !self.records.is_empty() && self.bytes + bytes.len() > self.max_bytes {
                                     self.done = true;
                                     break Ok(SegEnd { offset, next_seq: expected });

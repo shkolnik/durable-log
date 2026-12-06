@@ -1159,8 +1159,13 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 
 **Files:** `tests/read_gaps.rs` (and fixes in `src/read.rs` if needed).
 
-- [ ] RF5 `read_inside_reaped_gap_lost_and_unknown` (start at a reaped position: skipped with progress; at a lost
+- [x] RF5 `read_inside_reaped_gap_lost_and_unknown` (start at a reaped position: skipped with progress; at a lost
   position: `PositionLost`; never issued: `UnknownPosition`; the same for `follow`). Commit `Reads at gaps`.
+- As built (spec 19, gate 5 unit C): extra tests `start_at_expired_not_yet_reaped`,
+  `skipped_run_longer_than_max_records` (a run longer than a follower's default batch; a follower with only skipped
+  records ahead reads once and waits), `latest_skips_expired_records`, `latest_walks_back_across_segments` and
+  `expired_tail_of_an_earlier_generation`. They found one bug: `latest()` returned `None` when the last visible
+  record was expired. It now walks back one segment at a time to the last record a read would return.
 
 ### Gate 5 teeth
 
@@ -1188,6 +1193,10 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 | Foreign-salt reap header deleted as torn (unit B) | `bad_reap_header_is_corrupt` |
 | Any damaged reap header deleted as torn (unit B) | `bad_reap_header_is_corrupt` |
 | Recovered `expires-at` map dropped at open (unit B) | `reopen_with_new_ttl_keeps_old_expires_at` |
+| `latest` is `None` when the last record is skipped (unit C) | `latest_skips_expired_records`, `latest_walks_back_across_segments` |
+| `latest` looks only in the visible segment (unit C) | `latest_walks_back_across_segments` |
+| A skipped record does not move `next` (unit C) | `start_at_expired_not_yet_reaped`, `skipped_run_longer_than_max_records` |
+| Follower reads again after an empty batch that moved (unit C) | `skipped_run_longer_than_max_records` |
 
 Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 
