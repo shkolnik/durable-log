@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bench/write-speed"]
+members = ["bench/write-speed", "crates/durable-log"]
 
 [workspace.lints.rust]
 # The crate needs no unsafe code: std provides file locking, positional I/O and fdatasync. A site that truly needs it

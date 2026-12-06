@@ -47,6 +47,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --all-features --locked
+      - name: cargo check, no default features
+        run: cargo check -p durable-log --no-default-features --locked
       # shellcheck ships with the ubuntu-24.04 runner image. actionlint is downloaded at a pinned version and checked
       # against the release checksum; bump both lines together.
       - name: Install actionlint
@@ -106,6 +108,8 @@ jobs:
         run: cargo build --workspace --all-targets --locked --target ${{ matrix.target }}
       - name: cargo test
         run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - name: cargo test, fault injection
+        run: cargo test -p durable-log --features fault-injection --locked --target ${{ matrix.target }}
       - name: Check the musl binary is static
         if: endsWith(matrix.target, '-musl')
         run: |
