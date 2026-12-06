@@ -288,6 +288,9 @@ impl Writer {
                     self.refuse_after_roll(why, SegmentKind::Reap);
                     return;
                 }
+                // The wait served internal frames into the main segment, so the room checked above may be gone:
+                // check this request again from the top.
+                continue;
             }
             let position = Position::new(Generation::new(self.generation), self.next_seq);
             if let Some(observer) = self.batch.front_mut().and_then(|req| req.observer.take()) {
