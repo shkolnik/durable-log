@@ -174,9 +174,13 @@ fn checkpoint(shared: &Shared, writer: &WriterHandle, position: Option<Position>
 }
 
 /// Publishes `durable`. Never after a failure, and never backward.
+///
+/// `Shared::fail` sets the lifecycle first and `durable.failed` after, so both are checked. The lifecycle is read
+/// inside the watch's write lock (`fail` never holds the lifecycle lock while it takes that one): a failure either
+/// comes after this publish, or this publish sees it.
 fn publish(shared: &Shared, position: Option<Position>) {
     shared.durable.send_if_modified(|d| {
-        if d.failed.is_none() && position > d.durable {
+        if d.failed.is_none() && shared.failed().is_none() && position > d.durable {
             d.durable = position;
             true
         } else {
@@ -642,6 +646,20 @@ mod tests {
         assert_eq!(rig.next_checkpoint().0.position, pos(1));
         wait_for("durable g1.1", || rig.durable() == pos(1));
         rig.finish();
+    }
+
+    /// Review minor 4: `Shared::fail` sets the lifecycle before `durable.failed`. A publish in between must not
+    /// advance `durable`. This sets that in-between state directly.
+    #[test]
+    fn publish_refuses_once_lifecycle_failed() {
+        let shared = new_shared();
+        publish(&shared, pos(1));
+        assert_eq!(shared.durable.borrow().durable, pos(1));
+        let cause = Arc::new(FailCause { what: "in flight".into(), path: None, source: None });
+        *lock(&shared.lifecycle) = Lifecycle::Failed(cause);
+        assert!(shared.durable.borrow().failed.is_none());
+        publish(&shared, pos(3));
+        assert_eq!(shared.durable.borrow().durable, pos(1), "durable advanced after the journal failed");
     }
 
     #[test]
