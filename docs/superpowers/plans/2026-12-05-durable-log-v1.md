@@ -3,67 +3,80 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or
 > superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+Plan revision 2 (after a plan review; see the end).
+
 **Goal:** Build version 1 of the `durable-log` crate: an embedded append-only journal with visible-before-durable
 appends, a background sync with a durable barrier, reapable records, crash recovery that fails loud, readers and
 followers, as specified.
 
-**Architecture:** One writer thread, one sync thread, one preparer thread and one reaper thread per journal, around
+**Architecture:** One writer, one sync, one preparer per segment kind and one reaper thread per journal, around
 pre-filled fixed-size segment files. All file access goes through an internal `Storage` trait so a simulated page
 cache and disk can model process kill, power loss and failed syncs. Async callers talk to the threads through
-`tokio::sync` primitives.
+`tokio::sync` primitives; threads talk to each other through std channels.
 
 **Tech Stack:** Rust 1.98.0 (edition 2024), `tokio` (`sync`, `rt`), `crc32c`, optional `serde`; dev: `tokio`
-(full), `rand`, `tempfile`.
+(full), `rand 0.9`, `tempfile`.
 
-**Spec:** `docs/superpowers/specs/2026-12-05-durable-log-design.md` (revision 3). Section numbers below ("spec 8.6")
-refer to it. Executors read the spec section a task names before starting it.
+**Spec:** `docs/superpowers/specs/2026-12-05-durable-log-design.md` (revision 4). "Spec 8.6" means section 8,
+step 6. Executors read the spec sections a unit names before starting it.
 
 ## How this plan is organized (owner instruction)
 
 The owner: "Decide the steps based on the review gates, not the implementation instructions ... design units of
-work that can execute in parallel where possible." So each **Gate** below is one review gate: one branch, one pull
-request, one heavy verification cycle. A gate holds **units** (subtasks with their own instructions). Units marked
-parallel share only the interfaces written in this plan and can run at the same time, in separate worktrees, merged
-into the gate branch before review.
+work that can execute in parallel where possible." Each **Gate** is one review gate: one branch, one pull request,
+one heavy verification cycle. A gate holds **units**. Units marked parallel touch disjoint files and depend only on
+signatures already committed (by a unit 0 or an earlier gate), so they can run in separate worktrees at once.
 
 ```
-G1 Foundation ──► G2 Write path ──┬──► G3 Recovery + crash harness ──┬──► G5 Reapable records ──► G6 Qualification
-   (4 parallel units)             └──► G4 Readers + followers ───────┘                              (3 parallel units)
+G1 Foundation ──► G2 Write path ──┬──► G3 Recovery + crash harness ──┬──► G5 Join + reapable ──► G6 Qualification
+   (unit 0, then 4 parallel)      └──► G4 Readers + followers ───────┘                           (3 parallel units)
 ```
 
-G3 and G4 run in parallel (separate branches off G2). G5 starts when both are merged.
+Shared files and who edits them: `src/lib.rs` (each gate appends its own `mod` and `pub use` lines; unit 0 of G1
+declares every module), `Cargo.toml` (G1 unit 0 only, except G6 unit A's bench manifest), `src/state.rs` (G2 only,
+then G5), `src/journal.rs` (G2; G3 and G4 do not edit it: G3 owns `src/open.rs`, G4 owns `src/read.rs` and
+`src/follow.rs`, each with its own `impl Journal` block).
 
 ### The gate cycle (every gate)
 
 1. Branch `gN-<name>` from `main` (G3 and G4 both from `main` after G2 merges).
 2. Units implemented test-first; each unit commits on its own; parallel units in worktrees, merged into the gate
    branch with merge commits.
-3. Gate checks, all green: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features
-   --locked -- -D warnings`, `cargo test --workspace --all-features --locked`, the gate's long-run command, and
-   `cargo test --workspace --locked --target aarch64-unknown-linux-musl` (runs under the installed qemu).
-4. **Teeth:** for every seeded bug the gate lists, the executor reintroduces it in production code, runs the named
-   test, records the failing output, reverts, and lists the results in the pull request body.
-5. **Review:** a fresh reviewer (most capable model) reads the spec sections, the gate's units and the diff, and
-   reports findings. Fix, then re-review until the reviewer has no blocker or major finding.
+3. Gate checks, all green, in this order:
+   - `cargo fmt --all -- --check`
+   - `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
+   - `cargo check -p durable-log --no-default-features --locked`
+   - `cargo test --workspace --locked` (default features: compiles failure points out)
+   - `cargo test --workspace --all-features --locked`
+   - `cargo test -p durable-log --features fault-injection --locked --target x86_64-unknown-linux-musl`
+   - `cargo test -p durable-log --features fault-injection --locked --target aarch64-unknown-linux-musl` (runs
+     under the installed qemu)
+   - the gate's long-run command.
+4. **Teeth:** for every seeded bug the gate lists, reintroduce it in production code, run the named test, record the
+   failing output, revert. List the results in the pull request body.
+5. **Review:** a fresh reviewer (most capable model) reads the spec sections, the gate's units and the diff. Fix and
+   re-review until no blocker or major finding remains.
 6. **Independent verification:** a different agent re-runs the gate checks and two teeth demonstrations of its choice
-   from a clean checkout, and confirms.
-7. Pull request with the review summary, teeth table and line counts (production / test, from
-   `bash crates/durable-log/scripts/count-lines.sh`); CI green; merge commit. No AI attribution anywhere.
+   from a clean checkout.
+7. Pull request with the review summary, teeth table and line counts (`bash crates/durable-log/scripts/count-lines.sh`);
+   CI green; merge commit. No AI attribution anywhere.
 
 ## Global Constraints
 
 - Toolchain `1.98.0` (pinned in `rust-toolchain.toml`); crate edition `2024`; `license = "MIT OR Apache-2.0"`.
-- Crate at `crates/durable-log`, package `durable-log`, imported as `durable_log`; added to the workspace members.
+- Crate at `crates/durable-log`, package `durable-log`, imported as `durable_log`; a workspace member.
 - No `unsafe` (workspace lint `unsafe_code = "deny"`, no exceptions in this crate).
 - Dependencies: `tokio` with `sync` (always) and `rt` (default feature `tokio-rt`), `crc32c`, optional `serde`
   (feature `serde`). Anything else needs the owner. Dev-dependencies: `tokio` (full), `rand 0.9`, `tempfile`.
-- Feature `fault-injection` (off by default) exposes the simulated storage, the test clock, failure points and
-  `Journal::open_with`; with it off they are compiled out.
+- Feature `fault-injection` (off by default) exposes `SimStorage`, `TestClock`, `FailPoints` actions, `TestEnv`,
+  `Journal::open_with`, `inspect_with` and the `testing` module (all `#[doc(hidden)]`); with it off, failure points
+  compile to nothing.
 - Linux only. Must build and pass on `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`,
   `aarch64-unknown-linux-musl`.
-- Tests: no wall-clock timing assertions. Time comes from `TestClock`; syncs are forced by barriers or the size
-  trigger. A hang guard (`tokio::time::timeout` of 60 s, or a thread join with the same bound) is allowed only to turn
-  a hang into a failure, never to assert speed. Flaky tests are root-caused, never retried.
+- Tests: no wall-clock timing assertions. Time comes from `TestClock`; ordering comes from held failure points and
+  barriers. A hang guard (`tokio::time::timeout` of 60 s, or a bounded join) is allowed only to turn a hang into a
+  failure. Flaky tests are root-caused, never retried. Tests that need "a thread has exited" use `TestEnv` hooks,
+  not sleeps.
 - No Python anywhere the build or CI runs. Shell is fine for scripts.
 - Repository text: US English, plain and short; no machine sizes, host names or consumer details.
 - Git: merge commits only, never squash, never a bare `git stash`; no AI attribution in commits or PRs.
@@ -77,14 +90,14 @@ Inputs the spec implies but no unit's main tests would meet; each has its test i
 
 1. A zero-length record, and records of exactly `max_record` and `max_record + 1` bytes: the first two append and
    read back byte-identical; the third is `TooLarge` with no position consumed (G2 unit C, G4 unit A).
-2. Many appends cancelled at random points (futures dropped while waiting for admission or after acceptance):
-   the survivors appear in acceptance order with dense positions, and no request is lost or duplicated (G2 unit C).
+2. Many appends cancelled at random points: the survivors appear in acceptance order with dense positions, nothing
+   lost or duplicated (G2 unit C).
 3. Opening where the path is a file, a missing parent, or a read-only directory: a clear `Io` error naming the path,
    and nothing created (G2 unit C).
-4. Reopening an existing journal with different `segment_size` or `reap_ttl`: existing segments keep their size and
-   `expires-at`; new spares use the new values (G3 unit A for size, G5 for TTL).
-5. Starting a reader or follower at a position inside a reaped gap, at a lost position, or at one never issued:
-   reaped gaps are skipped with progress, lost gives `PositionLost`, never issued gives `UnknownPosition` (G5).
+4. Reopening with a different `segment_size` or `reap_ttl`: existing segments keep their size and `expires-at`; new
+   segments use the new values (G3 unit A for size, G5 unit B for TTL).
+5. Starting a reader or follower inside a reaped gap, at a lost position, or at one never issued: gap skipped with
+   progress, `PositionLost`, `UnknownPosition` (G5 unit C).
 
 ---
 
@@ -93,43 +106,62 @@ Inputs the spec implies but no unit's main tests would meet; each has its test i
 Pure, single-threaded building blocks. Review question: is the on-disk format exactly spec 5, and does the storage
 model behave like Linux for kill, power loss and failed sync?
 
-**Unit 0 (coordinator, first, alone): skeleton.** Create `crates/durable-log/Cargo.toml` (package fields per Global
-Constraints, `[lints] workspace = true`, features `default = ["tokio-rt"]`, `tokio-rt = ["tokio/rt"]`,
-`serde = ["dep:serde"]`, `fault-injection = []`), `src/lib.rs` declaring every module of the file map below (empty
-files with a one-line doc comment), `scripts/count-lines.sh` (counts non-blank lines in `src/` vs `tests/` plus
-`#[cfg(test)]` modules counted as test), and add the crate to the workspace members. Commit. Units A-D then run in
-parallel; each touches only its own files.
+### Unit 0 (first, alone): skeleton, signatures and CI
 
-File map (whole crate, all gates):
+Create `crates/durable-log/Cargo.toml` (package fields per Global Constraints, `[lints] workspace = true`, features
+`default = ["tokio-rt"]`, `tokio-rt = ["tokio/rt"]`, `serde = ["dep:serde"]`, `fault-injection = []`), `src/lib.rs`
+declaring every module in the file map, and `scripts/count-lines.sh` (non-blank lines: `src/` minus `#[cfg(test)]`
+modules = production; those modules plus `tests/` = test). Commit every **signature** in the Produces blocks of
+units A-D, plus `src/env.rs`, with `todo!()` bodies, so parallel units compile against each other. Extend
+`.github/workflows/ci.yml`: the test matrix runs `cargo test -p durable-log --features fault-injection` on every
+target, and the lint job adds `cargo check -p durable-log --no-default-features`. Commit `Crate skeleton`.
+
+```rust
+// src/env.rs
+pub(crate) struct Env { pub storage: Arc<dyn Storage>, pub clock: Arc<dyn Clock>,
+                        pub failpoints: Arc<FailPoints>, pub salt: Option<u64> }   // salt: fixed in tests
+impl Env { pub fn real() -> Env; }                                                  // RealStorage, SystemClock
+#[cfg(feature = "fault-injection")] #[doc(hidden)]
+pub struct TestEnv { pub storage: Arc<dyn Storage>, pub clock: Arc<dyn Clock>, pub failpoints: Arc<FailPoints>,
+                     pub salt: Option<u64>, pub threads: Arc<ThreadTracker> }
+#[cfg(feature = "fault-injection")]
+impl TestEnv {
+    pub fn sim(seed: u64) -> (TestEnv, Arc<SimStorage>, Arc<TestClock>);   // salt = seed | 1
+    pub fn real(failpoints: Arc<FailPoints>) -> TestEnv;                    // RealStorage, SystemClock
+}
+#[doc(hidden)] pub struct ThreadTracker { /* count of live journal threads */ }
+impl ThreadTracker { pub fn live(&self) -> usize; pub fn wait_all_exited(&self); }   // condvar, no sleeps
+```
+
+File map (whole crate):
 
 | File | Responsibility | Gate |
 |---|---|---|
-| `src/lib.rs` | module tree, public re-exports, crate docs | 1, 6 |
+| `src/lib.rs` | module tree, public re-exports, crate docs | all |
+| `src/env.rs` | `Env`, `TestEnv`, `ThreadTracker` | 1 |
 | `src/position.rs` | `Position`, `Generation`, encode, decode, Display, FromStr, serde | 1 |
 | `src/error.rs` | `Error`, `Result`, `FailCause`, `CorruptDetail` | 1 |
 | `src/options.rs` | `Options`, defaults, `validate` | 1 |
 | `src/clock.rs` | `Clock`, `SystemClock`, `TestClock`, `Kick`, `JournalClock` | 1 |
-| `src/failpoint.rs` | named failure points (no-ops without the feature) | 1 |
+| `src/failpoint.rs` | named failure points | 1 |
 | `src/storage/mod.rs` | `Storage`, `StorageFile`, `OpenMode`, `LockGuard` | 1 |
 | `src/storage/real.rs` | std-backed storage | 1 |
-| `src/storage/sim.rs` | simulated cache and disk (feature `fault-injection`) | 1 |
-| `src/format/crc.rs` | salted CRC-32C | 1 |
-| `src/format/header.rs` | segment header | 1 |
-| `src/format/frame.rs` | frames, kinds, payloads, parse | 1 |
-| `src/format/generations.rs` | generations file and lookup | 1 |
-| `src/format/names.rs` | file names, directory names | 1 |
-| `src/state.rs` | lifecycle cell, watches, bookkeeping | 2 |
-| `src/preparer.rs` | spare preparation thread | 2 |
-| `src/writer.rs` | writer thread | 2 |
+| `src/storage/sim.rs` | simulated cache and disk | 1 |
+| `src/format/{crc,header,frame,generations,names}.rs` | on-disk format | 1 |
+| `src/testing.rs` | frame scanner for tests (feature `fault-injection`) | 1 |
+| `src/state.rs` | lifecycle, watches, bookkeeping, writer messages, catalog | 2, 5 |
+| `src/preparer.rs` | spare preparation thread | 2, 5 |
+| `src/writer.rs` | writer thread | 2, 5 |
 | `src/sync.rs` | sync thread | 2 |
-| `src/journal.rs` | `Journal` API, open, close, drop | 2, 3 |
-| `src/recovery.rs` | recovery walk, repair, recovery sync | 3 |
+| `src/journal.rs` | `Journal` handle, append API, close, drop | 2 |
+| `src/open.rs` | open: create a new journal (G2), recover an existing one (G3) | 2, 3, 5 |
+| `src/recovery.rs` | recovery walk, repair, recovery sync | 3, 5 |
 | `src/inspect.rs` | read-only inspector | 3 |
-| `src/read.rs` | `read`, `latest`, handle cache, sparse index | 4 |
+| `src/read.rs` | `read`, `latest`, handle cache, sparse index | 4, 5 |
 | `src/follow.rs` | `Follower` | 4 |
-| `src/reap.rs` | reaper thread, reap segment rules | 5 |
+| `src/reap.rs` | reaper thread | 5 |
 | `examples/inspect.rs` | inspector binary | 3 |
-| `tests/support/mod.rs` | shared test helpers, witness | 3 |
+| `tests/support/mod.rs` | witness, workload generator | 3 |
 
 ### Unit A (parallel): positions, errors, options
 
@@ -144,25 +176,25 @@ impl Generation { pub fn get(self) -> u64; pub(crate) fn new(g: u64) -> Self; }
 impl Position {
     pub fn generation(&self) -> Generation;
     pub(crate) fn new(generation: Generation, seq: u64) -> Self;
-    pub(crate) fn seq(&self) -> u64;              // crate-internal; no public seq accessor
+    pub(crate) fn seq(&self) -> u64;              // no public seq accessor
     pub fn encode(&self) -> [u8; 17];             // [1u8 version] ++ generation BE ++ seq BE
     pub fn decode(bytes: &[u8]) -> Result<Position>;   // wrong length/version -> Error::InvalidPosition
 }
 // Display "g{generation}.{seq}"; FromStr parses the same, else Error::InvalidPosition.
-// serde (feature): serialize as the Display string for human formats, bytes for binary (is_human_readable()).
+// serde (feature): the Display string when is_human_readable(), else the 17 encoded bytes.
 
 pub enum Error {
-    Locked, Closed, Failed(Arc<FailCause>), NoSpace, TooLarge { len: usize, max: usize }, NoReapTtl, ObserverPanicked,
-    PositionLost { position: Position, generation_ended_at: Option<Position> }, UnknownPosition(Position),
-    Corrupt(Box<CorruptDetail>), UnsupportedFormat { path: PathBuf, detail: String }, InvalidOptions(String),
-    InvalidPosition(String), Io { path: PathBuf, source: std::io::Error },
+    Locked, Closed, Failed(Arc<FailCause>), NoSpace, TooLarge { len: usize, max: usize }, NoReapTtl,
+    ObserverPanicked, PositionLost { position: Position, generation_ended_at: Option<Position> },
+    UnknownPosition(Position), Corrupt(Box<CorruptDetail>), UnsupportedFormat { path: PathBuf, detail: String },
+    InvalidOptions(String), InvalidPosition(String), Io { path: PathBuf, source: std::io::Error },
 }
 pub struct CorruptDetail { pub path: PathBuf, pub offset: u64, pub position: Option<Position>, pub detail: String }
 pub struct FailCause { pub what: String, pub path: Option<PathBuf>, pub source: Option<std::io::Error> }
 pub type Result<T> = std::result::Result<T, Error>;
-// Error: Debug, Display, std::error::Error (source() returns the io error where present). FailCause: Debug, Display.
+// Error: Debug, Display, std::error::Error (source() = the io error where present). FailCause: Debug, Display.
 
-pub struct Options {                              // all fields pub, Default per Global Constraints
+pub struct Options {                              // all fields pub; Default per Global Constraints
     pub sync_interval: Duration, pub sync_trigger_bytes: u64, pub segment_size: u64, pub reap_segment_size: u64,
     pub max_record: usize, pub queue_bytes: usize, pub max_batch_bytes: usize, pub reap_ttl: Option<Duration>,
     pub reap_roll: Option<Duration>, pub reap_interval: Duration, pub spare_segments: usize,
@@ -174,26 +206,27 @@ impl Options {
 }
 ```
 
-Validation rules: `sync_interval` in 10 ms ..= 5 s; `sync_trigger_bytes >= 64 KiB`; `segment_size` a multiple of
-64 KiB and `>= 1 MiB`; `max_record <= segment_size / 2`; `queue_bytes >= max_record + 64`; `reap_segment_size` a
-multiple of 64 KiB and `>= 256 KiB`; `max_batch_bytes >= 64 KiB`; `spare_segments >= 1`; `open_files >= 4`.
+Validation: `sync_interval` in 10 ms ..= 5 s; `sync_trigger_bytes >= 64 KiB`; `segment_size` a multiple of 64 KiB
+and `>= 1 MiB`; `max_record <= segment_size / 2`; `max_record + 64 <= queue_bytes <= u32::MAX`;
+`reap_segment_size` a multiple of 64 KiB and `>= 256 KiB`; `max_batch_bytes >= 64 KiB`; `spare_segments >= 1`;
+`open_files >= 4`; `reap_interval >= 1 s`.
 
-- [ ] **Tests first** (in-file `#[cfg(test)]`): `encode_sorts_like_ord` (1,000 random pairs: `a.cmp(&b) ==
-  a.encode().cmp(&b.encode())`, including `g1.u64::MAX` vs `g2.0`); `encode_decode_round_trip`;
-  `decode_rejects_bad_length_and_version`; `display_from_str_round_trip` (`"g8.103"`); `from_str_rejects`
-  (`"8.103"`, `"g8"`, `"g-1.2"`, `"g1.2x"`); `defaults_validate`; `validate_rejects_each_rule` (one case per rule);
-  `effective_reap_roll_clamps` (ttl 1 min -> 10 s, 24 h -> 10 min, 1 h -> 225 s).
-- [ ] Run `cargo test -p durable-log position options` : FAIL (not implemented).
-- [ ] Implement; run again: PASS. Commit `Position, errors and options`.
+- [ ] **Tests first:** `encode_sorts_like_ord` (1,000 random pairs plus `g1.u64::MAX` vs `g2.0`:
+  `a.cmp(&b) == a.encode().cmp(&b.encode())`); `encode_decode_round_trip`; `decode_rejects_bad_length_and_version`;
+  `display_from_str_round_trip` (`"g8.103"`); `from_str_rejects` (`"8.103"`, `"g8"`, `"g-1.2"`, `"g1.2x"`);
+  `defaults_validate`; `validate_rejects_each_rule` (one case per rule); `effective_reap_roll_clamps` (ttl 1 min ->
+  10 s, 24 h -> 10 min, 1 h -> 225 s); `serde_round_trip` (feature `serde`, JSON string form).
+- [ ] Run `cargo test -p durable-log --all-features position options`: FAIL.
+- [ ] Implement; PASS. Commit `Position, errors and options`.
 
-### Unit B (parallel): on-disk format
+### Unit B (parallel): on-disk format and the test scanner
 
-**Files:** `src/format/{crc,header,frame,generations,names}.rs` (unit tests in each).
+**Files:** `src/format/{crc,header,frame,generations,names}.rs`, `src/testing.rs` (unit tests in each).
 
-**Produces** (all `pub(crate)`; layouts are spec 5.1-5.6 with the byte offsets fixed here):
+**Produces** (`pub(crate)` unless noted; layouts are spec 5.1-5.6 with these byte offsets):
 
 ```rust
-// crc.rs — CRC-32C seeded with the salt: crc32c over salt.to_le_bytes() then each part.
+// crc.rs — CRC-32C over salt.to_le_bytes(), then each part.
 pub fn salted(salt: u64, parts: &[&[u8]]) -> u32;
 
 // names.rs
@@ -201,24 +234,26 @@ pub const MAIN_DIR: &str = "main"; pub const REAP_DIR: &str = "reap";
 pub const GENERATIONS: &str = "generations"; pub const LOCK: &str = "LOCK";
 pub fn segment_name(id: u64) -> String;           // "{id:020}.seg"
 pub fn temp_name(id: u64) -> String;              // "{id:020}.seg.tmp"
-pub fn parse_segment_name(name: &str) -> Option<SegName>;  // SegName::Segment(id) | SegName::Temp(id)
+pub enum SegName { Segment(u64), Temp(u64) }
+pub fn parse_segment_name(name: &str) -> Option<SegName>;
 
 // header.rs — 64 bytes: magic "DLOGSEG\0" @0 | version u16 @8 (=1) | kind u8 @10 | reserved u8 @11 |
-// crc u32 @12 (salted over bytes 0..12 and 16..64, salt = the header's own salt field) | id u64 @16 |
-// salt u64 @24 | generation u64 @32 | first_seq u64 @40 | activated_at i64 @48 | expires_at i64 @56.
+// crc u32 @12 (salted with the header's own salt over bytes 0..12 and 16..64) | id u64 @16 | salt u64 @24 |
+// generation u64 @32 | first_seq u64 @40 | activated_at i64 @48 | expires_at i64 @56.
 pub const HEADER_LEN: u64 = 64;
 pub enum SegmentKind { Main = 1, Reap = 2 }
 pub struct Activation { pub generation: u64, pub first_seq: u64, pub activated_at: i64, pub expires_at: i64 }
 pub struct SegmentHeader { pub kind: SegmentKind, pub id: u64, pub salt: u64, pub activation: Option<Activation> }
 impl SegmentHeader { pub fn encode(&self) -> [u8; 64]; pub fn decode(b: &[u8; 64]) -> HeaderParse; }
 pub enum HeaderParse { Valid(SegmentHeader), AllZero, Damaged, UnsupportedVersion(u16) }
-// activation None <=> generation, first_seq, activated_at, expires_at all zero ("spare").
+// activation None <=> the four activation fields are all zero ("spare").
 
-// frame.rs — main and reap frames share a 28-byte header; frames start at 8-byte aligned offsets.
+// frame.rs — 28-byte head shared by main and reap frames; frames start at 8-byte aligned offsets.
 // main: magic u16 @0 (0xD1A6) | kind u8 @2 | codec u8 @3 (0) | len u32 @4 | generation u64 @8 | seq u64 @16 |
-//       crc u32 @24 (salted over bytes 0..24 and the payload)
+//       crc u32 @24 (salted over bytes 0..24 and the payload). Seq-less kinds carry seq 0.
 // reap body: magic u16 @0 (0xD1A7) | reserved u16 @2 | len u32 @4 | generation @8 | seq @16 | crc @24
-pub const FRAME_HEADER: usize = 28;
+pub const FRAME_HEAD: usize = 28;
+pub const RESERVED_TAIL: u64 = 128;              // room for one Checkpoint (88) and one Reaped (40) frame
 pub fn frame_len(payload_len: usize) -> usize;   // align8(28 + payload_len)
 pub enum FrameKind { Record = 1, ReapRef = 2, Checkpoint = 3, Reaped = 4, GenerationStart = 5 }
 pub struct ReapRef { pub reap_id: u64, pub offset: u64, pub len: u32, pub expiry: i64 }          // 28 bytes
@@ -226,49 +261,62 @@ pub struct CheckpointState { pub certified_generation: u64, pub certified_seq: u
     pub end_offset: u64, pub reaped_through: u64, pub next_reap_id: u64, pub clock_reading: i64 }  // 56 bytes
 pub struct GenerationStart { pub generation: u64, pub first_seq: u64, pub prev_generation: u64,
     pub prev_last_seq: u64, pub state: CheckpointState }                                          // 88 bytes
-pub enum Payload<'a> { Record(&'a [u8]), ReapRef(ReapRef), Checkpoint(CheckpointState), Reaped { through: u64 },
+pub struct Reaped { pub through: u64, pub clock_reading: i64 }                                     // 16 bytes
+pub enum Payload<'a> { Record(&'a [u8]), ReapRef(ReapRef), Checkpoint(CheckpointState), Reaped(Reaped),
     GenerationStart(GenerationStart) }
-pub struct MainFrame<'a> { pub generation: u64, pub seq: u64, pub payload: Payload<'a> } // seq 0 for no-seq kinds
+pub struct MainFrame<'a> { pub generation: u64, pub seq: u64, pub payload: Payload<'a> }
 pub fn encode_main(salt: u64, f: &MainFrame<'_>, out: &mut Vec<u8>);   // appends frame + zero padding
 pub fn encode_reap_body(salt: u64, generation: u64, seq: u64, body: &[u8], out: &mut Vec<u8>);
 pub enum HeadParse { Frame { kind: u8, len: u32, generation: u64, seq: u64 }, Zero, Invalid }
-pub fn parse_head(salt: u64, head: &[u8; 28], expect_reap: bool) -> HeadParse;  // magic/kind checks only
-pub fn check_frame(salt: u64, head: &[u8; 28], payload: &[u8]) -> bool;         // CRC
-pub fn decode_payload(kind: u8, payload: &[u8]) -> Option<Payload<'_>>;         // None: unknown kind or bad size
-// Callers read the 28-byte head, check len against max_record and bytes left, then read the payload.
+pub fn parse_head(head: &[u8; 28], expect_reap: bool) -> HeadParse;   // magic and kind only (no CRC yet)
+pub fn check_frame(salt: u64, head: &[u8; 28], payload: &[u8]) -> bool;
+pub fn decode_payload(kind: u8, payload: &[u8]) -> Option<Payload<'_>>; // None: unknown kind or wrong size
+// Callers read the head, bound len by the bytes left in the segment (and by max_record on the write side only),
+// then read the payload.
 
 // generations.rs — header 32 bytes: magic "DLOGGEN\0" @0 | version u16 @8 | reserved u16 @10 | crc u32 @12
-// (salted over 0..12 and 16..32) | salt u64 @16 | reserved u64 @24. Entries 32 bytes each from offset 32:
-// generation u64 @0 | first_seq u64 @8 | reserved 12 bytes @16 | crc u32 @28 (salted over 0..28).
+// (salted over 0..12 and 16..32) | salt u64 @16 | reserved u64 @24. Entries 32 bytes from offset 32:
+// generation u64 @0 | first_seq u64 @8 | reserved 12 @16 | crc u32 @28 (salted over 0..28).
 pub struct GenEntry { pub generation: u64, pub first_seq: u64 }
 pub struct Generations { pub salt: u64, pub entries: Vec<GenEntry>, pub torn_tail: bool }
 impl Generations {
-    pub fn create(storage: &dyn Storage, path: &Path, salt: u64) -> Result<Generations>; // write, sync
-    pub fn load(storage: &dyn Storage, path: &Path) -> Result<Generations>;   // bad last entry -> torn_tail
+    pub fn create(storage: &dyn Storage, path: &Path, salt: u64) -> Result<Generations>;   // write, sync_data
+    pub fn load(storage: &dyn Storage, path: &Path) -> Result<Generations>;  // bad last entry -> torn_tail
+    pub fn rewrite(&self, storage: &dyn Storage, path: &Path) -> Result<()>; // header + entries, sync_data (8.2)
     pub fn append(&mut self, storage: &dyn Storage, path: &Path, e: GenEntry) -> Result<()>;
-        // writes at 32 + 32 * entries.len(), overwriting a torn entry, then sync_data; clears torn_tail
+        // writes at 32 + 32 * entries.len() (over a torn entry), sync_data, clears torn_tail
     pub fn classify(&self, p: Position, current_next_seq: u64) -> PosClass;
 }
 pub enum PosClass { Survived, Lost { ended_at: Option<Position> }, Unknown }
-// classify: generation g with entry index i. Unknown if g has no entry, seq < its first_seq, or (g is the last
-// entry and seq >= current_next_seq). Lost if a next entry exists and seq >= next.first_seq; ended_at is the last
-// surviving position of g (next.first_seq - 1 in g, None if g issued nothing). Otherwise Survived.
+// classify: Unknown if p's generation has no entry, seq < its first_seq, or (last entry and seq >=
+// current_next_seq). Lost if a next entry exists and seq >= next.first_seq; ended_at = (g, next.first_seq - 1),
+// None when that is below g's first_seq. Otherwise Survived.
+
+// testing.rs (pub, #[doc(hidden)], feature fault-injection)
+pub enum ScannedKind { Record, ReapRef, Checkpoint, Reaped, GenerationStart }
+pub struct ScannedFrame { pub segment: u64, pub offset: u64, pub kind: ScannedKind, pub generation: u64,
+                          pub seq: u64, pub payload: Vec<u8> }
+pub fn scan_main(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<ScannedFrame>>;
+    // reads the salt from `generations`, walks every main segment's valid frames in id order, stops each segment
+    // at the first zero or invalid head; no validation beyond CRC
+pub fn reap_bodies(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<(u64, u64, u64, Vec<u8>)>>;
+    // (reap id, generation, seq, body) for every valid body frame
 ```
 
 - [ ] **Tests first:** `crc_depends_on_salt`; `header_round_trip_spare_and_active`; `header_all_zero_is_allzero`;
-  `header_one_flipped_bit_is_damaged` (every bit of the 64 bytes); `header_future_version`; `frame_round_trip_each_kind`
-  (incl. zero-length record); `frame_len_aligns` (payload 0 -> 32, 4 -> 32, 5 -> 40); `zeros_parse_as_zero`;
+  `header_one_flipped_bit_is_damaged` (every bit of the 64 bytes); `header_future_version`;
+  `frame_round_trip_each_kind` (incl. zero-length record); `frame_len_aligns` (payload 0 -> 32, 4 -> 32, 5 -> 40);
+  `reserved_tail_fits_internal_frames` (`frame_len(56) + frame_len(16) <= RESERVED_TAIL`); `zeros_parse_as_zero`;
   `flipped_bit_fails_crc` (every bit of a 40-byte frame); `wrong_salt_fails_crc`; `unknown_kind_decodes_none`;
-  `generations_create_load_append`; `generations_torn_last_entry_is_overwritten` (corrupt last entry's crc, load ->
-  `torn_tail`, append -> reload has the new entry last and no torn tail); `generations_damaged_middle_is_corrupt`;
-  `classify_cases` (survived, lost with ended_at, lost with nothing issued, unknown generation, unknown future seq).
-  Generations tests use `SimStorage` (unit C) or `RealStorage` on a temp dir; start with `RealStorage` if unit C is
-  not merged yet.
-- [ ] Run `cargo test -p durable-log format`: FAIL. Implement. PASS. Commit `On-disk format`.
+  `generations_create_load_append`; `generations_torn_last_entry_is_overwritten`;
+  `generations_damaged_middle_is_corrupt`; `classify_cases` (survived, lost with ended_at, lost with nothing issued,
+  unknown generation, unknown future seq); `scan_main_reads_written_frames` (encode three frames into a file through
+  `RealStorage` in a temp dir; `scan_main` returns them).
+- [ ] FAIL, implement, PASS. Commit `On-disk format`.
 
 ### Unit C (parallel): storage seam, real and simulated
 
-**Files:** `src/storage/{mod,real,sim}.rs`; `tests/sim_storage.rs` (feature `fault-injection`).
+**Files:** `src/storage/{mod,real,sim}.rs`; `tests/sim_storage.rs`.
 
 **Produces:**
 
@@ -280,9 +328,10 @@ pub trait Storage: Send + Sync + 'static {
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn list(&self, dir: &Path) -> io::Result<Vec<String>>;            // file names, sorted
     fn exists(&self, path: &Path) -> io::Result<bool>;
+    fn is_dir(&self, path: &Path) -> io::Result<bool>;
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
-    fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>>; // WouldBlock if held
-    fn fs_type(&self, path: &Path) -> Option<String>;                 // real: from /proc/self/mountinfo
+    fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>>; // WouldBlock if held; creates the file
+    fn fs_type(&self, path: &Path) -> Option<String>;                 // real: longest mount prefix in mountinfo
 }
 pub enum OpenMode { Read, ReadWrite, CreateNew }                      // CreateNew: read+write, must not exist
 pub trait StorageFile: Send + Sync {
@@ -294,40 +343,46 @@ pub trait StorageFile: Send + Sync {
 }
 pub trait LockGuard: Send {}
 
-#[cfg(feature = "fault-injection")]
-pub struct SimStorage { /* Arc<Mutex<Model>> */ }
+pub struct SimStorage { /* Arc<Mutex<Model>> */ }   // feature fault-injection
 impl SimStorage {
-    pub fn new() -> SimStorage;
-    pub fn kill(&self);                    // process kill: every handle opened so far fails all later calls with
-                                           // io::Error::other("killed"); locks released; cache kept and still dirty
-    pub fn power_loss(&self, seed: u64);   // kill, then for each file keep a seeded subset of unsynced 512-byte
-                                           // sectors, and a seeded subset of un-synced directory operations
-                                           // applied in order (create, rename, remove); cache := disk
-    pub fn fail_next(&self, op: SimOp, path_contains: &str, kind: io::ErrorKind); // one-shot injection
-    pub fn short_write_next(&self, path_contains: &str, keep: usize);  // writes `keep` bytes, then errors
-    pub fn flip_bit(&self, path: &Path, offset: u64, bit: u8);         // in cache and disk
-    pub fn read_disk(&self, path: &Path) -> Option<Vec<u8>>;            // durable bytes, for assertions
+    pub fn new() -> Arc<SimStorage>;
+    pub fn kill(&self);                    // every handle opened so far fails later calls with io::Error::other(
+                                           // "killed"); locks released; cache kept and still dirty
+    pub fn power_loss(&self, seed: u64);   // kill, then keep a seeded subset of unsynced 512-byte sectors per file
+                                           // and a seeded prefix-closed subset of un-synced directory operations;
+                                           // cache := disk
+    pub fn crash_at_op(&self, n: u64, then: Crash);   // at the n-th storage call from now: that call fails and the
+                                           // crash happens (deterministic crash points for seeded runs)
+    pub fn fail_next(&self, op: SimOp, path_contains: &str, kind: io::ErrorKind);  // one shot
+    pub fn fail_while(&self, op: SimOp, path_contains: &str, kind: io::ErrorKind); // until clear_faults
+    pub fn clear_faults(&self);
+    pub fn short_write_next(&self, path_contains: &str, keep: usize);
+    pub fn flip_bit(&self, path: &Path, offset: u64, bit: u8);         // in cache and on disk
+    pub fn read_disk(&self, path: &Path) -> Option<Vec<u8>>;            // durable bytes
+    pub fn read_cache(&self, path: &Path) -> Option<Vec<u8>>;
     pub fn op_count(&self, op: SimOp) -> u64;
+    pub fn open_handles(&self) -> usize;                                // live StorageFile handles
+    pub fn trace(&self) -> Vec<String>;                                 // last 10,000 calls, for failure dumps
 }
-pub enum SimOp { Write, SyncData, SyncDir, Rename, Remove, Create, Read }
+pub enum Crash { Kill, PowerLoss(u64) }
+pub enum SimOp { Write, SyncData, SyncDir, Rename, Remove, Create, Read, Open }
 ```
 
 Model rules (spec 16): writes go to the cache and mark sectors dirty. `sync_data` copies the file's dirty sectors to
-disk and clears them. A **failed** `sync_data` (injected) marks the file's dirty sectors clean but does **not** copy
-them: the cache still returns the new bytes, the disk keeps the old ones, and a later `sync_data` writes nothing
-(Linux behavior). `create_dir`, `CreateNew`, `rename` and `remove_file` change the cached namespace at once and are
-durable only after `sync_dir` of the parent. A file created but not yet durable in its directory loses its name on
-power loss even if its data was synced.
+disk and clears them. A failed `sync_data` (injected) marks the file's dirty sectors clean without copying them: the
+cache returns the new bytes, the disk keeps the old ones, and a later `sync_data` writes nothing. `create_dir`,
+`CreateNew`, `rename` and `remove_file` change the cached namespace at once and become durable only after `sync_dir`
+of the parent. A file whose directory entry is not durable loses its name on power loss even if its data was synced.
+`StorageFull` injections behave like `ENOSPC`.
 
-- [ ] **Tests first** (`tests/sim_storage.rs`): `synced_data_survives_power_loss`; `unsynced_data_may_vanish`
-  (over 200 seeds: some keep, some lose, never bytes that were never written); `kill_keeps_cache_and_dirtiness`
-  (write, kill, reopen handle, read new bytes; then `power_loss` may still lose them); `old_handles_fail_after_kill`;
-  `failed_sync_leaves_clean_unwritten_pages` (inject SyncData failure; read returns new bytes; next sync succeeds;
-  `read_disk` shows old bytes); `rename_needs_dir_sync`; `create_needs_dir_sync`; `lock_is_exclusive_and_released_on_kill`;
-  `short_write_writes_prefix`. Real storage, in-file: `real_lock_is_exclusive` (second `try_lock` is WouldBlock),
+- [ ] **Tests first** (`tests/sim_storage.rs`, `--features fault-injection`): `synced_data_survives_power_loss`;
+  `unsynced_data_may_vanish` (200 seeds: some keep, some lose, never bytes never written);
+  `kill_keeps_cache_and_dirtiness`; `old_handles_fail_after_kill`; `failed_sync_leaves_clean_unwritten_pages`;
+  `rename_needs_dir_sync`; `create_needs_dir_sync`; `lock_is_exclusive_and_released_on_kill`;
+  `short_write_writes_prefix`; `fail_while_until_cleared`; `crash_at_op_is_exact` (the n-th call fails, earlier
+  ones succeed); `open_handles_counts_drops`. Real storage, in-file: `real_lock_is_exclusive`,
   `real_fs_type_is_some`.
-- [ ] Run `cargo test -p durable-log --features fault-injection --test sim_storage`: FAIL. Implement. PASS. Commit
-  `Storage seam with a simulated page cache and disk`.
+- [ ] FAIL, implement, PASS. Commit `Storage seam with a simulated page cache and disk`.
 
 ### Unit D (parallel): clock and failure points
 
@@ -340,44 +395,52 @@ pub trait Clock: Send + Sync + 'static {
     fn wall_nanos(&self) -> i64;                          // unix epoch nanos
     fn now(&self) -> Duration;                            // monotonic, arbitrary origin
     fn sleep_until(&self, deadline: Duration, kick: &Kick) -> Wake;
+    fn thread_done(&self) {}                              // called by a journal thread as it exits
 }
 pub enum Wake { Deadline, Kicked }
 pub struct Kick { /* Mutex<bool> + Condvar */ }
 impl Kick { pub fn new() -> Kick; pub fn kick(&self); }   // a kick before sleep_until is not lost
-pub struct SystemClock;                                  // SystemTime + Instant; sleep via Condvar::wait_timeout
-#[cfg(feature = "fault-injection")]
-pub struct TestClock { /* wall, mono, sleepers */ }
-impl TestClock { pub fn new(wall_nanos: i64) -> Arc<TestClock>; pub fn advance(&self, d: Duration);
-                 pub fn set_wall(&self, wall_nanos: i64); }  // advance wakes sleepers whose deadline passed
+pub struct SystemClock;
+pub struct TestClock { /* wall, mono, sleepers */ }        // feature fault-injection
+impl TestClock {
+    pub fn new(wall_nanos: i64) -> Arc<TestClock>;
+    pub fn advance(&self, d: Duration);   // wakes sleepers whose deadline passed, and returns only when each woken
+                                          // thread has called sleep_until again or thread_done (settled)
+    pub fn set_wall(&self, wall_nanos: i64);
+    pub fn sleepers(&self) -> usize;
+}
 pub(crate) struct JournalClock { clock: Arc<dyn Clock>, base_wall: i64, base_mono: Duration }
 impl JournalClock {
     pub fn new(clock: Arc<dyn Clock>, last_reading: i64) -> JournalClock;
-    pub fn now_wall(&self) -> i64;                        // max(clock.wall, base_wall + (clock.now() - base_mono))
+    pub fn now_wall(&self) -> i64;        // max(clock.wall, base_wall + (clock.now() - base_mono))
+    pub fn behind(&self) -> bool;         // clock.wall < now_wall (system clock behind journal time)
 }
 
-// failpoint.rs
-pub struct FailPoints { /* name -> (action, remaining hits) */ }
-pub enum FailAction { Error(io::ErrorKind), Panic, Abort }
+pub struct FailPoints { /* name -> (action, remaining), held set */ }
+pub enum FailAction { Error(io::ErrorKind), Panic, Abort, Hold }
 impl FailPoints {
     pub fn new() -> Arc<FailPoints>;
-    pub fn set(&self, name: &'static str, action: FailAction, after_hits: u64);  // fires on hit after_hits+1
-    pub fn from_env(var: &str) -> Arc<FailPoints>;        // "site:error|panic|abort:N,..."
+    pub fn set(&self, name: &'static str, action: FailAction, after_hits: u64);  // fires on hit after_hits + 1
+    pub fn wait_until_held(&self, name: &str);            // blocks until a thread is parked at a Hold point
+    pub fn release(&self, name: &str);                    // lets the parked thread continue; the point is disarmed
+    pub fn from_env(var: &str) -> Arc<FailPoints>;        // "site:error|panic|abort|hold:N,..."
     pub fn hits(&self, name: &str) -> u64;
 }
-pub(crate) fn hit(fp: &FailPoints, name: &'static str) -> io::Result<()>;  // feature off: always Ok, no counting
+pub(crate) fn hit(fp: &FailPoints, name: &'static str) -> io::Result<()>;  // feature off: Ok, nothing counted
 ```
 
-Failure point names (used by later gates, fixed here): `writer.after_reap_write`, `writer.before_reply`,
-`writer.activate_header`, `sync.after_capture`, `sync.between_reap_and_main`, `sync.before_publish`,
+Failure point names (fixed here): `writer.after_reap_write`, `writer.before_reply`, `writer.activate_header`,
+`writer.after_internal_frame`, `sync.after_capture`, `sync.between_reap_and_main`, `sync.before_publish`,
 `preparer.after_fill`, `preparer.after_sync`, `preparer.after_rename`, `reaper.after_marker`,
 `reaper.before_dir_sync`, `recovery.after_validate`, `recovery.after_repair`, `recovery.after_sync`,
-`recovery.after_reap_cleanup`.
+`recovery.after_reap_cleanup`, `follow.after_read`.
 
-- [ ] **Tests first:** `journal_clock_never_goes_back` (set_wall backwards; now_wall does not decrease);
-  `journal_clock_runs_after_forward_jump_corrected` (last_reading = far future, wall corrected: now_wall advances by
-  exactly the TestClock monotonic advance); `kick_before_sleep_wakes`; `test_clock_advance_wakes_deadline`;
-  `failpoint_fires_after_n_hits`; `failpoint_env_parse`; `failpoint_disabled_is_noop` (`#[cfg(not(feature))]`).
-- [ ] Run, FAIL, implement, PASS. Commit `Clock and failure points`.
+- [ ] **Tests first:** `journal_clock_never_goes_back`; `journal_clock_runs_after_forward_jump_corrected`;
+  `kick_before_sleep_wakes`; `test_clock_advance_settles` (a thread sleeps in a loop counting wakes; after
+  `advance(d)` returns, the count is exactly one more and the thread is asleep again); `failpoint_fires_after_n_hits`;
+  `failpoint_hold_and_release`; `failpoint_env_parse`; `failpoint_disabled_is_noop` (`#[cfg(not(feature =
+  "fault-injection"))]`; runs in the default-feature gate check).
+- [ ] FAIL, implement, PASS. Commit `Clock and failure points`.
 
 ### Gate 1 teeth
 
@@ -388,20 +451,23 @@ Failure point names (used by later gates, fixed here): `writer.after_reap_write`
 | Rename durable without `sync_dir` | `rename_needs_dir_sync` |
 | CRC not seeded with salt | `wrong_salt_fails_crc` |
 | `JournalClock` returns `clock.wall` only | `journal_clock_never_goes_back` |
+| `TestClock::advance` returns before woken threads settle | `test_clock_advance_settles` |
 
-Long-run command: `DLOG_SEEDS=5000 cargo test -p durable-log --features fault-injection --test sim_storage`.
+Long-run: `DLOG_SEEDS=5000 cargo test -p durable-log --features fault-injection --test sim_storage`.
 
 ---
 
 ## Gate 2: Write path (new journal, single main log)
 
-Threads, admission, the sync and barrier, sticky failure, shutdown. Open handles only an empty or absent directory
-(an existing journal returns `UnsupportedFormat { detail: "recovery arrives in gate 3" }` until G3). Review
-question: can any append be acknowledged, certified or published out of order, and can any waiter hang?
+Threads, admission, sync and barrier, sticky failure, shutdown. `open` handles an absent or empty directory; an
+existing journal returns `UnsupportedFormat { detail: "recovery arrives in gate 3" }` until G3. Review question: can
+any append be acknowledged, certified or published out of order, and can any waiter hang?
 
 ### Unit A (parallel): preparer
 
-**Files:** `src/preparer.rs` (unit tests with `SimStorage`).
+**Files:** `src/preparer.rs` (unit tests with `SimStorage` and `TestClock`).
+
+**Consumes:** G1; `Env`.
 
 **Produces:**
 
@@ -410,33 +476,35 @@ pub(crate) struct Spare { pub id: u64, pub file: Arc<dyn StorageFile>, pub size:
 pub(crate) enum SpareError { DiskFull, Stopped }
 pub(crate) struct Preparer { /* Mutex<State> + Condvar, thread handle */ }
 impl Preparer {
-    pub fn start(env: &Env, dir: &Path, kind: SegmentKind, salt: u64, next_id: u64, size: u64,
-                 spares: usize, existing: Vec<Spare>,                // existing pristine spares found at open
+    pub fn start(env: &Env, dir: &Path, kind: SegmentKind, salt: u64, next_id: u64, size: u64, spares: usize,
                  on_failure: Arc<dyn Fn(FailCause) + Send + Sync>) -> Preparer;
-    pub fn take(&self) -> Result<Spare, SpareError>;                 // blocks until one is ready
+    pub fn take(&self) -> Result<Spare, SpareError>;     // blocks until a spare is ready, or DiskFull
+    pub fn try_take(&self) -> Option<Spare>;
+    pub fn wait_ready(&self, kick: &Kick) -> bool;       // returns when a spare is ready (true) or kicked (false)
     pub fn disk_full(&self) -> bool;
-    pub fn prepare_sized(&self, size: u64) -> Result<Spare, SpareError>;  // used by G5 for large reap bodies
-    pub fn stop(self);
+    pub fn discard(&self, spare: Spare);                 // remove the file (used by G5 for cancelled segments)
+    pub fn stop(&self);                                  // idempotent; join in Drop
 }
-pub(crate) struct Env { pub storage: Arc<dyn Storage>, pub clock: Arc<dyn Clock>, pub failpoints: Arc<FailPoints> }
 ```
 
 Steps per spare (spec 6.3): `CreateNew` `<id>.seg.tmp`; write the spare header, then zeros to `size` in 1 MiB
-chunks with `sync_data` every 8 MiB; `sync_data`; rename to `<id>.seg`; `sync_dir`; queue. `ENOSPC` (or
-`io::ErrorKind::StorageFull`) on any step: remove the temp file, set `disk_full`, retry with backoff (1 s doubling to
-30 s, via `Clock::sleep_until` so tests advance a `TestClock`); clear `disk_full` when a spare is queued. Any other
-error: call `on_failure`. Failure points `preparer.after_fill`, `preparer.after_sync`, `preparer.after_rename`.
+chunks with `sync_data` every 8 MiB; `sync_data`; rename to `<id>.seg`; `sync_dir`; queue. Failure points
+`preparer.after_fill`, `preparer.after_sync`, `preparer.after_rename`. `StorageFull` on any step: remove the temp
+file, set `disk_full`, retry with backoff (1 s doubling to 30 s via `Clock::sleep_until`); a blocked `take` returns
+`DiskFull` while the flag is set. `disk_full` clears when a spare of this preparer's kind is queued. Any other error:
+`on_failure`. The thread calls `clock.thread_done()` on exit.
 
-- [ ] **Tests first:** `keeps_spares_ready` (take returns ids n, n+1 with spare headers and zero bodies on disk after
-  `power_loss`); `spare_is_durable_before_take` (power loss right after `take` returns: the file, its name and its
-  zeros are on disk); `enospc_is_retried_not_fatal` (inject StorageFull on Create: `disk_full()` true, no failure
-  hook call, after `TestClock::advance` a spare arrives and `disk_full()` is false); `temp_removed_after_enospc`;
-  `other_errors_call_failure_hook`.
+- [ ] **Tests first:** `keeps_spares_ready` (`take` returns ids n, n+1; after `power_loss`, both files exist with spare
+  headers and zero bodies); `spare_is_durable_before_take`; `enospc_is_retried_not_fatal` (`fail_while` StorageFull
+  on Create: `disk_full()`, `take` returns `DiskFull`, no `on_failure`; `clear_faults`, `advance(1 s)`: a spare
+  arrives, `disk_full()` false); `temp_removed_after_enospc`; `other_errors_call_on_failure`.
 - [ ] FAIL, implement, PASS. Commit `Spare segment preparer`.
 
 ### Unit B (parallel): shared state and sync thread
 
-**Files:** `src/state.rs`, `src/sync.rs` (unit tests with `SimStorage` and hand-driven bookkeeping).
+**Files:** `src/state.rs`, `src/sync.rs` (unit tests driving `Book` by hand with `SimStorage`).
+
+**Consumes:** G1; `Env`.
 
 **Produces:**
 
@@ -444,59 +512,75 @@ error: call `on_failure`. Failure points `preparer.after_fill`, `preparer.after_
 pub(crate) enum Lifecycle { Open, Closing, Closed, Failed(Arc<FailCause>) }
 pub(crate) struct DurableState { pub durable: Option<Position>, pub failed: Option<Arc<FailCause>> }
 pub(crate) struct Visible { pub last: Option<Position>, pub segment_id: u64, pub end_offset: u64 }
+pub(crate) struct SegMeta { pub id: u64, pub generation: u64, pub first_seq: u64, pub size: u64 }
+pub(crate) struct Catalog { pub main: Vec<SegMeta> }
 pub(crate) struct DirtyFile { pub kind: SegmentKind, pub id: u64, pub file: Arc<dyn StorageFile>,
                               pub written: u64, pub synced: u64, pub active: bool }
-pub(crate) struct Book { pub files: Vec<DirtyFile>, pub visible_pos: Option<Position>,
-                         pub unsynced_bytes: u64, pub checkpoint_pending: bool }
+pub(crate) struct Book { pub files: Vec<DirtyFile>, pub visible_pos: Option<Position>, pub unsynced_bytes: u64 }
+pub(crate) struct FrameAt { pub segment_id: u64, pub end_offset: u64 }
+pub(crate) enum InternalReply { Written(FrameAt), NoRoom }
+pub(crate) enum InternalReq {
+    Checkpoint(CheckpointState, std::sync::mpsc::SyncSender<InternalReply>),
+    Reaped(Reaped, std::sync::mpsc::SyncSender<InternalReply>),
+}
+pub(crate) struct InternalSlots { pub checkpoint: Option<InternalReq>, pub reaped: Option<InternalReq> }
+pub(crate) enum WriterMsg { Append(Request), Wake, Stop }  // Wake: look at the internal slots
+pub(crate) struct Request { pub bytes: Vec<u8>, pub class: Class, pub observer: Option<Box<dyn FnOnce(Position)
+    + Send>>, pub reply: tokio::sync::oneshot::Sender<Result<Position>>, pub permit_bytes: u32,
+    pub dedicated: Option<Spare> }                       // dedicated: G5 large reap bodies
+pub(crate) struct WriterHandle { tx: std::sync::mpsc::Sender<WriterMsg>, slots: Arc<Mutex<InternalSlots>> }
+impl WriterHandle {
+    pub fn internal(&self, req: InternalReq) -> bool;    // false if a request of that kind is already pending
+    pub fn send(&self, msg: WriterMsg) -> bool;          // false if the writer is gone
+}
 pub(crate) struct Shared {
     pub lifecycle: Mutex<Lifecycle>,
     pub durable: tokio::sync::watch::Sender<DurableState>,
     pub visible: tokio::sync::watch::Sender<Visible>,
-    pub book: Mutex<Book>,          // held for microseconds, never across I/O
+    pub catalog: Mutex<Arc<Catalog>>,                    // replaced (not mutated) by the writer on rollover
+    pub book: Mutex<Book>,                               // held for microseconds, never across I/O
     pub sync_kick: Kick,
-    pub synced_offsets: tokio::sync::watch::Sender<u64>,   // bumps after every completed sync (internal waiters)
+    pub synced: tokio::sync::watch::Sender<Vec<(SegmentKind, u64, u64)>>,  // (kind, id, synced offset) per file
+    pub counters: Counters,                              // atomics: syncs, appends, spare_waits, skipped_checkpoints
 }
 impl Shared {
-    pub fn fail(&self, cause: FailCause);          // first call wins: Lifecycle::Failed, durable.failed set; later
-                                                   // calls ignored; never clears
-    pub fn check_open(&self) -> Result<()>;        // Closed / Failed errors
+    pub fn fail(&self, cause: FailCause);   // first call wins; sets Lifecycle::Failed and durable.failed; never clears
+    pub fn check_open(&self) -> Result<()>;
 }
-pub(crate) fn run_sync(shared: Arc<Shared>, env: Env, opts: SyncOpts, to_writer: WriterHandle);
+pub(crate) fn run_sync(shared: Arc<Shared>, env: Env, opts: SyncOpts, writer: WriterHandle);
 pub(crate) struct SyncOpts { pub interval: Duration, pub trigger_bytes: u64 }
 ```
 
-Algorithm (spec 6.4): fixed-rate ticks via `Clock::sleep_until(next, &shared.sync_kick)`, `next += interval` and
-skip missed ticks. On wake: lock `book`; if no file has `written > synced`, unlock and continue; else capture
-`(visible_pos, [(file, written)])`, unlock; `sync_data` each captured reap file, then each main file (failure points
-`sync.after_capture`, `sync.between_reap_and_main`); on any error `shared.fail(..)` and exit; lock `book`, set
-`synced = max(synced, captured written)`, drop inactive fully-synced files, recompute `unsynced_bytes`; if
-`visible_pos > durable`: send `WriterMsg::Checkpoint(state)` to the writer (only if `!checkpoint_pending`; set it),
-failure point `sync.before_publish`, then publish `durable`. Bump `synced_offsets`. Exit when lifecycle is `Closed`
-or `Failed` after a final pass.
+Algorithm (spec 6.4): fixed-rate ticks via `Clock::sleep_until(next, &shared.sync_kick)`, then `next += interval`
+skipping missed ticks. On wake: lock `book`; if no file has `written > synced`, unlock, continue; else capture
+`(visible_pos, [(file, written)])`, unlock. Failure point `sync.after_capture`. `sync_data` each captured reap file,
+then (`sync.between_reap_and_main`) each main file; on error `shared.fail(..)` and exit. Lock `book`: `synced =
+max(synced, captured)`, drop inactive fully synced files, recompute `unsynced_bytes`. Publish `synced`. If
+`visible_pos > durable`: build the `CheckpointState`, `writer.internal(Checkpoint(state, tx))`, `writer.send(Wake)`,
+block on `rx` (a reply of `NoRoom` counts a skipped checkpoint), failure point `sync.before_publish`, publish
+`durable`. On `Closed` or `Failed`, do one final pass and exit (calling `clock.thread_done()`).
 
-- [ ] **Tests first:** `publishes_only_captured_prefix` (a write recorded after capture is not covered by the
-  published position); `syncs_reap_before_main` (SimStorage op order); `failed_sync_is_sticky` (inject one SyncData
-  error; `durable.failed` set; a later dirty file never advances `durable`); `idle_does_not_sync` (no dirty file:
-  `op_count(SyncData)` unchanged after many `TestClock::advance`); `kick_syncs_without_tick`; `missed_ticks_skipped`
-  (advance 10 intervals at once: one sync, not ten).
+- [ ] **Tests first** (the writer side is a test stub thread that answers `InternalReq` with `Written`):
+  `publishes_only_captured_prefix`; `durable_unchanged_while_sync_held` (hold `sync.after_capture`: `durable` is
+  unchanged; release: it advances); `syncs_reap_before_main` (op order in `trace()`); `failed_sync_is_sticky`;
+  `idle_does_not_sync` (no dirty file: after `advance` x10, `op_count(SyncData)` unchanged; `advance` settles, so the
+  count is final); `kick_syncs_without_tick`; `missed_ticks_skipped` (advance 10 intervals at once: one sync);
+  `publish_waits_for_checkpoint_reply` (the stub holds its reply: `durable` unchanged until it answers).
 - [ ] FAIL, implement, PASS. Commit `Shared state and sync thread`.
 
-### Unit C (after A and B): writer, journal API, shutdown
+### Unit C (after A and B): writer, journal handle, open (new), shutdown
 
-**Files:** `src/writer.rs`, `src/journal.rs`; tests `tests/write_path.rs` (feature `fault-injection`),
-`tests/open_errors.rs`.
+**Files:** `src/writer.rs`, `src/journal.rs`, `src/open.rs`; tests `tests/write_path.rs`, `tests/open_errors.rs`.
 
-**Consumes:** units A, B; G1 everything.
-
-**Produces (public, spec 13; reads, follow and reap arrive later):**
+**Produces (public, spec 13; reads, follow and reap come later):**
 
 ```rust
 pub enum Class { Durable, Reapable }
-pub struct Journal { inner: Arc<Inner> }          // Clone + Send + Sync
+pub struct Journal { pub(crate) inner: Arc<Inner> }     // Clone + Send + Sync
 impl Journal {
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Journal>;
     #[cfg(feature = "fault-injection")] #[doc(hidden)]
-    pub fn open_with(dir: impl AsRef<Path>, options: Options, env: TestEnv) -> Result<Journal>;
+    pub fn open_with(dir: impl AsRef<Path>, options: Options, env: &TestEnv) -> Result<Journal>;
     pub async fn append(&self, record: Vec<u8>, class: Class) -> Result<Position>;
     pub async fn append_observed(&self, record: Vec<u8>, class: Class,
         observer: impl FnOnce(Position) + Send + 'static) -> Result<Position>;
@@ -506,196 +590,213 @@ impl Journal {
     pub fn info(&self) -> Info;
     pub async fn close(self) -> Result<()>;
 }
-pub struct Info { pub generation: Generation, pub fs_type: Option<String>, pub spare_waits: u64,
-                  pub syncs: u64, pub appends: u64 }
-#[cfg(feature = "fault-injection")]
-pub struct TestEnv { pub storage: Arc<SimStorage>, pub clock: Arc<TestClock>, pub failpoints: Arc<FailPoints> }
-pub(crate) enum WriterMsg { Append(Request), Checkpoint(CheckpointState), Reaped(u64), Stop }
-pub(crate) struct WriterHandle { tx: std::sync::mpsc::Sender<WriterMsg> }
+pub struct Info { pub generation: Generation, pub fs_type: Option<String>, pub spare_waits: u64, pub syncs: u64,
+                  pub appends: u64, pub skipped_checkpoints: u64 }
+pub(crate) struct Inner { /* Shared, WriterHandle, Preparer(s), Generations, options, env, thread joins, lock */ }
+pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Journal>;   // in open.rs
 ```
 
 Behavior:
-- Admission (spec 6.1): `tokio::sync::Semaphore` with `queue_bytes` permits; acquire `record.len() + 64` before
-  sending; the permit is released by the writer after the write. Refusals before acceptance: `TooLarge`, `Closed`,
-  `Failed`, `NoReapTtl` (reapable without TTL; in G2 every `Reapable` append is `NoReapTtl` unless a TTL is set, in
-  which case `UnsupportedFormat { detail: "reapable records arrive in gate 5" }`), `NoSpace` while
-  `preparer.disk_full()` and the writer has set its `full` flag.
-- Writer loop (spec 6.2): blocking `recv`, then `try_recv` until `max_batch_bytes`; per request: fit check (main
-  frame plus 128 reserved bytes), rollover through `Preparer::take` (write the batch so far first; `DiskFull` ->
-  `NoSpace` for this and every accepted request behind it, no seq consumed, set `full`); assign seq; run the observer
-  under `catch_unwind` (a panic refuses the append with `Error::ObserverPanicked`, a variant unit A defines), seq not
-  consumed on panic; encode. Then one `write_all_at` per file; on error
-  `shared.fail`, every request in the batch and queue gets `Failed`. After success: update `book` (written offsets,
-  `visible_pos`, `unsynced_bytes`; kick sync if `unsynced_bytes >= sync_trigger_bytes`), publish `visible`, failure
-  point `writer.before_reply`, reply.
-- Rollover: `take` a spare, write its activation header (failure point `writer.activate_header`), write an opening
-  `Checkpoint` frame with the latest certified state, mark the old file inactive in `book`.
-- `WriterMsg::Checkpoint(s)`: write a `Checkpoint` frame (may use the reserved tail), update `book`, clear
-  `checkpoint_pending`.
-- New journal open: `create_dir` the journal dir if absent (parent must exist), `try_lock(LOCK)` -> `Locked`,
-  `create_dir` `main/` and `reap/`, a random salt with no extra dependency (hash the clock's wall time and the
-  process id with a fresh `std::collections::hash_map::RandomState`; never 0), `Generations::create`,
-  append entry `{1, 1}`, `sync_dir` the journal dir, start the preparer, take spare 1, activate with generation 1,
-  write `GenerationStart`, sync it, start writer and sync threads.
-- `wait_durable`: subscribe to `durable`; return when `durable >= p` (same generation in G2), `Failed` on failure.
-- `close` (spec 12): `Closing`; writer drains; final sync; writer appends and syncs a final `Checkpoint`; stop
-  threads; release lock. `Drop` of the last handle: set `Closing`, send `Stop`, return without joining.
-- Every internal thread body runs inside `catch_unwind`; panic or early return -> `shared.fail`.
+- Admission (spec 6.1): `tokio::sync::Semaphore` with `queue_bytes` permits; `acquire_many(len + 64)`; the writer
+  releases them after the write. Refused before acceptance (no seq, no observer): `TooLarge`, `Closed`, `Failed`,
+  `NoReapTtl`, `NoSpace` while the main `full` flag is set. Until G5, a `Reapable` append with a TTL set returns
+  `UnsupportedFormat { detail: "reapable records arrive in gate 5" }`.
+- Writer loop (spec 6.2): serve the internal slots first (write the frame, reply `Written(FrameAt)` or `NoRoom`,
+  failure point `writer.after_internal_frame`, kick the sync); blocking `recv`, then `try_recv` up to
+  `max_batch_bytes`; per request: fit check (data frames leave `RESERVED_TAIL` free); rollover when it does not fit:
+  write out the batch so far, then wait for a spare with `try_take`/`wait_ready(kick)` in a loop that serves the
+  internal slots between waits (internal frames may use the reserved tail); `DiskFull` -> set the main `full` flag,
+  complete this request and every accepted request behind it with `NoSpace` (no seq, no observer). Assign seq; run
+  the observer under `catch_unwind` (panic -> `ObserverPanicked`, seq not consumed); encode. One `write_all_at` per
+  file; on error `shared.fail` and every request in the batch and queue gets `Failed`. After success: update `book`
+  (kick the sync when `unsynced_bytes >= sync_trigger_bytes`), publish `visible`, failure point
+  `writer.before_reply`, reply.
+- Rollover: activation header (failure point `writer.activate_header`), opening `Checkpoint` with the latest
+  certified state, old file marked inactive in `book`, new `Catalog` published.
+- New journal (`open.rs`): `Options::validate`; `create_dir` the journal dir if absent (parent must exist) else it
+  must be empty; `try_lock(LOCK)` -> `Locked`; `create_dir` `main/`, `reap/`; salt = `env.salt` or a random value
+  (hash the wall time and process id with a fresh `std::collections::hash_map::RandomState`; never 0);
+  `Generations::create`; append `{1, 1}`; `sync_dir` the journal dir; start the main preparer; take spare 1; activate
+  generation 1; write `GenerationStart`; `sync_data`; start writer and sync threads. All I/O errors carry the path.
+- `wait_durable`: subscribe to `durable`; Ok when `durable >= p` (same generation in G2); `Failed` on failure.
+- `close` (spec 12): set `Closing`; `send(Stop)`; the writer drains the queue and exits after serving the slots;
+  kick the sync and wait (on `synced`) until the files cover the last written offset; the sync thread's checkpoint
+  request is served by the writer before it exits (`Stop` is processed only after the slots are empty and the sync
+  thread has signalled "final pass done"); then the sync thread syncs the checkpoint and exits; join all threads
+  (each sends on a oneshot at exit; `close` awaits them); release `LOCK`. The first error is the result.
+- `Drop` of the last handle: set `Closing`, `send(Stop)`, return. Threads finish on their own; `ThreadTracker` sees
+  them exit.
+- Every thread body runs under `catch_unwind`; panic or early return -> `shared.fail`; then `thread_done()`.
 
-- [ ] **Tests first** (`tests/write_path.rs`, all with `TestEnv`):
-  - `append_is_visible_before_durable` (append returns; `durable()` is None until a barrier forces a sync).
-  - `positions_are_dense_and_ordered` (4 tasks x 200 appends; sorted positions are exactly `g1.1` ..= `g1.800`;
-    `GenerationStart` has no seq).
-  - `barrier_waits_for_sync` (hold sync with failure-free TestClock; `wait_durable` completes only after a kick;
-    `op_count(SyncData)` increased).
-  - `observer_runs_in_order_before_reply` and `observer_panic_refuses_without_consuming_seq`.
-  - `size_trigger_syncs_without_tick` (never advance the clock; append 11 MiB in 1 MiB records; `durable()` reaches
-    the last position under the hang guard).
-  - `sync_failure_fails_waiters_and_new_appends` (inject SyncData error; pending barrier gets `Failed`; next append
-    `Failed`; `durable()` never advances).
-  - `write_failure_fails_batch` (short write; all callers in the batch get `Failed`).
-  - `rollover_activates_spare_and_writes_opening_checkpoint` (segment_size 1 MiB; read files via `read_disk`).
-  - `disk_full_returns_nospace_and_recovers` (inject StorageFull for every Create; when the active segment fills,
-    appends get `NoSpace`; after clearing injection and advancing the clock, appends succeed; no seq gap).
-  - `close_drains_and_certifies` (after `close`, `read_disk` of the last segment ends with a `Checkpoint` naming the
-    last position).
-  - `drop_without_close_does_not_block` (drop inside a tokio task; the task completes; journal threads exit).
+- [ ] **Tests first** (`tests/write_path.rs`, `TestEnv::sim(seed)`; records come from `support::record(seed, i)`
+  once G3 adds it; until then a local helper):
+  - `append_is_visible_before_durable`.
+  - `positions_are_dense_and_ordered` (4 tasks x 200 appends: exactly `g1.1` ..= `g1.800`).
+  - `barrier_waits_for_sync` (hold `sync.after_capture`; `wait_durable` stays pending; release; it completes).
+  - `observer_runs_in_order_before_reply`; `observer_panic_refuses_without_consuming_seq`.
+  - `size_trigger_syncs_without_tick` (clock never advanced; 11 records of 1 MiB; `durable()` reaches at least the
+    position whose append crossed 10 MiB).
+  - `checkpoint_synced_without_tick` (one append and a barrier; clock never advanced; after the barrier, the
+    `Checkpoint` naming that position is on disk (`read_disk` + `testing::scan_main` on a snapshot), and after
+    `advance` x10 no further `SyncData` happens).
+  - `barrier_not_held_by_spare_fill` (segment 1 MiB; hold `preparer.after_fill`; fill the segment so the writer
+    waits for a spare; a barrier on an earlier record completes while the hold is in place).
+  - `full_segment_no_spare_skips_checkpoint` (`fail_while` StorageFull on Create; fill the segment and its reserved
+    tail with checkpoints by repeated barriers; a later barrier still completes; `info().skipped_checkpoints > 0`).
+  - `sync_failure_fails_waiters_and_new_appends`; `write_failure_fails_batch` (short write).
+  - `thread_panic_fails_journal` (failure point `Panic` in the sync thread: pending barrier gets `Failed`, appends
+    `Failed`).
+  - `rollover_activates_spare_and_writes_opening_checkpoint`.
+  - `disk_full_returns_nospace_and_recovers` (`fail_while` StorageFull on Create until the active segment fills:
+    `NoSpace`; `clear_faults`; `advance(1 s)`; appends succeed with the next seq).
+  - `close_drains_and_certifies` (after `close`, `scan_main` shows the last frame is a `Checkpoint` naming the last
+    position, and it is in `read_disk`).
+  - `drop_without_close_does_not_block` (drop in a tokio task, which completes; `threads.wait_all_exited()`).
   - `second_open_is_locked`.
-  - RF1 `zero_and_max_size_records` (zero-length and `max_record` append; `max_record + 1` is `TooLarge`; the next
-    append gets the next seq).
-  - RF2 `cancelled_appends_keep_order` (1,000 appends wrapped in `tokio::select!` against a random oneshot; the
-    accepted ones, read back via `read_disk` frame scan, are dense and in acceptance order).
-  - `tests/open_errors.rs` RF3: `open_on_a_file_is_io_error`, `open_with_missing_parent_is_io_error`,
-    `open_read_only_dir_is_io_error` (real storage, temp dir, `chmod 0555`; skipped when running as root); each
-    asserts `Error::Io { path, .. }` and no new files.
-- [ ] FAIL, implement, PASS. Commit `Writer, journal API and shutdown`.
+  - RF1 `zero_and_max_size_records`; RF2 `cancelled_appends_keep_order` (1,000 appends in `tokio::select!` against
+    seeded cancellation; the acknowledged ones are dense and in acknowledgement order in `scan_main`).
+  - `tests/open_errors.rs` (real storage, temp dirs) RF3: `open_on_a_file_is_io_error`,
+    `open_with_missing_parent_is_io_error`, `open_read_only_dir_is_io_error` (skipped when euid is 0, checked by
+    reading `/proc/self/status`); each asserts `Error::Io { path, .. }` and no new files.
+- [ ] FAIL, implement, PASS. Commit `Writer, journal handle and shutdown`.
 
 ### Gate 2 teeth
 
 | Seeded bug | Test that must fail |
 |---|---|
-| Publish `durable` before `sync_data` | `publishes_only_captured_prefix` |
+| Publish `durable` before `sync_data` | `durable_unchanged_while_sync_held` |
 | Sync main files before reap files | `syncs_reap_before_main` |
 | Clear `Failed` after a later good sync | `failed_sync_is_sticky` |
 | Reply before `write_all_at` returns | `write_failure_fails_batch` |
 | Preparer skips `sync_dir` after rename | `spare_is_durable_before_take` |
 | Observer panic consumes the seq | `observer_panic_refuses_without_consuming_seq` |
+| Writer does not kick the sync after an internal frame | `checkpoint_synced_without_tick` |
+| Writer ignores the internal slots while waiting for a spare | `barrier_not_held_by_spare_fill` |
+| Seq reused after a refused append | `positions_are_dense_and_ordered` (with one refused append in the mix) |
 
-Long-run command: `for i in $(seq 1 50); do cargo test -q -p durable-log --features fault-injection --test
-write_path || break; done` (50 clean runs; any failure is root-caused, not retried).
+Long-run: `for i in $(seq 1 50); do cargo test -q -p durable-log --features fault-injection --test write_path ||
+break; done`.
 
 ---
 
 ## Gate 3: Recovery, inspection and the crash harness (parallel with Gate 4)
 
-Reopen an existing journal (spec 8, steps 1-7 and 9; reap rules in step 5 and 8 arrive in G5), earlier-generation
-positions for barriers, the inspector, and the witness-driven crash tests. Review question: is there any kill,
-power-loss or failed-sync sequence that loses a certified record, accepts corruption at or below the certified
-position, or refuses a journal that should open?
+Reopen an existing journal (spec 8 steps 1-7 and 9; reap parts of steps 5, 7 and 8 come in G5), earlier-generation
+barriers, the inspector, and the witness-driven crash tests. Review question: is there a kill, power-loss or
+failed-sync sequence that loses a certified record, accepts corruption at or below the certified position, or
+refuses a journal that should open?
 
 ### Unit A (parallel): recovery and inspection
 
-**Files:** `src/recovery.rs`, `src/inspect.rs`, `examples/inspect.rs`, `src/journal.rs` (open path); tests
-`tests/recovery.rs`.
+**Files:** `src/recovery.rs`, `src/inspect.rs`, `src/open.rs`, `examples/inspect.rs`; tests `tests/recovery.rs`.
 
 **Produces:**
 
 ```rust
 pub(crate) enum Mode { Repair, Inspect }
-pub(crate) struct SegMeta { pub id: u64, pub generation: u64, pub first_seq: u64, pub size: u64 }
 pub(crate) struct Recovered {
-    pub salt: u64, pub generations: Generations, pub catalog: Vec<SegMeta>,      // activated main segments
-    pub certified: CheckpointState, pub last: Option<Position>, pub end: (u64, u64), // (segment id, offset) of E
-    pub spares: Vec<u64>, pub next_main_id: u64, pub problems: Vec<String>,        // problems: Inspect only
+    pub salt: u64, pub generations: Generations, pub catalog: Catalog,
+    pub certified: CheckpointState, pub last: Option<Position>, pub end: FrameAt,    // E
+    pub next_main_id: u64, pub reap_refs: Vec<ReapRef>,                              // accepted above certified
+    pub problems: Vec<String>,                                                        // Inspect only
 }
-pub(crate) fn recover(env: &Env, dir: &Path, opts: &Options, mode: Mode) -> Result<Recovered>;
+pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered>;
 pub fn inspect(dir: impl AsRef<Path>) -> Result<InspectReport>;
+#[cfg(feature = "fault-injection")] #[doc(hidden)]
+pub fn inspect_with(dir: impl AsRef<Path>, env: &TestEnv) -> Result<InspectReport>;
 pub struct InspectReport { pub segments: Vec<SegmentReport>, pub generations: Vec<(Generation, u64)>,
     pub certified: Option<Position>, pub last: Option<Position>, pub problems: Vec<String> }
 pub struct SegmentReport { pub path: PathBuf, pub kind: &'static str, pub id: u64, pub state: &'static str,
     pub frames: u64, pub first: Option<Position>, pub last: Option<Position> }
 ```
 
-Implement spec 8 steps 1-7 and 9 exactly, in that order, with the failure points `recovery.after_validate`,
-`recovery.after_repair`, `recovery.after_sync`. Notes that pin choices:
-- Walk start: the segment named by the highest valid certified state among the last activated segment's opening
-  `Checkpoint` and its predecessors (step 3).
-- Prefix rule (step 4): generation equal to the current, seq = previous + 1 for `Record`/`ReapRef`, a
-  `GenerationStart` must carry a strictly higher generation and `first_seq = previous seq + 1`.
-- Corruption scan above E (step 5): every 8-byte offset of E's segment after E and of every later non-pristine
-  segment; a frame head with valid magic and kind `Checkpoint`, a payload that passes `check_frame`, and a certified
-  position above E's position -> `Corrupt`.
-- Repair (step 6): zero non-zero 64 KiB chunks after E in E's segment, `sync_data`; remove later non-pristine
-  segments from the highest id down; `sync_dir(main/)`.
-- Recovery sync (step 7): rewrite the accepted bytes from the certified offset to E (read them, `write_all_at` the
-  same bytes), and the activated headers in that range, then `sync_data` each, then `sync_dir` both directories.
-- Generation start (step 9 and 5.5): new generation = max(table, highest seen) + 1; append table entry; write
-  `GenerationStart` with `prev_*` and the certified state; sync; then start threads. Existing pristine spares are
-  passed to the preparer.
-- `wait_durable` for an earlier generation uses `Generations::classify`: `Survived` -> Ok at once,
-  `Lost` -> `PositionLost`, `Unknown` -> `UnknownPosition`.
-- `Mode::Inspect`: no lock, read-only opens, collect problems instead of returning at the first, no repair, no sync.
-- `examples/inspect.rs`: `inspect <dir>` prints the report, one line per segment and problem; never payload bytes.
+Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recovery.after_validate`,
+`recovery.after_repair`, `recovery.after_sync`. Choices pinned here:
+- Step 2: `Generations::load` then `rewrite`; every header salt must match.
+- Step 3: read every header; nothing changes before step 6.
+- Step 4: frame lengths bounded by the bytes left in the segment; seq-less kinds skip the seq rule.
+- Step 5 corruption scan: every 8-byte offset after E in E's segment and in every later segment, whatever its
+  header; a head with valid magic and kind `Checkpoint`, a passing `check_frame`, and a certified position above E's
+  position -> `Corrupt`.
+- Step 6: zero the non-zero 64 KiB chunks after E in E's segment, `sync_data`; remove every later main segment
+  (spares included) from the highest id down; `sync_dir(main/)`.
+- Step 7: rewrite (read, then `write_all_at` the same bytes) every accepted range above the certified offset and the
+  headers in that range; `sync_data` each file; `sync_dir` both directories.
+- Step 9 (5.5): generation = max(table, highest seen) + 1; `append` the entry; write `GenerationStart`; `sync_data`;
+  start threads; the writer's catalog starts as `Recovered.catalog` (the join G4 relies on).
+- `wait_durable` for an earlier generation: `classify` -> Ok, `PositionLost` or `UnknownPosition`.
+- `Mode::Inspect`: no lock, read-only, every problem collected, no writes.
+- `examples/inspect.rs`: `inspect <dir>` prints one line per segment and problem, never payload bytes.
 
-- [ ] **Tests first** (`tests/recovery.rs`, `TestEnv`):
-  - `clean_close_reopen_continues` (close, reopen: generation 2, first new record `g2.{n+1}`, all old positions
-    `Survived`).
-  - `kill_reopen_keeps_visible_records` (kill after appends without sync; reopen; the records are there, because the
-    cache survived).
-  - `kill_then_power_loss_keeps_barrier_records` (spec finding 1: kill with dirty tail; reopen; append + barrier;
-    `power_loss(seed)`; reopen: everything confirmed before the power loss is present) over 500 seeds.
-  - `failed_sync_then_restart_does_not_certify_lost_pages` (spec 7: inject SyncData error; journal fails; drop;
-    reopen; barrier on a new record; power loss; reopen: no certified record is missing) over 500 seeds.
-  - `torn_tail_is_zeroed_and_rollover_stays_healthy` (builder-check case: power loss tears the tail; reopen; append
-    until rollover; reopen again: opens without `Corrupt`; the sealed segment's bytes after its last frame are zero).
-  - `corruption_below_certified_is_corrupt` (flip a bit inside a certified frame; reopen -> `Corrupt` naming the
-    segment and offset); `corruption_above_certified_is_torn_tail` (flip a bit in an uncertified frame -> opens,
-    prefix ends there).
-  - `later_checkpoint_above_e_is_corrupt` (zero a certified frame's bytes on disk; reopen -> `Corrupt`).
-  - `damaged_trailing_header_with_frames_is_corrupt`; `spare_between_activated_above_certified_ends_prefix`.
-  - `crash_during_recovery_then_recover` (failure points `recovery.after_validate`, `after_repair`, `after_sync`
-    with `Abort` replaced by `Error` in-process: reopen fails; reopen again succeeds with the same records).
-  - `generation_never_reused` (crash between table append and `GenerationStart`; next open uses a higher number).
-  - `barrier_on_earlier_generation` (survived -> Ok, lost -> `PositionLost`, unknown -> `UnknownPosition`).
-  - RF4 `reopen_with_new_segment_size` (old segments keep size, new spares use the new one).
-  - `inspect_never_writes` (SimStorage `op_count` of Write, Create, Rename, Remove, SyncData, SyncDir are unchanged).
+- [ ] **Tests first** (`tests/recovery.rs`, `TestEnv::sim(seed)`; reopen after `kill()` or `close().await`, never
+  after a bare drop):
+  - `clean_close_reopen_continues` (generation 2; first new record `g2.{n+1}`; old positions `Survived`).
+  - `kill_reopen_keeps_visible_records`.
+  - `kill_then_power_loss_keeps_barrier_records` (500 seeds: kill with a dirty tail; reopen; append + barrier;
+    `power_loss(seed)`; reopen; everything confirmed is present).
+  - `failed_sync_then_restart_does_not_certify_lost_pages` (500 seeds: inject a SyncData failure; `close().await`
+    returns the cause; reopen; barrier on a new record; power loss; reopen; nothing certified is missing).
+  - `torn_tail_is_zeroed_and_rollover_stays_healthy` (power loss tears the tail; reopen; append to rollover; reopen
+    again: opens; the sealed segment is zero after its last frame).
+  - `stale_spare_is_unlinked_at_open` (activate segment k, write a frame far into it, power loss that keeps that
+    sector but not the header; reopen: segment k no longer exists before the new generation writes; append to
+    rollover; reopen again: opens).
+  - `corruption_below_certified_is_corrupt`; `corruption_above_certified_is_torn_tail`.
+  - `later_checkpoint_above_e_is_corrupt` (zero, on disk, a certified record frame that lies before the
+    `Checkpoint` certifying it, in an earlier segment: reopen -> `Corrupt`).
+  - `damaged_trailing_header_with_frames_is_corrupt`; `spare_between_activated_above_certified_ends_prefix`;
+    `missing_middle_segment_below_certified_is_corrupt`.
+  - `damaged_opening_checkpoint_steps_back`.
+  - `unknown_frame_kind_is_unsupported_format`; `foreign_salt_header_is_corrupt`.
+  - `activated_segments_without_generations_is_corrupt`.
+  - `generations_failed_sync_then_reopen` (inject a SyncData failure on `generations` during open; reopen;
+    power loss; reopen: table intact).
+  - `crash_during_recovery_then_recover` (each recovery failure point with `Error`: reopen fails; reopen again
+    succeeds with the same records).
+  - `generation_never_reused` (crash after the table entry, before `GenerationStart`; next open is higher).
+  - `barrier_on_earlier_generation`.
+  - `reopen_reads_bounded` (100 sealed 1 MiB segments; reopen issues at most `100 + 64` `Read` ops).
+  - `open_on_full_disk_is_nospace` (`fail_while` StorageFull on Write and Create, active segment full -> `NoSpace`;
+    `inspect_with` still works).
+  - RF4 `reopen_with_new_segment_size`.
+  - `inspect_never_writes` (`op_count` of Write, Create, Rename, Remove, SyncData, SyncDir unchanged).
 - [ ] FAIL, implement, PASS. Commit `Recovery and inspection`.
 
 ### Unit B (parallel): witness and crash drivers
 
-**Files:** `tests/support/mod.rs`, `tests/crash_sim.rs`, `tests/crash_process.rs`, `tests/bin/crash_child.rs`
-(a `[[test]]` target with `harness = false` that runs a writer loop; declared in `Cargo.toml`).
+**Files:** `tests/support/mod.rs`, `tests/crash_sim.rs`, `tests/crash_process.rs`.
 
 **Produces:**
 
 ```rust
-pub struct Witness { /* acked: Vec<(Position, Vec<u8>)>, barriers: Vec<Position>, inflight: Vec<Vec<u8>> */ }
+pub fn record(seed: u64, i: u64) -> Vec<u8>;       // deterministic bytes, length 0..=4 KiB, every 50th 200 KiB
+pub struct Witness { /* acked, barriers, inflight */ }
 impl Witness {
-    pub fn acked(&mut self, p: Position, bytes: Vec<u8>);
+    pub fn acked(&mut self, p: Position, i: u64);   // record index i
     pub fn barrier(&mut self, p: Position);
-    pub fn inflight(&mut self, bytes: Vec<u8>);          // append failed or was cancelled after acceptance
-    pub fn check(&self, after: &[(Position, Vec<u8>)], durable_before: Option<Position>, new_generation: Generation)
-        -> Result<(), String>;                            // the invariants listed below
+    pub fn inflight(&mut self, i: u64);             // failed or cancelled after acceptance
+    pub fn check(&self, seed: u64, after: &[ScannedFrame], durable_before: Option<Position>,
+                 new_generation: Generation) -> Result<(), String>;
 }
-pub fn scan_records(storage: &SimStorage, dir: &Path) -> Vec<(Position, Vec<u8>)>;  // via inspect + read_disk,
-                                                                                     // until G4's read exists
 ```
 
-Invariants checked (spec 16): every barrier-confirmed and every position `<= durable_before` is present and
-byte-identical; survivors are a prefix of the acked order (gaps only for reaped records, from G5); an in-flight
-record is present or absent, nothing else appears; the new generation is higher; no acked position names different
-bytes after the crash.
+Invariants (spec 16): every barrier-confirmed position and every position `<= durable_before` is present and
+byte-identical to `record(seed, i)`; survivors are a prefix of the acked order (gaps only for reaped records, G5);
+in-flight records are present or absent, nothing else appears; the new generation is higher; no acked position
+names different bytes.
 
-- `tests/crash_sim.rs`: `power_loss_witness` (seeded loop, `DLOG_SEEDS` env, default 300: random appends, barriers,
-  rollovers with 1 MiB segments, then `power_loss(seed)` or `kill()` then `power_loss`, reopen, `check`);
-  `failpoint_witness` (for each failure point name from G1 unit D that exists by now: fire it once at a seeded hit
-  count, reopen, `check`).
-- `tests/crash_process.rs`: `sigkill_child_witness` (spawn `crash_child` with a temp dir and a seed; it appends and
-  prints `ACK <position> <len> <crc>` / `BARRIER <position>` lines; the parent reads N lines, sends SIGKILL to the
-  child's exact PID via `Child::kill`, reopens with real storage, checks the witness; 50 iterations);
-  `abort_at_failpoint_witness` (child started with `DLOG_FAILPOINT=sync.before_publish:abort:K`).
-- [ ] Write the drivers against the G2 API plus unit A's signatures; run: they compile and FAIL until unit A lands.
-- [ ] After unit A merges into the gate branch: PASS. Commit `Witness and crash tests`.
+- `tests/crash_sim.rs`: `power_loss_witness` (`DLOG_SEEDS`, default 300: seeded appends, barriers, rollovers with
+  1 MiB segments; `crash_at_op(n, Kill | PowerLoss(seed))` with `n` drawn from the seed; reopen; `check`; on failure
+  print the seed and `trace()`); `kill_then_power_loss_witness`; `failpoint_witness` (each failure point in G1
+  unit D that exists by now, fired once at a seeded hit).
+- `tests/crash_process.rs`: the test binary re-executes itself (`std::env::current_exe()`, args
+  `["crash_child_entry", "--exact", "--nocapture"]`, env `DLOG_CRASH_ROLE=child`, `DLOG_CRASH_DIR`,
+  `DLOG_CRASH_SEED`); `crash_child_entry` returns at once unless the role is set, else appends `record(seed, i)` in
+  a loop with a barrier every 50th, printing `ACK <position> <i>` and `BARRIER <position>`. `sigkill_child_witness`
+  reads K lines (K from the seed), kills the child by its exact `Child` handle, reopens with real storage, checks;
+  50 iterations. `abort_at_failpoint_witness` sets `DLOG_FAILPOINT=sync.before_publish:abort:K` for the child.
+- [ ] Write against the G2 API and unit A's signatures; FAIL until unit A lands; then PASS. Commit
+  `Witness and crash tests`.
 
 ### Gate 3 teeth
 
@@ -704,14 +805,16 @@ bytes after the crash.
 | Skip the rewrite before the recovery sync | `failed_sync_then_restart_does_not_certify_lost_pages` |
 | Skip the recovery sync | `kill_then_power_loss_keeps_barrier_records` |
 | Skip zeroing the torn tail | `torn_tail_is_zeroed_and_rollover_stays_healthy` |
+| Keep trailing spares at open | `stale_spare_is_unlinked_at_open` |
 | Strict rules above the certified position | `spare_between_activated_above_certified_ends_prefix` |
-| Treat zeros at or below certified as end of data | `later_checkpoint_above_e_is_corrupt` |
+| Skip the scan above E | `later_checkpoint_above_e_is_corrupt` |
 | Step over a damaged trailing header | `damaged_trailing_header_with_frames_is_corrupt` |
 | Reuse the table's generation | `generation_never_reused` |
+| Skip the generations rewrite at open | `generations_failed_sync_then_reopen` |
 | Write the `Checkpoint` before its sync (in `sync.rs`) | `power_loss_witness` |
 
-Long-run command: `DLOG_SEEDS=20000 cargo test --release -p durable-log --features fault-injection --test crash_sim`
-and `cargo test --release -p durable-log --features fault-injection --test crash_process`.
+Long-run: `DLOG_SEEDS=20000 cargo test --release -p durable-log --features fault-injection --test crash_sim` and
+`cargo test --release -p durable-log --features fault-injection --test crash_process`.
 
 ---
 
@@ -722,7 +825,9 @@ handles?
 
 ### Unit A: reads, handle cache, index
 
-**Files:** `src/read.rs`, `src/journal.rs` (wire `read`, `latest`); tests `tests/read.rs`.
+**Files:** `src/read.rs` (its own `impl Journal` block); tests `tests/read.rs`.
+
+**Consumes:** G2 `Shared.visible`, `Shared.catalog`, `SegMeta`, `Catalog`.
 
 **Produces:**
 
@@ -735,28 +840,24 @@ impl Journal {
     pub fn read(&self, start: Start, limits: Limits) -> Result<Batch>;
     pub fn latest(&self) -> Result<Option<Record>>;
 }
-pub(crate) struct Catalog { pub main: Vec<SegMeta> }                      // published by the writer on rollover
-pub(crate) struct Snapshot { pub visible: Visible, pub catalog: Arc<Catalog> }
+pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Result<Batch>;  // used by follow.rs
 pub(crate) struct HandleCache { /* LRU of Arc<dyn StorageFile>, cap = open_files */ }
-pub(crate) struct SparseIndex { /* per segment: Vec<(seq, offset)> every 64 KiB, LRU of index_cache_segments */ }
+pub(crate) struct SparseIndex { /* per segment Vec<(seq, offset)> every 64 KiB; LRU of index_cache_segments */ }
 ```
 
-Rules (spec 10): load `visible` then the catalog; never parse past `visible.end_offset` in the active segment; a
-sealed segment must end in zeros and the next segment's `first_seq` must continue (else `Corrupt`); a batch always
-returns at least one record when any is visible past `start` (even if it alone exceeds `max_bytes`); `next` is
-`After(last returned or skipped position)`; positions of an earlier generation are resolved with
-`Generations::classify` once G3 is merged (until then: same-generation only, `UnknownPosition` otherwise);
-`durable` is `position <= durable()`. Reads are blocking (`pread`); document `spawn_blocking` for tokio callers.
+Rules (spec 10): load `visible`, then the catalog; never parse past `visible.end_offset` in the active segment; a
+sealed segment ends in zeros and the next segment's `first_seq` continues, else `Corrupt`; a batch returns at least
+one record when any is visible past `start`, even if it alone exceeds `max_bytes`; `next` is `After(last returned
+or skipped)`; a position in another generation than the catalog knows returns `UnknownPosition` (G5 unit 0 wires
+`classify` after recovery exists); `durable` is `position <= durable()`. Blocking reads; document `spawn_blocking`.
 
-- [ ] **Tests first:** `read_from_beginning_in_order`; `read_at_and_after`; `limits_respected_with_progress`
-  (max_bytes smaller than one record still returns that record); `never_reads_past_visible` (a writer blocked at
-  `writer.before_reply` has written bytes the reader must not return); `sealed_segment_continuity_checked` (flip the
-  next segment's `first_seq` -> `Corrupt`); `handle_cache_is_bounded` (`open_files = 4`, 20 segments, read all:
-  SimStorage open-handle count never exceeds 4 + 4 + 2); `latest_returns_last_visible`; `durable_flag`;
-  `corrupt_frame_in_old_segment_is_corrupt_on_read` (flip a bit in a certified frame of a sealed segment that
-  recovery never scans: `read` returns `Corrupt`, never a short or empty batch; spec 8, last paragraph);
-  `index_bounds_lookup_reads` (after the first `read(At(p))` builds a segment's index, a second lookup in the same
-  segment issues at most 2 `Read` ops in SimStorage); RF1 `zero_and_max_size_read_back`.
+- [ ] **Tests first:** `read_from_beginning_in_order`; `read_at_and_after`; `limits_respected_with_progress`;
+  `never_reads_past_visible` (hold `writer.before_reply` after the write: the record is on disk but not visible; the
+  reader does not return it; release; it does); `sealed_segment_continuity_checked`;
+  `corrupt_frame_in_old_segment_is_corrupt_on_read`; `handle_cache_is_bounded` (`open_files = 4`, 20 segments, read
+  all: `open_handles()` never exceeds 4 + 4 + 2); `index_bounds_lookup_reads` (second lookup in a segment: at most 2
+  `Read` ops); `latest_returns_last_visible`; `durable_flag`; `reads_after_failed` (inject a SyncData failure:
+  `read` still returns visible records, `durable` false for the unsynced ones); RF1 `zero_and_max_size_read_back`.
 - [ ] FAIL, implement, PASS. Commit `Reads, handle cache and sparse index`.
 
 ### Unit B (after A): followers
@@ -769,150 +870,190 @@ returns at least one record when any is visible past `start` (even if it alone e
 pub struct Follower { /* Weak<Inner>, watch::Receiver<Visible>, cursor: Start */ }
 impl Journal { pub fn follow(&self, start: Start) -> Follower; }
 impl Follower {
-    #[cfg(feature = "tokio-rt")] pub async fn next_batch(&mut self) -> Result<Option<Batch>>; // None: closed
-    pub async fn changed(&mut self) -> Result<bool>;    // false: journal closed; no I/O
+    #[cfg(feature = "tokio-rt")] pub async fn next_batch(&mut self) -> Result<Option<Batch>>;  // None: closed
+    pub async fn changed(&mut self) -> Result<bool>;    // false: closed; no I/O
     pub fn read_batch(&mut self, limits: Limits) -> Result<Batch>;   // blocking
 }
 ```
 
-`next_batch` waits on the visible watch when caught up, then reads under `tokio::task::spawn_blocking` (spec 10).
-Holds a `Weak` reference (spec 12); returns `Ok(None)` after close or when the journal is dropped.
+`next_batch`: mark the watch seen, read under `tokio::task::spawn_blocking` (failure point `follow.after_read` after
+the read), return if non-empty, else await `changed()` and repeat. Holds a `Weak` (spec 12); `Ok(None)` after close
+or drop.
 
-- [ ] **Tests first:** `follower_sees_every_record_once` (writer 5,000 appends, follower collects; equal and in
-  order); `slow_follower_catches_up` (follower sleeps on a held oneshot while 1,000 appends land; then gets them
-  all); `follower_ends_on_close`; `follower_does_not_keep_journal_alive` (drop the last `Journal`; threads exit;
-  `next_batch` returns `None`); `follower_does_not_block_close`.
+- [ ] **Tests first:** `follower_sees_every_record_once` (5,000 appends; collected equals appended, in order);
+  `wakeup_between_read_and_wait_is_not_lost` (follower caught up; hold `follow.after_read` on an empty read; append;
+  release; `next_batch` returns the new record); `slow_follower_catches_up`; `follower_ends_on_close`;
+  `follower_does_not_keep_journal_alive`; `follower_does_not_block_close`.
 - [ ] FAIL, implement, PASS. Commit `Followers`.
 
 ### Gate 4 teeth
 
 | Seeded bug | Test that must fail |
 |---|---|
-| Read up to the segment end instead of `visible.end_offset` | `never_reads_past_visible` |
+| Read to the segment end instead of `visible.end_offset` | `never_reads_past_visible` |
 | Skip the sealed-segment continuity check | `sealed_segment_continuity_checked` |
-| Follower subscribes after reading (race window) | `follower_sees_every_record_once` (run 200 times) |
+| Follower marks the watch seen after reading | `wakeup_between_read_and_wait_is_not_lost` |
 | Handle cache never evicts | `handle_cache_is_bounded` |
 
-Long-run command: `for i in $(seq 1 200); do cargo test -q -p durable-log --features fault-injection --test follow
-|| break; done`.
-
-When both G3 and G4 are merged: replace `scan_records` in `tests/support` with `Journal::read` and re-run the G3
-long-run command once (recorded in the G5 pull request).
+Long-run: `for i in $(seq 1 200); do cargo test -q -p durable-log --features fault-injection --test follow ||
+break; done`.
 
 ---
 
-## Gate 5: Reapable records
+## Gate 5: Join and reapable records
 
-Cross-cutting: writer, preparer, reaper, recovery and reads (spec 5.3, 8 steps 5 and 8, 9, 10). Review question: can
-a secret outlive its bound on disk, an expired record become readable again, or reaping lose a non-expired record?
+Review question: do recovery and readers agree after reopen, and can a secret outlive its bound on disk, an expired
+record become readable again, or reaping lose a non-expired record?
+
+### Unit 0 (first): join G3 and G4
+
+**Files:** `src/read.rs`, `tests/support/mod.rs`, `tests/join.rs`.
+
+- [ ] Wire `Generations::classify` into `read` and `latest` for earlier generations; the witness reads back through
+  `Journal::read` in addition to `scan_main`.
+- [ ] **Tests:** `read_across_generations_after_reopen` (three generations, one with a lost tail: reading from
+  `Beginning` returns every surviving record in order; `At(lost)` -> `PositionLost`); `follower_across_reopen`
+  (a follower on the old journal ends; a new one from its last cursor continues in the new generation).
+- [ ] Re-run the G3 long-run command with read-back. Commit `Join recovery and readers`.
 
 ### Unit A: write side and reaper
 
-**Files:** `src/reap.rs`, `src/writer.rs`, `src/preparer.rs` (reap preparer instance), `src/journal.rs`; tests
-`tests/reap.rs`.
+**Files:** `src/reap.rs`, `src/writer.rs`, `src/preparer.rs`, `src/state.rs`, `src/journal.rs`, `src/read.rs`
+(expiry filter); tests `tests/reap.rs`.
 
-Behavior (spec 9): second `Preparer` for `reap/` with `reap_segment_size`; lazy activation; per reapable append the
-body frame goes to the active reap segment only if it fits and `expiry <= expires_at`, else retire and activate the
-next; `expiry = journal_clock.now_wall() + ttl` at append; bodies larger than a standard segment get
-`Preparer::prepare_sized` during admission (before acceptance); `ReapRef` in main; the sync order from G2 already
-syncs reap before main. Reaper thread (`run_reaper(shared, env, opts, writer)`): every `reap_interval` and once at
-open, retire an active reap segment whose roll period passed; find the highest id `N` with all ids `<= N` expired
-(`expires_at <= now_wall`, not active); send `WriterMsg::Reaped(N)`; wait on `synced_offsets` until the frame's
-offset is synced (failure point `reaper.after_marker`); remove those files; `sync_dir(reap/)` (failure point
-`reaper.before_dir_sync`). `Checkpoint` and `GenerationStart` carry `reaped_through`, `next_reap_id` and the journal
-clock reading. A `Failed` journal stops reaping.
+Behavior (spec 9, 6.1):
+- A second `Preparer` for `reap/` (size `reap_segment_size`); lazy activation; `expiry = journal_clock.now_wall() +
+  ttl`; a body goes to the active reap segment only if it fits and `expiry <= expires_at`, else retire and activate
+  the next; `ReapRef` in main; reap `full` flag separate from main.
+- Large bodies (`frame_len(len) > reap_segment_size - HEADER_LEN`): `append` sends a request to the reap preparer
+  (`Preparer::request_sized(size) -> tokio::sync::oneshot::Receiver<Result<Spare, SpareError>>`, served by the
+  preparer thread with a reap id from the shared counter) and awaits it before admission; `DiskFull` -> `NoSpace`;
+  close or failure drops the sender (-> `Closed`/`Failed`); if the append future is dropped, a guard returns the
+  spare with `Preparer::discard`. The `Request.dedicated` spare is activated, filled with the one body, retired.
+- Reaper (`run_reaper(shared, env, opts, writer)`): at open and every `reap_interval`: retire an active segment whose
+  roll period passed; find the highest id N such that every id `<= N` is expired or never activated (spare,
+  discarded, or absent); if N covers the current reap spare, the writer drops it; `writer.internal(Reaped(..))`,
+  `send(Wake)`, wait for the reply; `NoRoom` -> next pass; wait on `synced` until that offset is synced (failure
+  point `reaper.after_marker`); remove the files; `sync_dir(reap/)` (failure point `reaper.before_dir_sync`). When
+  `journal_clock.behind()` and an unreaped reap segment exists, request a `Checkpoint` (fresh clock reading) each
+  pass. A `Failed` journal stops reaping.
+- `Checkpoint`, `GenerationStart` and `Reaped` carry `reaped_through`, `next_reap_id` and the clock reading.
+- Reads skip a `ReapRef` whose expiry `<= now_wall` or whose segment id `<= reaped_through`.
 
-- [ ] **Tests first:** `reapable_round_trip_until_expiry`; `body_synced_before_ref` (power loss over 300 seeds: a
-  surviving `ReapRef` always has its body); `expired_hidden_within_ttl` (advance the TestClock past expiry: reads
-  skip it, gap kept, progress continues); `segment_unlinked_after_bound` (advance `ttl + roll + interval`: the reap
-  file is gone and `Reaped` is on disk before the unlink); `idle_reaped_frame_is_synced` (no other appends after the
-  reapable one; advance time; the `Reaped` frame reaches disk and the unlink happens); `expires_at_enforced_on_append`
-  (append just after the roll period without a reaper pass: goes to a new segment); `large_body_gets_dedicated_segment`
-  (2 MiB body; a concurrent small append completes before the large one's preparation finishes, using a held
-  failure point on `preparer.after_fill`); `clock_back_never_resurrects`; `clock_forward_jump_corrected_keeps_expiring`;
-  `failed_journal_stops_reaping_and_reopen_reaps`; RF4 `reopen_with_new_ttl_keeps_old_expires_at`;
-  `secret_bytes_gone_from_all_files_after_reap` (requirement 31: append a reapable record holding a unique marker;
-  before the bound, the marker is found in exactly one file's bytes; after the bound, `read_disk` of every file in
-  the directory, main segments included, does not contain it).
+- [ ] **Tests first:** `reapable_round_trip_until_expiry`; `body_synced_before_ref` (300 seeds of power loss: a
+  surviving `ReapRef` always has its body); `expired_hidden_within_ttl`; `segment_unlinked_after_bound`;
+  `idle_reaped_frame_is_synced`; `expires_at_enforced_on_append`; `large_body_gets_dedicated_segment` (hold
+  `preparer.after_fill` for the dedicated fill; a concurrent small append completes; release); 
+  `large_append_on_full_disk_is_nospace`; `cancelled_large_append_does_not_block_reaping` (cancel after the
+  dedicated request; later segments are still reaped within the bound); `idle_spare_does_not_block_reaping`;
+  `clock_back_never_resurrects`; `clock_back_then_idle_then_kill_never_resurrects` (step the clock back, idle past
+  several reaper passes, kill, reopen: expired records stay hidden); `clock_forward_jump_corrected_keeps_expiring`;
+  `failed_journal_stops_reaping_and_reopen_reaps`; `secret_bytes_gone_from_all_files_after_reap` (requirement 31: the
+  marker is in exactly one file before the bound and in no file's `read_disk` bytes after it).
 - [ ] FAIL, implement, PASS. Commit `Reapable records and the reaper`.
 
-### Unit B (after A): recovery and read rules
+### Unit B (after A): reap rules in recovery
 
-**Files:** `src/recovery.rs`, `src/read.rs`, `tests/support/mod.rs` (witness gaps for reaped records),
-`tests/reap_recovery.rs`.
+**Files:** `src/recovery.rs`, `src/open.rs`, `tests/support/mod.rs`, `tests/reap_recovery.rs`.
 
-Behavior: spec 8 step 5 `ReapRef` checks (strict at or below certified, prefix end above), step 7 includes
-referenced reap segments in the rewrite and sync, step 8 cleanup (delete ids `<= reaped_through`, delete never
-activated, never resume, next id = max), reads treat a `ReapRef` covered by `reaped_through` as expired.
+Behavior: spec 8.4 (`Reaped` raises `reaped_through`), 8.5 (`ReapRef` checks after the walk; activated reap header
+with `expires-at` required; strict at or below certified, prefix end above), 8.7 (reap headers and bodies in the
+rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, no resume).
 
-- [ ] **Tests first:** `reapref_without_body_above_certified_ends_prefix`;
-  `reapref_without_body_below_certified_is_corrupt`; `resurrected_reaped_file_is_deleted` (power loss loses the
-  unlink but keeps the durable `Reaped`: reopen deletes the file); `reaped_through_survives_long_idle_history`
-  (marker many segments back; reopen finds it through `Checkpoint`); `reap_ids_never_reused`;
-  `reap_segment_not_resumed`; RF5 `read_inside_reaped_gap_lost_and_unknown` (start at a reaped position: skipped
-  with progress; at a lost position: `PositionLost`; never issued: `UnknownPosition`); the G3 crash drivers gain
-  reapable appends and run with gaps allowed only for reaped records.
-- [ ] FAIL, implement, PASS. Commit `Reap rules in recovery and reads`.
+- [ ] **Tests first:** `idle_reap_then_kill_reopens` (reaper writes `Reaped` while idle, unlinks, kill: reopen
+  succeeds and the reaped records read as gaps); `reapref_without_body_above_certified_ends_prefix`;
+  `reapref_without_body_below_certified_is_corrupt`; `reap_header_torn_to_spare_is_kept_and_certified` (power loss
+  keeps a body sector but not the activation header: above certified, the prefix ends before that `ReapRef`, and
+  the segment is not deleted while named); `resurrected_reaped_file_is_deleted`;
+  `reaped_through_survives_long_idle_history`; `reap_ids_never_reused`; `reap_segment_not_resumed`;
+  RF4 `reopen_with_new_ttl_keeps_old_expires_at`; the G3 crash drivers gain reapable appends (`DLOG_REAPABLE=1`) and
+  allow gaps only for reaped records.
+- [ ] FAIL, implement, PASS. Commit `Reap rules in recovery`.
+
+### Unit C (after B): reads at gaps
+
+**Files:** `tests/read_gaps.rs` (and fixes in `src/read.rs` if needed).
+
+- [ ] RF5 `read_inside_reaped_gap_lost_and_unknown` (start at a reaped position: skipped with progress; at a lost
+  position: `PositionLost`; never issued: `UnknownPosition`; the same for `follow`). Commit `Reads at gaps`.
 
 ### Gate 5 teeth
 
 | Seeded bug | Test that must fail |
 |---|---|
-| Unlink before the `Reaped` frame is durable | `segment_unlinked_after_bound` |
-| Track internal waits by position instead of offset | `idle_reaped_frame_is_synced` |
+| Unlink before the `Reaped` frame is synced | `segment_unlinked_after_bound` |
+| Internal waits by position instead of offset | `idle_reaped_frame_is_synced` |
+| Walk ignores `Reaped` frames | `idle_reap_then_kill_reopens` |
 | Resume a reap segment across an open | `reap_segment_not_resumed` |
 | Skip the `expires_at` check | `expires_at_enforced_on_append` |
-| Look up `reaped_through` only in scanned frames | `reaped_through_survives_long_idle_history` |
+| `reaped_through` only from scanned frames | `reaped_through_survives_long_idle_history` |
+| Never-activated ids block `Reaped` | `idle_spare_does_not_block_reaping` |
 | Expiry uses the system clock directly | `clock_back_never_resurrects` |
+| No clock reading while the clock is behind | `clock_back_then_idle_then_kill_never_resurrects` |
 
-Long-run command: the G3 long-run commands with reapable appends enabled (`DLOG_REAPABLE=1`).
+Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 
 ---
 
 ## Gate 6: Qualification, benchmark and release readiness
 
 Three parallel units, one review. Review question: is every MUST of `docs/requirements.md` met with evidence, and
-does every claim in the results say measured or inferred?
+does every claim say measured or inferred?
 
 ### Unit A (parallel): benchmark store
 
-**Files:** `bench/write-speed/Cargo.toml` (path dependency on the crate), `bench/write-speed/src/stores.rs` (new
-`Kind::DurableLog` store named `durable-log-crate`, barrier on the same schedule as `durable-log-barrier`),
-`bench/README.md`.
+**Files:** `bench/write-speed/Cargo.toml` (path dependency), `bench/write-speed/src/stores.rs` (store
+`durable-log-crate`, barrier on the same schedule as `durable-log-barrier`), `bench/README.md`.
 
-- [ ] Add the store; `cargo run --release -p write-speed -- run --store durable-log-crate ...` works for 5 s.
+- [ ] Add the store; a 5 s run works.
 - [ ] Run `CELLS="quiet cpu-fsync" MODES=bursty STORES="durable-log-crate durable-log-nosync durable-log-prewritten"
-  bench/run-phase0.sh target/bench-results/g6 30 3`, then `report`. Acceptance (spec 16): append p99 under CPU +
-  fsync load within 2x of `durable-log-nosync` from the same run and at or under 100 ms; also measure the preparer's
-  effect (spec 6.3) with 32 MiB segments, so rollovers happen during the run.
-- [ ] Commit the store and the raw results under `docs/results/phase1-data/bench/`.
+  bench/run-phase0.sh target/bench-results/g6 30 3`, then `report`. Acceptance (spec 16): p99 under CPU + fsync load
+  within 2x of `durable-log-nosync` from the same run and at or under 100 ms, with 32 MiB segments so rollovers and
+  the preparer run during the measurement. If acceptance fails, report it as measured, with the cause if found; no
+  tuning that the results do not state.
+- [ ] Commit the store and raw results under `docs/results/phase1-data/bench/`.
 
 ### Unit B (parallel): filesystem qualification
 
 **Files:** `qualify/overlayfs.sh`, `qualify/xfs-loop.sh`, `qualify/dm-log-writes.sh`, `qualify/README.md`.
 
-- [ ] `overlayfs.sh`: runs the crate's test suite (real-storage tests and `crash_process`) and a 30 s bench run
-  inside a Docker container whose working directory is on the container's overlay filesystem; prints the detected
-  `fs_type`. Run it and keep the output.
-- [ ] `xfs-loop.sh` and `dm-log-writes.sh` (need root): create a loop device, `mkfs.xfs` / ext4, run
-  `crash_process` and a bench run; `dm-log-writes` replays the log to every flush point and opens the journal at
-  each, checking the witness file. Run them if a root machine is available; otherwise the results say they were not
-  run and why.
+- [ ] `overlayfs.sh`: runs the crate's real-storage tests, `crash_process`, and a 30 s bench run inside a Docker
+  container whose working directory is on the container's overlay filesystem; prints `fs_type`. Run it; keep the
+  output.
+- [ ] `xfs-loop.sh` and `dm-log-writes.sh` (need root): loop device, `mkfs.xfs` or ext4, `crash_process`, a bench
+  run including stable-pages behavior (spec 16); `dm-log-writes` replays to every flush point and opens the journal
+  at each, checking the witness. Run if a root machine is available; otherwise the results say not run, and why.
 - [ ] Commit scripts and outputs under `docs/results/phase1-data/qualify/`.
 
 ### Unit C (parallel): docs, CI and results
 
-**Files:** `crates/durable-log/README.md`, crate docs in `src/lib.rs` (contract: visibility, durability, power-loss
-window best effort, positions and generations, reapable bound as a target, filesystems), `.github/workflows/ci.yml`
-(test matrix also runs `--features fault-injection`; a job running `DLOG_SEEDS=2000` of `crash_sim` in release),
-`docs/results/phase1-durable-log.md` (requirements table: each MUST and SHOULD with the test or measurement that
-shows it, measured vs inferred; line counts vs the 1,800-2,600 / 2,800-4,200 estimate; open owner decisions).
+**Files:** `crates/durable-log/README.md`, crate docs in `src/lib.rs` (contract: visibility, durability, best-effort
+power-loss window, positions and generations, reapable bound as a target, filesystems, `Locked` after a bare drop),
+`.github/workflows/ci.yml` (a release job running `DLOG_SEEDS=2000` of `crash_sim`), `docs/results/phase1-durable-log.md`
+(each MUST and SHOULD with the test or measurement that shows it, measured vs inferred; line counts vs the
+1,800-2,600 / 2,800-4,200 estimate; open owner decisions).
 
-- [ ] Write; `cargo doc --no-deps -p durable-log` with `-D warnings` passes; `actionlint` passes.
-- [ ] Commit.
+- [ ] Write; `RUSTDOCFLAGS=-D warnings cargo doc --no-deps -p durable-log` and `actionlint` pass. Commit.
 
 ### Gate 6 review
 
 A whole-branch review of the crate (most capable model) against the spec and requirements, plus the gate review.
 Independent verification re-runs the benchmark acceptance cell once and the G3 long-run command. Then stop and hand
 the results to the owner.
+
+---
+
+## Plan review log
+
+Review 1 (2026-12-05) found three blockers (integration tests could not reach frames or the inspector; tests named
+controls no unit defined; parallel units shared files and types) and seven majors (checkpoint ordering, locating the
+crash child, flaky or wrong tests, untested spec items, missing feature and target checks, the large-body path, crash
+reproducibility). Revision 2: `testing` module and `inspect_with` (G1 unit B, G3 unit A); `TestEnv` with trait
+objects and a salt; `FailAction::Hold`, `fail_while`, `open_handles`, `crash_at_op`, `trace`, settling
+`TestClock::advance`, `ThreadTracker`; unit 0 commits signatures; `state.rs` owns the writer messages and the
+catalog; `open.rs`, `read.rs` and `follow.rs` own their `impl Journal` blocks; G5 unit 0 joins G3 and G4; internal
+priority slot with replies; the crash child re-executes the test binary; the listed tests fixed or added; gate checks
+cover default, all, no-default features and both musl targets, and CI is updated in G1; the large-body path is
+specified. Spec revision 4 items (stale spares, `Reaped` in the walk, activated reap headers, never-activated ids,
+waiters while full, clock readings, generations rewrite) each have a test and, where it guards an invariant, a
+teeth row.
