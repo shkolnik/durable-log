@@ -1,5 +1,9 @@
 //! Named failure points. With feature `fault-injection` off, [`hit`] does nothing and compiles away.
 
+// With the feature off, `hit` ignores every point, so the control half of this module (actions, arming, holds) has
+// no caller but the no-op test. It stays compiled so `Env` has one shape in every build.
+#![cfg_attr(not(feature = "fault-injection"), allow(dead_code))]
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -111,6 +115,7 @@ impl FailPoints {
     }
 
     /// Armed points sorted by name.
+    #[cfg(test)]
     fn armed(&self) -> Vec<(String, FailAction, u64)> {
         let mut v: Vec<_> = self.lock().armed.iter().map(|(k, (a, n))| (k.clone(), *a, *n)).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));

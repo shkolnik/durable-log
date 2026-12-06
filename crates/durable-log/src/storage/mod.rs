@@ -40,6 +40,8 @@ pub trait Storage: Send + Sync + 'static {
 // A segment file is never empty once created, so `is_empty` would only invite misuse.
 #[allow(clippy::len_without_is_empty)]
 pub trait StorageFile: Send + Sync {
+    /// Test seam only: production reads use `read_exact_at`.
+    #[cfg(any(test, feature = "fault-injection"))]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
     /// `UnexpectedEof` past the end.
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
