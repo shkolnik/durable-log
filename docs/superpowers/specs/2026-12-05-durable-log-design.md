@@ -186,8 +186,9 @@ success without its final `Checkpoint`.
 - Sequence numbers continue from the last surviving record + 1. If the crash lost records `seq 101..105` of
   generation 7, generation 8 starts at seq 101. `(7, 103)` is then a lost position; `(8, 103)` is a new record.
 - A table entry with a bad CRC is accepted as torn only if it is the last entry; the new entry is written over it
-  (entries have a fixed size, so no truncate is needed), so it never stops being last. Any other damage is `Corrupt`. The inspector also
-  cross-checks the table against the `GenerationStart` frames it reads; recovery does not need to.
+  (entries have a fixed size, so no truncate is needed), so it never stops being last. Any other damage is
+  `Corrupt`. The inspector also cross-checks the table against the `GenerationStart` frames it reads; recovery does
+  not need to.
 - The table costs 32 bytes per open on disk and 16 bytes per open in memory (one open per day for ten years: about
   60 KB). It is loaded at open. A crash loop adds one entry per attempt; that growth is unbounded but small.
 
@@ -297,8 +298,9 @@ on this thread.
 
 The journal has one state cell: `Open`, `Closing`, `Closed` or `Failed(cause)`. `Failed` is set by the first of: a
 failed or short write by the writer, a failed `fdatasync` or directory fsync by the sync thread, the reaper or
-recovery, a failed header activation, a failed step of the `Reaped` sequence, a panic or unexpected exit of any internal thread
-(each runs under a guard that sets `Failed` on unwind or return), or a reply channel lost inside the journal.
+recovery, a failed header activation, a failed step of the `Reaped` sequence, a panic or unexpected exit of any
+internal thread (each runs under a guard that sets `Failed` on unwind or return), or a reply channel lost inside the
+journal.
 Preparer `ENOSPC` is not in this list (section 6.3).
 
 When `Failed` is set:
