@@ -782,7 +782,8 @@ Behavior:
     `wait_durable_accepts_a_position_its_observer_holds`; `full_segment_keeps_its_tail_for_a_checkpoint` (data never
     enters the reserved tail; a barrier's `Checkpoint` does; the old segment leaves the book once synced);
     `observer_panic_withdraws_the_offered_position` (a barrier on the position a panicked observer was offered is
-    `UnknownPosition` at once); `writer_panic_fails_the_journal_before_its_batch_drops` (panic at
+    `UnknownPosition` at once, for a barrier started after the panic; one started before it is satisfied by the next
+    record, a documented limit of `append_observed`); `writer_panic_fails_the_journal_before_its_batch_drops` (panic at
     `writer.activate_header` with a request behind it: when that request drops, the journal already failed with
     the panic).
 - [ ] FAIL, implement, PASS. Commit `Writer, journal handle and shutdown`.
@@ -1237,3 +1238,12 @@ Gate 2 review fixes (two rounds, 2026-12-05) aligned gate 2 with the code: `Prep
 only for a certify reason, and a wake at or past the deadline is a tick; `Inner` holds `ThreadExits`, whose
 stopped watch every `close` waits on; the writer keeps its batch in fields; a kick removes a sleeper only while its
 flag is set. The new tests are in the gate 2 test lists and teeth table.
+
+Gate 2 final review (2026-12-06), left open on purpose:
+- A barrier started on a position before its observer panicked is satisfied by the next record at that seq. The
+  limit is documented on `append_observed`; a withdrawal count in `Shared` could close it. Burning the seq
+  instead would leave a gap, which is an owner question.
+- `sync_passes_do_not_chain_under_steady_appends` fails on its bug most runs, not every run; the deterministic
+  guard for that row is `internal_frame_kick_only_syncs`.
+- In the writer, one request sits on the stack between `pop_front` and `done.push_back`; a panic in `encode_main`
+  there (allocation only) drops its sender before `Drop` fails the journal.
