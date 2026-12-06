@@ -1,0 +1,71 @@
+{
+  "cell": "cpu",
+  "store": "durable-log-bare",
+  "mode": "bursty",
+  "rep": 1,
+  "secs": 30.0,
+  "appends": 27708,
+  "appends_per_s": 923.6,
+  "mib_per_s": 1.914130433400472,
+  "all": {
+    "n": 27708,
+    "p50_us": 12,
+    "p99_us": 775,
+    "p999_us": 1844,
+    "max_us": 4934
+  },
+  "non_barrier": {
+    "n": 27708,
+    "p50_us": 12,
+    "p99_us": 775,
+    "p999_us": 1844,
+    "max_us": 4934
+  },
+  "small": {
+    "n": 27431,
+    "p50_us": 11,
+    "p99_us": 763,
+    "p999_us": 1844,
+    "max_us": 4934
+  },
+  "large": {
+    "n": 277,
+    "p50_us": 100,
+    "p99_us": 1583,
+    "p999_us": 2270,
+    "max_us": 2270
+  },
+  "barrier": {
+    "n": 0,
+    "p50_us": 0,
+    "p99_us": 0,
+    "p999_us": 0,
+    "max_us": 0
+  },
+  "burst": {
+    "n": 2309,
+    "p50_us": 530,
+    "p99_us": 3135,
+    "p999_us": 5103,
+    "max_us": 6542
+  },
+  "syncs": 300,
+  "syncs_per_s": 10.0,
+  "sync_duration": {
+    "n": 300,
+    "p50_us": 4983,
+    "p99_us": 6895,
+    "p999_us": 8369,
+    "max_us": 8369
+  },
+  "worst_append_overlapping_sync_us": 4934,
+  "worst_append_not_overlapping_sync_us": 4270,
+  "exposure": {
+    "n": 300,
+    "p50_us": 87871,
+    "p99_us": 104575,
+    "p999_us": 105529,
+    "max_us": 105529
+  },
+  "disk_bytes": 64392412
+}

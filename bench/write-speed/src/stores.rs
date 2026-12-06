@@ -31,6 +31,11 @@ pub enum Kind {
     LogBarrier,
     /// Control: as `LogBare` with no sync thread at all (measures the cost of `write()` alone).
     LogNoSync,
+    /// As `LogBare`, writing into a file whose blocks were written with zeros and synced before the run, so an
+    /// append changes no file size or extent (bursty mode only; the file holds `PREALLOC_BYTES`).
+    LogPrewritten,
+    /// As `LogBare`, writing into a file reserved with `fallocate` (unwritten extents) before the run.
+    LogFallocate,
 }
 
 impl Kind {
@@ -42,6 +47,8 @@ impl Kind {
             "durable-log-bare" => Kind::LogBare,
             "durable-log-barrier" => Kind::LogBarrier,
             "durable-log-nosync" => Kind::LogNoSync,
+            "durable-log-prewritten" => Kind::LogPrewritten,
+            "durable-log-fallocate" => Kind::LogFallocate,
             _ => return None,
         })
     }
@@ -53,6 +60,8 @@ impl Kind {
             Kind::LogBare => "durable-log-bare",
             Kind::LogBarrier => "durable-log-barrier",
             Kind::LogNoSync => "durable-log-nosync",
+            Kind::LogPrewritten => "durable-log-prewritten",
+            Kind::LogFallocate => "durable-log-fallocate",
         }
     }
 }
@@ -189,6 +198,35 @@ impl Store {
                 }
                 let s = shared.clone();
                 threads.push(spawn("log-writer", move || log_writer(file, s, rx)));
+            }
+            Kind::LogPrewritten | Kind::LogFallocate => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(dir.join("journal.log"))
+                    .map_err(|e| format!("open log: {e}"))?;
+                if kind == Kind::LogPrewritten {
+                    let zeros = vec![0u8; 1 << 20];
+                    let mut w = &file;
+                    for _ in 0..(PREALLOC_BYTES >> 20) {
+                        w.write_all(&zeros).map_err(|e| format!("prewrite: {e}"))?;
+                    }
+                } else {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: plain syscall on a file descriptor we own.
+                    let r = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, PREALLOC_BYTES as libc::off_t) };
+                    if r != 0 {
+                        return Err(format!("fallocate: {}", std::io::Error::last_os_error()));
+                    }
+                }
+                file.sync_all().map_err(|e| format!("prealloc sync: {e}"))?;
+                let clone = file.try_clone().map_err(|e| format!("clone fd: {e}"))?;
+                let s = shared.clone();
+                threads.push(spawn("log-sync", move || log_syncer(clone, s, interval)));
+                let s = shared.clone();
+                threads.push(spawn("log-writer", move || log_writer_at(file, s, rx)));
             }
         }
         Ok(Store { kind, tx: Some(tx), shared, threads })
@@ -353,6 +391,39 @@ fn log_writer(mut file: File, shared: Arc<Shared>, rx: mpsc::Receiver<Req>) -> R
         frame.extend_from_slice(req.data);
         let r = file.write_all(&frame).map_err(|e| e.to_string());
         if r.is_ok() {
+            shared.mark_written(seq);
+        }
+        let failed = r.is_err();
+        let _ = req.reply.send(r.map(|_| seq));
+        if failed {
+            return Err("log write failed".into());
+        }
+    }
+    Ok(())
+}
+
+/// Size of the preallocated file for the prewritten / fallocate variants.
+pub const PREALLOC_BYTES: u64 = 512 << 20;
+
+/// As `log_writer`, but writes each frame at the next offset inside a preallocated file (no size change).
+fn log_writer_at(file: File, shared: Arc<Shared>, rx: mpsc::Receiver<Req>) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    let mut seq = 0u64;
+    let mut off = 0u64;
+    let mut frame = Vec::with_capacity(1 << 20);
+    while let Ok(req) = rx.recv() {
+        seq += 1;
+        frame.clear();
+        frame.extend_from_slice(&(req.data.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&crc32fast::hash(req.data).to_le_bytes());
+        frame.extend_from_slice(req.data);
+        let r = if off + frame.len() as u64 > PREALLOC_BYTES {
+            Err("preallocated file full (use bursty mode)".to_string())
+        } else {
+            file.write_all_at(&frame, off).map_err(|e| e.to_string())
+        };
+        if r.is_ok() {
+            off += frame.len() as u64;
             shared.mark_written(seq);
         }
         let failed = r.is_err();

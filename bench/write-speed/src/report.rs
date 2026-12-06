@@ -5,8 +5,8 @@ use std::path::Path;
 
 use crate::stats::{Lat, RunResult};
 
-const STORE_ORDER: [&str; 6] =
-    ["redb-immediate", "redb-none-periodic", "fjall", "durable-log-bare", "durable-log-barrier", "durable-log-nosync"];
+const STORE_ORDER: [&str; 8] =
+    ["redb-immediate", "redb-none-periodic", "fjall", "durable-log-bare", "durable-log-barrier", "durable-log-nosync", "durable-log-prewritten", "durable-log-fallocate"];
 const CELL_ORDER: [&str; 3] = ["quiet", "cpu", "cpu-fsync"];
 
 pub fn print(dir: &Path) -> Result<(), String> {

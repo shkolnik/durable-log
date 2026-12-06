@@ -8,8 +8,10 @@ OUT=$1; SECS=${2:-30}; REPS=${3:-3}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA=${BENCH_DATA:-$ROOT/target/bench-data}
 BIN=$ROOT/target/release/write-speed
-STORES=(redb-immediate redb-none-periodic fjall durable-log-bare durable-log-barrier durable-log-nosync)
-MODES=(bursty max)
+# STORES, MODES and CELLS can be overridden (space-separated) for follow-up experiments.
+read -r -a STORES <<< "${STORES:-redb-immediate redb-none-periodic fjall durable-log-bare durable-log-barrier durable-log-nosync}"
+read -r -a MODES <<< "${MODES:-bursty max}"
+read -r -a CELLS <<< "${CELLS:-quiet cpu cpu-fsync}"
 CORES=$(nproc)
 HOG_PIDS=$DATA/cpu-hogs.pids
 
@@ -48,7 +50,7 @@ trap stop_loads EXIT
   echo "secs: $SECS reps: $REPS"
 } > "$OUT/meta.txt"
 
-for cell in quiet cpu cpu-fsync; do
+for cell in "${CELLS[@]}"; do
   case $cell in
     cpu) "$ROOT/bench/load/cpu-hogs.sh" start $((CORES * 2)) "0-$((CORES - 1))" "$HOG_PIDS" ;;
     cpu-fsync)

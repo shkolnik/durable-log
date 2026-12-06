@@ -132,7 +132,8 @@ fn run(a: Args) -> Result<(), String> {
     let store = Arc::new(Store::open(a.store, &a.dir, SYNC_INTERVAL)?);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     let counter = Arc::new(AtomicU64::new(0));
-    let warm_ns = WARMUP.as_nanos() as u64;
+    // The window starts after the store is open, so slow setup (such as preallocation) never eats the warm-up.
+    let warm_ns = now_ns() + WARMUP.as_nanos() as u64;
     let end_ns = warm_ns + Duration::from_secs(a.secs).as_nanos() as u64;
     let callers = if a.bursty { BURST_CALLERS } else { 1 };
     let barrier_store = a.store == Kind::LogBarrier;

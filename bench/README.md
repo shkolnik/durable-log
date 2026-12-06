@@ -13,6 +13,8 @@ crate. The brief is `CLAUDE.md` section 2; results go to `docs/results/phase0-wr
 | `durable-log-bare` | One writer thread owns an `O_APPEND` file and writes length + crc32 + body frames; replies after `write_all`. A sync thread `fdatasync`s a cloned fd every 100 ms when dirty, then publishes the durable position it captured before the sync. |
 | `durable-log-barrier` | As bare; 1 append in 50 also waits until its position is durable. A waiting barrier wakes the sync thread at once instead of waiting for the next tick. |
 | `durable-log-nosync` | Control: as bare with no sync thread. It measures what `write()` alone costs, including page-cache throttling under disk load. |
+| `durable-log-prewritten` | Follow-up: as bare, but the file is filled with zeros and synced before the run, and frames are written in place, so an append never changes the file size (bursty mode only; 512 MiB file). |
+| `durable-log-fallocate` | Follow-up: as prewritten, but the space is reserved with `fallocate` (unwritten extents) and not written. |
 
 Every store writes on dedicated OS threads. Tokio callers send a request over a channel and await the reply, so no
 fsync runs on a tokio worker.
@@ -44,6 +46,7 @@ fsync runs on a tokio worker.
 bench/run-phase0.sh target/bench-results/phase0        # 3 cells x 6 stores x 2 modes x 3 reps, about 70 min
 target/release/write-speed report target/bench-results/phase0
 bench/verify-syncs.sh target/bench-results/verify      # cross-check sync counts with strace
+CELLS=cpu-fsync MODES=bursty STORES="durable-log-bare durable-log-prewritten" bench/run-phase0.sh OUT 30 3   # a subset
 ```
 
 Cells: `quiet`; `cpu` (`bench/load/cpu-hogs.sh`, 2 hogs per core on all cores); `cpu-fsync` (the same plus
