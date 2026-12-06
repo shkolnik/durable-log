@@ -1,0 +1,185 @@
+//! Journal options (spec section 13).
+
+use std::time::Duration;
+
+use crate::error::{Error, Result};
+
+/// Options for opening a journal. `Options::default()` gives the documented defaults.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Options {
+    pub sync_interval: Duration,
+    pub sync_trigger_bytes: u64,
+    pub segment_size: u64,
+    pub reap_segment_size: u64,
+    pub max_record: usize,
+    pub queue_bytes: usize,
+    pub max_batch_bytes: usize,
+    pub reap_ttl: Option<Duration>,
+    pub reap_roll: Option<Duration>,
+    pub reap_interval: Duration,
+    pub spare_segments: usize,
+    pub open_files: usize,
+    pub index_cache_segments: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            sync_interval: Duration::from_millis(100),
+            sync_trigger_bytes: 10 * MIB,
+            segment_size: 32 * MIB,
+            reap_segment_size: MIB,
+            max_record: 16 * MIB as usize,
+            queue_bytes: 32 * MIB as usize,
+            max_batch_bytes: MIB as usize,
+            reap_ttl: None,
+            reap_roll: None,
+            reap_interval: Duration::from_secs(30),
+            spare_segments: 1,
+            open_files: 32,
+            index_cache_segments: 16,
+        }
+    }
+}
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * 1024;
+
+/// Returns `InvalidOptions(msg)` unless `ok`.
+fn check(ok: bool, msg: &str) -> Result<()> {
+    if ok { Ok(()) } else { Err(Error::InvalidOptions(msg.to_string())) }
+}
+
+impl Options {
+    /// Checks every rule; the error names the field.
+    pub fn validate(&self) -> Result<()> {
+        check(
+            (Duration::from_millis(10)..=Duration::from_secs(5)).contains(&self.sync_interval),
+            "sync_interval must be between 10 ms and 5 s",
+        )?;
+        check(self.sync_trigger_bytes >= 64 * KIB, "sync_trigger_bytes must be at least 64 KiB")?;
+        check(
+            self.segment_size.is_multiple_of(64 * KIB) && self.segment_size >= MIB,
+            "segment_size must be a multiple of 64 KiB and at least 1 MiB",
+        )?;
+        check(self.max_record as u64 <= self.segment_size / 2, "max_record must be at most half of segment_size")?;
+        check(
+            self.max_record.checked_add(64).is_some_and(|min| self.queue_bytes >= min)
+                && self.queue_bytes as u64 <= u64::from(u32::MAX),
+            "queue_bytes must be at least max_record + 64 and at most u32::MAX",
+        )?;
+        check(
+            self.reap_segment_size.is_multiple_of(64 * KIB) && self.reap_segment_size >= 256 * KIB,
+            "reap_segment_size must be a multiple of 64 KiB and at least 256 KiB",
+        )?;
+        check(self.max_batch_bytes as u64 >= 64 * KIB, "max_batch_bytes must be at least 64 KiB")?;
+        check(self.spare_segments >= 1, "spare_segments must be at least 1")?;
+        check(self.open_files >= 4, "open_files must be at least 4")?;
+        check(self.reap_interval >= Duration::from_secs(1), "reap_interval must be at least 1 s")?;
+        Ok(())
+    }
+
+    /// `reap_roll`, or `reap_ttl / 16` clamped to 10 s ..= 10 min. `None` when no TTL is set.
+    pub(crate) fn effective_reap_roll(&self) -> Option<Duration> {
+        let ttl = self.reap_ttl?;
+        Some(self.reap_roll.unwrap_or_else(|| (ttl / 16).clamp(Duration::from_secs(10), Duration::from_secs(600))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn defaults_validate() {
+        let o = Options::default();
+        assert_eq!(o.sync_interval, Duration::from_millis(100));
+        assert_eq!(o.sync_trigger_bytes, 10 * MIB as u64);
+        assert_eq!(o.segment_size, 32 * MIB as u64);
+        assert_eq!(o.reap_segment_size, MIB as u64);
+        assert_eq!(o.max_record, 16 * MIB);
+        assert_eq!(o.queue_bytes, 32 * MIB);
+        assert_eq!(o.max_batch_bytes, MIB);
+        assert_eq!(o.reap_ttl, None);
+        assert_eq!(o.reap_roll, None);
+        assert_eq!(o.reap_interval, Duration::from_secs(30));
+        assert_eq!(o.spare_segments, 1);
+        assert_eq!(o.open_files, 32);
+        assert_eq!(o.index_cache_segments, 16);
+        o.validate().unwrap();
+    }
+
+    fn rejects(field: &str, change: impl FnOnce(&mut Options)) {
+        let mut o = Options::default();
+        change(&mut o);
+        match o.validate() {
+            Err(Error::InvalidOptions(msg)) => assert!(msg.starts_with(field), "{field}: {msg}"),
+            other => panic!("{field}: expected InvalidOptions, got {other:?}"),
+        }
+    }
+
+    fn accepts(change: impl FnOnce(&mut Options)) {
+        let mut o = Options::default();
+        change(&mut o);
+        o.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_each_rule() {
+        // sync_interval in 10 ms ..= 5 s
+        rejects("sync_interval", |o| o.sync_interval = Duration::from_millis(9));
+        rejects("sync_interval", |o| o.sync_interval = Duration::from_millis(5001));
+        accepts(|o| o.sync_interval = Duration::from_millis(10));
+        accepts(|o| o.sync_interval = Duration::from_secs(5));
+        // sync_trigger_bytes >= 64 KiB
+        rejects("sync_trigger_bytes", |o| o.sync_trigger_bytes = 64 * KIB as u64 - 1);
+        accepts(|o| o.sync_trigger_bytes = 64 * KIB as u64);
+        // segment_size a multiple of 64 KiB and >= 1 MiB
+        rejects("segment_size", |o| o.segment_size = 32 * MIB as u64 + 1);
+        rejects("segment_size", |o| {
+            o.segment_size = MIB as u64 - 64 * KIB as u64;
+            o.max_record = 1024;
+        });
+        accepts(|o| {
+            o.segment_size = MIB as u64;
+            o.max_record = 512 * KIB;
+        });
+        // max_record <= segment_size / 2
+        rejects("max_record", |o| o.max_record = 16 * MIB + 1);
+        // max_record + 64 <= queue_bytes <= u32::MAX
+        rejects("queue_bytes", |o| o.queue_bytes = 16 * MIB + 63);
+        accepts(|o| o.queue_bytes = 16 * MIB + 64);
+        rejects("queue_bytes", |o| o.queue_bytes = u32::MAX as usize + 1);
+        accepts(|o| o.queue_bytes = u32::MAX as usize);
+        // reap_segment_size a multiple of 64 KiB and >= 256 KiB
+        rejects("reap_segment_size", |o| o.reap_segment_size = MIB as u64 + 1);
+        rejects("reap_segment_size", |o| o.reap_segment_size = 192 * KIB as u64);
+        accepts(|o| o.reap_segment_size = 256 * KIB as u64);
+        // max_batch_bytes >= 64 KiB
+        rejects("max_batch_bytes", |o| o.max_batch_bytes = 64 * KIB - 1);
+        accepts(|o| o.max_batch_bytes = 64 * KIB);
+        // spare_segments >= 1
+        rejects("spare_segments", |o| o.spare_segments = 0);
+        // open_files >= 4
+        rejects("open_files", |o| o.open_files = 3);
+        accepts(|o| o.open_files = 4);
+        // reap_interval >= 1 s
+        rejects("reap_interval", |o| o.reap_interval = Duration::from_millis(999));
+        accepts(|o| o.reap_interval = Duration::from_secs(1));
+    }
+
+    #[test]
+    fn effective_reap_roll_clamps() {
+        let with_ttl = |ttl: Duration| Options { reap_ttl: Some(ttl), ..Options::default() };
+        assert_eq!(Options::default().effective_reap_roll(), None);
+        assert_eq!(with_ttl(Duration::from_secs(60)).effective_reap_roll(), Some(Duration::from_secs(10)));
+        assert_eq!(with_ttl(Duration::from_secs(24 * 3600)).effective_reap_roll(), Some(Duration::from_secs(600)));
+        assert_eq!(with_ttl(Duration::from_secs(3600)).effective_reap_roll(), Some(Duration::from_secs(225)));
+        let explicit = Options { reap_roll: Some(Duration::from_secs(7)), ..with_ttl(Duration::from_secs(3600)) };
+        assert_eq!(explicit.effective_reap_roll(), Some(Duration::from_secs(7)));
+    }
+}

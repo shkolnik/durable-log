@@ -138,23 +138,28 @@ pub struct TestEnv { pub storage: Arc<dyn Storage>, pub clock: Arc<dyn Clock>, p
                      pub salt: Option<u64>, pub threads: Arc<ThreadTracker> }
 #[cfg(feature = "fault-injection")]
 impl TestEnv {
-    pub fn sim(seed: u64) -> (TestEnv, Arc<SimStorage>, Arc<TestClock>);   // salt = seed | 1
+    pub fn sim(seed: u64) -> (TestEnv, Arc<SimStorage>, Arc<TestClock>);   // salt = seed | 1; storage = a session
+    pub fn after_crash(&self, sim: &Arc<SimStorage>) -> TestEnv;           // same env, fresh sim.session()
     pub fn real(failpoints: Arc<FailPoints>) -> TestEnv;                    // RealStorage, SystemClock
 }
 #[doc(hidden)] pub struct ThreadTracker { /* count of live journal threads, Mutex + Condvar */ }
 impl ThreadTracker {
-    pub fn enter(self: &Arc<Self>) -> ThreadGuard;   // every journal thread holds one; Drop decrements
+    pub fn enter(self: &Arc<Self>, clock: Arc<dyn Clock>) -> ThreadGuard;   // every journal thread holds one
     pub fn live(&self) -> usize;
     pub fn wait_all_exited(&self);                   // condvar, no sleeps
 }
-#[doc(hidden)] pub struct ThreadGuard { /* Arc<ThreadTracker> */ }
+#[doc(hidden)] pub struct ThreadGuard { /* Arc<ThreadTracker>, Arc<dyn Clock> */ }
+// ThreadGuard's Drop (also on panic) calls clock.thread_done(), then decrements. Journal threads therefore never
+// call thread_done themselves. Drop the guard on the thread that entered.
 // TestEnv converts into Env (`impl From<&TestEnv> for Env`).
 ```
 
 **Idle-wait rule (all gates):** a thread woken by `TestClock::advance` (sync ticks, preparer backoff, reaper passes)
 must return to `Clock::sleep_until` or exit without blocking on anything that waits for time; `advance` returns
 when every thread it woke has done so. Waits for work (the writer's channel, a spare via `Kick`) or for a reply
-already on its way are fine. Tests never call `advance` while a `Hold` point is parked.
+already on its way are fine. Tests never call `advance` while a `Hold` point is parked or while another thread
+kicks in a loop, and wait for `sleepers()` to reach the expected count before `advance` (a thread already running
+from a kick is not waited for).
 
 File map (whole crate):
 
@@ -376,6 +381,7 @@ pub trait LockGuard: Send {}
 pub struct SimStorage { /* Arc<Mutex<Model>> */ }   // feature fault-injection
 impl SimStorage {
     pub fn new() -> Arc<SimStorage>;
+    pub fn session(self: &Arc<Self>) -> Arc<dyn Storage>;          // dies with the next kill or power loss
     pub fn kill(&self);                    // every handle opened so far fails later calls with io::Error::other(
                                            // "killed"); locks released; cache kept and still dirty
     pub fn power_loss(&self, seed: u64);   // kill, then keep a seeded subset of unsynced 512-byte sectors per file
@@ -405,7 +411,12 @@ disk and clears them. A failed `sync_data` (injected) marks the file's dirty sec
 cache returns the new bytes, the disk keeps the old ones, and a later `sync_data` writes nothing. `create_dir`,
 `CreateNew`, `rename` and `remove_file` change the cached namespace at once and become durable only after `sync_dir`
 of the parent. A file whose directory entry is not durable loses its name on power loss even if its data was synced.
-`StorageFull` injections behave like `ENOSPC`.
+`StorageFull` injections behave like `ENOSPC`. Review additions: `session()` gives an `Arc<dyn Storage>` bound to the
+current epoch; after a kill or power loss every call through it (namespace calls too) fails with "killed", and calls
+through dead sessions or handles are not counted by `op_count` or `crash_at_op`; the root `SimStorage` stays
+unchecked for test drivers. A crash point on a write first applies a seeded prefix of it (none, all, or between).
+Power loss also draws from the sectors a failed sync left clean, and may keep a file's cached length with zeros
+where sectors were not kept.
 
 - [ ] **Tests first** (`tests/sim_storage.rs`, `--features fault-injection`): `synced_data_survives_power_loss`;
   `unsynced_data_may_vanish` (200 seeds: some keep, some lose, never bytes never written);
@@ -427,7 +438,7 @@ pub trait Clock: Send + Sync + 'static {
     fn wall_nanos(&self) -> i64;                          // unix epoch nanos
     fn now(&self) -> Duration;                            // monotonic, arbitrary origin
     fn sleep_until(&self, deadline: Duration, kick: &Kick) -> Wake;
-    fn thread_done(&self) {}                              // called by a journal thread as it exits
+    fn thread_done(&self) {}                              // called by the thread's ThreadGuard drop as it exits
 }
 pub enum Wake { Deadline, Kicked }
 pub struct Kick { /* Mutex<bool> + Condvar */ }
@@ -437,7 +448,9 @@ pub struct TestClock { /* wall, mono, sleepers */ }        // feature fault-inje
 impl TestClock {
     pub fn new(wall_nanos: i64) -> Arc<TestClock>;
     pub fn advance(&self, d: Duration);   // wakes sleepers whose deadline passed, and returns only when each woken
-                                          // thread has called sleep_until again or thread_done (settled)
+                                          // thread has parked in sleep_until again or called thread_done
+                                          // (settled); a call that returns at once (deadline passed, kick
+                                          // pending) does not settle
     pub fn set_wall(&self, wall_nanos: i64);
     pub fn sleepers(&self) -> usize;
 }
@@ -485,8 +498,8 @@ returned, before `visible` is published), `writer.before_reply`, `writer.activat
 | CRC not seeded with salt | `wrong_salt_fails_crc` |
 | `JournalClock` returns `clock.wall` only | `journal_clock_never_goes_back` |
 
-No teeth row for settling: a test that catches an early return from `advance` would race. The reviewer checks the
-settling logic by reading it, and every G2 test that counts syncs after `advance` depends on it.
+The settling bug has a deterministic test, `immediate_return_stays_woken` (src/clock.rs), which fails every time
+when a thread leaves the woken set without parking.
 
 Long-run: `DLOG_SEEDS=5000 cargo test -p durable-log --features fault-injection --test sim_storage`.
 
@@ -535,7 +548,7 @@ chunks with `sync_data` every 8 MiB; `sync_data`; rename to `<id>.seg`; `sync_di
 `preparer.after_fill`, `preparer.after_sync`, `preparer.after_rename`. `StorageFull` on any step: remove the temp
 file, set `disk_full`, retry with backoff (1 s doubling to 30 s via `Clock::sleep_until`); a blocked `take` returns
 `DiskFull` while the flag is set. `disk_full` clears when a spare of this preparer's kind is queued. Any other error:
-`on_failure`. The thread calls `clock.thread_done()` on exit.
+`on_failure`. The thread holds a `ThreadGuard`, whose drop calls `clock.thread_done()` on exit.
 
 - [ ] **Tests first:** `keeps_spares_ready` (`take` returns ids n, n+1; after `power_loss`, both files exist with spare
   headers and zero bodies); `spare_is_durable_before_take`; `enospc_is_retried_not_fatal` (`fail_while` StorageFull
@@ -612,7 +625,7 @@ captured reap file, then (`sync.between_reap_and_main`) each main file; on error
 `book`: `synced = max(synced, captured)`, drop inactive fully synced files, recompute `unsynced_bytes`. Publish
 `synced`. If `visible_pos > durable` or `checkpoint_wanted` (swap to false): `writer.internal(Checkpoint(req, tx))`,
 block on `rx` (a reply of `NoRoom` counts a skipped checkpoint), failure point `sync.before_publish`, publish
-`durable`. On `Closed` or `Failed`, do one final pass and exit (calling `clock.thread_done()`).
+`durable`. On `Closed` or `Failed`, do one final pass and exit (its `ThreadGuard` calls `clock.thread_done()`).
 
 - [ ] **Tests first** (the writer side is a test stub thread that answers `InternalReq` with `Written`):
   `publishes_only_captured_prefix`; `durable_unchanged_while_sync_held` (hold `sync.after_capture`: `durable` is
@@ -672,8 +685,10 @@ Behavior:
 - New journal (`open.rs`): `Options::validate`; `create_dir` the journal dir if absent (parent must exist) else it
   must be empty; `try_lock(LOCK)` -> `Locked`; `create_dir` `main/`, `reap/`; salt = `env.salt` or a random value
   (hash the wall time and process id with a fresh `std::collections::hash_map::RandomState`; never 0);
-  `Generations::create`; append `{1, 1}`; `sync_dir` the journal dir; start the main preparer; take spare 1; activate
-  generation 1; write `GenerationStart`; `sync_data`; start writer and sync threads. All I/O errors carry the path.
+  `Generations::create` on `generations.tmp` and append `{1, 1}` there (each syncs), rename it to `generations` and
+  `sync_dir` the journal dir, so a power loss at create never leaves a short `generations` under its real name; start
+  the main preparer; take spare 1; activate generation 1; write `GenerationStart`; `sync_data`; start writer and sync
+  threads. All I/O errors carry the path.
 - `wait_durable`: an earlier generation goes through `Generations::classify` (Ok, `PositionLost`,
   `UnknownPosition`); the current one subscribes to `durable`: Ok when `durable >= p`, `Err(Failed)` on failure, and
   `UnknownPosition` when `p` is above the last issued seq. Wired here so G3 does not edit `journal.rs`.
@@ -688,7 +703,8 @@ Behavior:
      result.
 - `Drop` of the last handle: set `Closing`, `send(Stop)`, return. Threads finish on their own; `ThreadTracker` sees
   them exit.
-- Every thread body runs under `catch_unwind`; panic or early return -> `shared.fail`; then `thread_done()`.
+- Every thread body runs under `catch_unwind`; panic or early return -> `shared.fail`; the thread's `ThreadGuard`
+  then calls `thread_done()` as it drops.
 
 - [ ] **Tests first** (`tests/write_path.rs`, `TestEnv::sim(seed)`; records come from `support::record(seed, i)`
   once G3 adds it; until then a local helper):
@@ -715,6 +731,8 @@ Behavior:
     position, and it is in `read_disk`).
   - `drop_without_close_does_not_block` (drop in a tokio task, which completes; `threads.wait_all_exited()`).
   - `second_open_is_locked`.
+  - `create_crash_leaves_no_short_generations` (crash at each storage call of a new-journal open, kill and power
+    loss: `generations` either is absent or loads with entry `{1, 1}`).
   - RF1 `zero_and_max_size_records`; RF2 `cancelled_appends_keep_order` (1,000 appends in `tokio::select!` against
     seeded cancellation; the acknowledged ones are dense and in acknowledgement order in `scan_main`).
   - `tests/open_errors.rs` (real storage, temp dirs) RF3: `open_on_a_file_is_io_error`,
@@ -774,6 +792,10 @@ pub struct SegmentReport { pub path: PathBuf, pub kind: &'static str, pub id: u6
 
 Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recovery.after_validate`,
 `recovery.after_repair`, `recovery.after_sync`. Choices pinned here:
+- Unfinished create: only a journal dir with no `generations` file and no activated segment is an unfinished
+  create: remove what is there (a `generations.tmp`, spares) and initialize it fresh. A short `generations` cannot
+  come from a crash (it is created by temp file and rename), so it is `Corrupt`. A `generations.tmp` beside a valid
+  `generations` is simply removed.
 - Step 2: `Generations::load` then `rewrite`; every header salt must match.
 - Step 3: read every header; nothing changes before step 6.
 - Step 4: frame lengths bounded by the bytes left in the segment; seq-less kinds skip the seq rule.
@@ -791,8 +813,8 @@ Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recover
 - `examples/inspect.rs`: `inspect <dir>` prints one line per segment and problem, never payload bytes.
 
 - [ ] **Tests first** (`tests/recovery.rs`, `TestEnv::sim(seed)`; reopen after `kill()` or `close().await`, never
-  after a bare drop; after `kill()`, drop the old `Journal` and wait on `ThreadTracker` so threads do not pile up
-  across seeds):
+  after a bare drop; reopen after a crash with `env.after_crash(&sim)` (the old session is dead); after `kill()`,
+  drop the old `Journal` and wait on `ThreadTracker` so threads do not pile up across seeds):
   - `clean_close_reopen_continues` (generation 2; first new record `g2.{n+1}`; old positions `Survived`).
   - `kill_reopen_keeps_visible_records`.
   - `kill_then_power_loss_keeps_barrier_records` (500 seeds: kill with a dirty tail; reopen; append + barrier;
@@ -812,6 +834,8 @@ Implement spec 8 steps 1-7 and 9 exactly, in order, with failure points `recover
   - `damaged_opening_checkpoint_steps_back`.
   - `unknown_frame_kind_is_unsupported_format`; `foreign_salt_header_is_corrupt`.
   - `activated_segments_without_generations_is_corrupt`.
+  - `unfinished_create_is_reinitialized` (crash a new-journal open at each storage call, power loss; the next open
+    succeeds as a new journal with generation 1, or as generation 2 when creation had finished).
   - `generations_failed_sync_then_reopen` (inject a SyncData failure on `generations` during open; reopen;
     power loss; reopen: table intact).
   - `crash_during_recovery_then_recover` (each recovery failure point with `Error`: reopen fails; reopen again

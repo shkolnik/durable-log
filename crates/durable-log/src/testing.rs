@@ -1,0 +1,221 @@
+//! Test support: a frame scanner over a journal directory. Feature `fault-injection` only; not a stable API.
+
+use std::path::Path;
+
+use crate::format::frame::{FRAME_HEAD, FrameKind, HeadParse, check_frame, frame_len, parse_head};
+use crate::format::header::HEADER_LEN;
+use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
+use crate::storage::{OpenMode, Storage};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScannedKind {
+    Record,
+    ReapRef,
+    Checkpoint,
+    Reaped,
+    GenerationStart,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ScannedFrame {
+    pub segment: u64,
+    pub offset: u64,
+    pub kind: ScannedKind,
+    pub generation: u64,
+    pub seq: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Reads the salt from `generations`, then walks every main segment's valid frames in id order. Each segment stops at
+/// the first zero or invalid head. No validation beyond the CRC.
+pub fn scan_main(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<ScannedFrame>> {
+    let salt = read_salt(storage, dir)?;
+    let mut out = Vec::new();
+    for id in segment_ids(storage, &dir.join(MAIN_DIR))? {
+        let path = dir.join(MAIN_DIR).join(segment_name(id));
+        for f in walk(storage, &path, salt, false)? {
+            let kind = match f.kind {
+                k if k == FrameKind::Record as u8 => ScannedKind::Record,
+                k if k == FrameKind::ReapRef as u8 => ScannedKind::ReapRef,
+                k if k == FrameKind::Checkpoint as u8 => ScannedKind::Checkpoint,
+                k if k == FrameKind::Reaped as u8 => ScannedKind::Reaped,
+                k if k == FrameKind::GenerationStart as u8 => ScannedKind::GenerationStart,
+                // An unknown kind ends the segment, like an invalid head.
+                _ => break,
+            };
+            out.push(ScannedFrame {
+                segment: id,
+                offset: f.offset,
+                kind,
+                generation: f.generation,
+                seq: f.seq,
+                payload: f.payload,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// `(reap id, generation, seq, body)`.
+pub type ReapBody = (u64, u64, u64, Vec<u8>);
+
+/// Every valid reap body frame.
+pub fn reap_bodies(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<ReapBody>> {
+    let salt = read_salt(storage, dir)?;
+    let mut out = Vec::new();
+    for id in segment_ids(storage, &dir.join(REAP_DIR))? {
+        let path = dir.join(REAP_DIR).join(segment_name(id));
+        for f in walk(storage, &path, salt, true)? {
+            out.push((id, f.generation, f.seq, f.payload));
+        }
+    }
+    Ok(out)
+}
+
+struct RawFrame {
+    offset: u64,
+    kind: u8,
+    generation: u64,
+    seq: u64,
+    payload: Vec<u8>,
+}
+
+/// The salt field of the `generations` header, unchecked.
+fn read_salt(storage: &dyn Storage, dir: &Path) -> std::io::Result<u64> {
+    let mut salt = [0u8; 8];
+    storage.open(&dir.join(GENERATIONS), OpenMode::Read)?.read_exact_at(&mut salt, 16)?;
+    Ok(u64::from_le_bytes(salt))
+}
+
+/// Ids of the `.seg` files in `dir`, ascending; temp files are skipped.
+fn segment_ids(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<u64>> {
+    let mut ids: Vec<u64> = storage
+        .list(dir)?
+        .iter()
+        .filter_map(|name| match parse_segment_name(name) {
+            Some(SegName::Segment(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// Frames from just after the header until the first zero, invalid or damaged head, or one that overruns the file.
+fn walk(storage: &dyn Storage, path: &Path, salt: u64, expect_reap: bool) -> std::io::Result<Vec<RawFrame>> {
+    let file = storage.open(path, OpenMode::Read)?;
+    let len = file.len()?;
+    let mut out = Vec::new();
+    let mut offset = HEADER_LEN;
+    while offset + FRAME_HEAD as u64 <= len {
+        let mut head = [0u8; FRAME_HEAD];
+        file.read_exact_at(&mut head, offset)?;
+        let HeadParse::Frame { kind, len: payload_len, generation, seq, .. } = parse_head(&head, expect_reap) else {
+            break;
+        };
+        if u64::from(payload_len) > len - offset - FRAME_HEAD as u64 {
+            break;
+        }
+        let mut payload = vec![0u8; payload_len as usize];
+        file.read_exact_at(&mut payload, offset + FRAME_HEAD as u64)?;
+        if !check_frame(salt, &head, &payload) {
+            break;
+        }
+        out.push(RawFrame { offset, kind, generation, seq, payload });
+        offset += frame_len(payload_len as usize) as u64;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::frame::{
+        CheckpointState, FRAME_HEAD, MainFrame, Payload, Reaped, encode_main, encode_reap_body,
+    };
+    use crate::format::generations::Generations;
+    use crate::format::generations::mem::MemStorage;
+    use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
+    use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, segment_name, temp_name};
+    use crate::storage::OpenMode;
+
+    const SALT: u64 = 0x0123_4567_89ab_cdef;
+
+    /// Writes a segment: header, the given frame bytes, then `zeros` zero bytes.
+    fn write_segment(storage: &MemStorage, path: &Path, kind: SegmentKind, id: u64, frames: &[u8], zeros: usize) {
+        let header = SegmentHeader {
+            kind,
+            id,
+            salt: SALT,
+            activation: Some(Activation { generation: 1, first_seq: 1, activated_at: 1, expires_at: 0 }),
+        };
+        let f = storage.open(path, OpenMode::CreateNew).unwrap();
+        f.write_all_at(&header.encode(), 0).unwrap();
+        let mut body = frames.to_vec();
+        body.resize(frames.len() + zeros, 0);
+        f.write_all_at(&body, HEADER_LEN).unwrap();
+    }
+
+    fn setup() -> (MemStorage, &'static Path) {
+        let storage = MemStorage::default();
+        let dir = Path::new("/j");
+        storage.create_dir(dir).unwrap();
+        storage.create_dir(&dir.join(MAIN_DIR)).unwrap();
+        storage.create_dir(&dir.join(REAP_DIR)).unwrap();
+        Generations::create(&storage, &dir.join(GENERATIONS), SALT).unwrap();
+        (storage, dir)
+    }
+
+    #[test]
+    fn scan_main_reads_written_frames() {
+        let (storage, dir) = setup();
+        let main = dir.join(MAIN_DIR);
+        let cp = CheckpointState { certified_seq: 3, ..Default::default() };
+        let mut seg1 = Vec::new();
+        encode_main(SALT, &MainFrame { generation: 1, seq: 0, payload: Payload::Checkpoint(cp) }, &mut seg1);
+        let rec_at = HEADER_LEN + seg1.len() as u64;
+        encode_main(SALT, &MainFrame { generation: 1, seq: 1, payload: Payload::Record(b"hello") }, &mut seg1);
+        let mut seg2 = Vec::new();
+        let reaped = Reaped { through: 2, clock_reading: 5 };
+        encode_main(SALT, &MainFrame { generation: 1, seq: 0, payload: Payload::Reaped(reaped) }, &mut seg2);
+        // After a damaged frame, nothing more in the segment is read.
+        let mut bad = Vec::new();
+        encode_main(SALT, &MainFrame { generation: 1, seq: 2, payload: Payload::Record(b"bad") }, &mut bad);
+        bad[FRAME_HEAD] ^= 1;
+        seg2.extend_from_slice(&bad);
+        encode_main(SALT, &MainFrame { generation: 1, seq: 3, payload: Payload::Record(b"after") }, &mut seg2);
+
+        // Written out of id order; a temp file is ignored.
+        write_segment(&storage, &main.join(segment_name(2)), SegmentKind::Main, 2, &seg2, 64);
+        write_segment(&storage, &main.join(segment_name(1)), SegmentKind::Main, 1, &seg1, 64);
+        write_segment(&storage, &main.join(temp_name(3)), SegmentKind::Main, 3, &seg1, 64);
+
+        let frames = scan_main(&storage, dir).unwrap();
+        let summary: Vec<_> = frames.iter().map(|f| (f.segment, f.offset, f.kind, f.generation, f.seq)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, HEADER_LEN, ScannedKind::Checkpoint, 1, 0),
+                (1, rec_at, ScannedKind::Record, 1, 1),
+                (2, HEADER_LEN, ScannedKind::Reaped, 1, 0),
+            ]
+        );
+        assert_eq!(frames[1].payload, b"hello");
+        assert_eq!(frames[0].payload.len(), 56);
+        assert_eq!(frames[2].payload.len(), 16);
+    }
+
+    #[test]
+    fn reap_bodies_reads_valid_bodies() {
+        let (storage, dir) = setup();
+        let reap = dir.join(REAP_DIR);
+        let mut seg = Vec::new();
+        encode_reap_body(SALT, 1, 4, b"one", &mut seg);
+        encode_reap_body(SALT, 1, 6, b"", &mut seg);
+        write_segment(&storage, &reap.join(segment_name(9)), SegmentKind::Reap, 9, &seg, 32);
+        let mut seg = Vec::new();
+        encode_reap_body(SALT ^ 1, 1, 7, b"wrong salt", &mut seg);
+        write_segment(&storage, &reap.join(segment_name(11)), SegmentKind::Reap, 11, &seg, 0);
+        assert_eq!(reap_bodies(&storage, dir).unwrap(), vec![(9, 1, 4, b"one".to_vec()), (9, 1, 6, vec![])]);
+    }
+}
