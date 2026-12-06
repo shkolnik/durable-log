@@ -15,13 +15,15 @@ use crate::state::Visible;
 /// Reads a journal from a position onward and waits for new records. Made by [`Journal::follow`].
 ///
 /// How a follower ends:
-/// - Closed: [`Follower::next_batch`] returns `Ok(None)` only after it returned every record that became visible
-///   before the journal closed.
+/// - Closed while another [`Journal`] handle is alive: [`Follower::next_batch`] returns `Ok(None)` only after it
+///   returned every record that became visible before the journal closed.
 /// - Failed: `Err(Failed)` comes only after every record that was visible when the follower saw the failure was
 ///   returned. The writer may still publish one batch that was already in the file as the journal failed. Each
-///   call reads before it reports the end, so a later call returns that batch, then `Err(Failed)` again.
-/// - Every [`Journal`] handle dropped: `Ok(None)` at once. With the journal gone the follower cannot read, so
-///   records it had not read yet are not returned.
+///   call reads before it reports the end, so a later `next_batch` returns that batch, then `Err(Failed)` again;
+///   after `Err(Failed)`, a further `changed()` returns `Ok(true)` if a batch was published since.
+/// - Every [`Journal`] handle dropped, including by `close` on the last handle: `Ok(None)` at once. With the
+///   journal gone the follower cannot read, so records it had not read yet are not returned. They are on disk;
+///   a follower that must see them all keeps a handle open until it is caught up, or reads them after reopening.
 ///
 /// `Corrupt`, `UnknownPosition` and `PositionLost` leave the cursor where it was, so the next call returns the same
 /// error.
@@ -32,8 +34,8 @@ pub struct Follower {
 }
 
 impl Journal {
-    /// A follower that starts at `start`. It does not keep the journal alive: once the journal is closed, or every
-    /// handle is dropped, it ends.
+    /// A follower that starts at `start`. It does not keep the journal alive: once every handle is dropped, or `close`
+    /// runs on the last one, it ends at once, without the records it has not read yet. See [`Follower`].
     pub fn follow(&self, start: Start) -> Follower {
         let rx = self.inner.shared.visible.subscribe();
         Follower { inner: Arc::downgrade(&self.inner), rx, cursor: start }
@@ -57,7 +59,8 @@ fn end_of(inner: &Inner) -> End {
 
 impl Follower {
     /// The next batch of records (default [`Limits`]), waiting while there is none. `Ok(None)` once the journal is
-    /// closed and every visible record was returned, or once every handle was dropped. `Err(Failed)` once the
+    /// closed and every visible record was returned (when another handle is alive), or at once when every handle
+    /// was dropped. `Err(Failed)` once the
     /// journal failed and every visible record was returned. See [`Follower`] for the exact end rules.
     ///
     /// The file reads run under `tokio::task::spawn_blocking`, so a cold read never blocks an async worker. Cancel

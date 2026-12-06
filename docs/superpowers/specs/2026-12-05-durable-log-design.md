@@ -463,8 +463,10 @@ segment or a spare. Without it, open fails with `NoSpace`; the inspector still r
   (the crate's default `tokio-rt` feature; it uses the caller's runtime and starts none), so a cold read never blocks
   an async worker. Without the feature, `Follower` offers `changed().await` (no I/O) and a blocking `read_batch()`.
   A follower ends (`None` on close, `Failed` on failure) only after it returned every record visible when it saw
-  the end. It reads the lifecycle before it checks the watch a last time. Each call reads before it reports the
-  end, so a batch the writer publishes as the journal fails comes on a later call.
+  the end, while a journal handle is alive. It reads the lifecycle before it checks the watch a last time. Each call
+  reads before it reports the end, so a batch the writer publishes as the journal fails comes on a later call. When
+  every handle is gone (including `close` on the last one) a follower ends at once, since it cannot read; the
+  records it had not read are on disk for a reader after reopen. Followers never keep the journal alive (section 12).
 - Index and memory bound: the catalog costs 32 bytes per main segment (100 GiB of history in 32 MiB segments is 3,200
   segments, about 100 KB). Finding a position reads within one segment from its start. A per-segment sparse index
   (entries at least 64 KiB apart, so at most `segment_size / 64 KiB + 1` per segment, 16 bytes each, about 8 KiB

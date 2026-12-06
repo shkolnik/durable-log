@@ -1268,8 +1268,8 @@ published just before close or failure is returned before the end (new failure p
 `Follower` documents how it ends and that read errors repeat at the same cursor. The long run found
 `follower_does_not_keep_journal_alive` flaky (36 of 960 loaded runs, from before these fixes): a thread's captured
 state outlives its exit report, so the watch's sender could still be alive and changed. `changed` now returns
-`Ok(false)` first when every handle is gone. A sync pass drops its file handles
-before it publishes, so `handle_cache_is_bounded` reads a settled baseline. A walk keeps index notes at the index
+`Ok(false)` first when every handle is gone. A sync pass drops its file handles before it publishes, so
+`handle_cache_is_bounded` reads a settled baseline. A walk keeps index notes at the index
 spacing; index lists start only from the segment start and grow only without gaps; a walk that reaches the visible
 end must have passed the last visible record. The new tests are in the gate 4 test lists and teeth table. The long
 run also found `reads_after_failed` flaky (2 of 960 loaded runs): the kick-only pass after the barrier's

@@ -501,8 +501,10 @@ impl HandleCache {
 /// `cap` most recently used segments (`index_cache_segments`), so the index holds at most
 /// `cap * (segment_size / 64 KiB + 1)` entries.
 ///
-/// A segment's entries start at the segment start and have no holes: only a walk that began at the segment start
-/// starts a list, and only a walk that began at or before the list's last entry extends it.
+/// A segment's entries start at the segment start and cover it without holes: only a walk that began at the segment
+/// start starts a list, and only a walk that began at or before the list's last entry extends it. If a list is
+/// evicted and rebuilt during a walk, two entries can end up more than 64 KiB apart; a lookup then reads a little
+/// more, and results stay correct.
 ///
 /// With a segment's index evicted, or `index_cache_segments = 0`, a read in it walks from the segment start again,
 /// on every batch.
