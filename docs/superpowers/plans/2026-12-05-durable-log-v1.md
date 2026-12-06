@@ -713,8 +713,9 @@ Behavior:
   3. The sync thread, seeing "drained", runs its final pass: sync, `Checkpoint` request, sync again so the
      `Checkpoint` is on disk, then sets `Shared::sync_done`, sends `Wake` and exits.
   4. The writer, seeing `sync_done` with empty slots, exits.
-  5. Each thread sends on a oneshot as it exits; `close` awaits them all, then drops `LOCK`. The first error is the
-     result.
+  5. Each thread reports its exit to one shared completion signal. Every `close` call, from any clone, waits on it;
+     `LOCK` is dropped only after all threads exit, so a second or cancelled `close` cannot return early (gate 2
+     review M2). The first error is the result.
 - `Drop` of the last handle: set `Closing`, `send(Stop)`, return. Threads finish on their own; `ThreadTracker` sees
   them exit.
 - Every thread body runs under `catch_unwind`; panic or early return -> `shared.fail`; the thread's `ThreadGuard`
@@ -1127,12 +1128,14 @@ does every claim say measured or inferred?
 
 **Files:** `qualify/overlayfs.sh`, `qualify/xfs-loop.sh`, `qualify/dm-log-writes.sh`, `qualify/README.md`.
 
-- [ ] `overlayfs.sh`: runs the crate's real-storage tests, `crash_process`, and a 30 s bench run inside a Docker
-  container whose working directory is on the container's overlay filesystem; prints `fs_type`. Run it; keep the
-  output.
-- [ ] `xfs-loop.sh` and `dm-log-writes.sh` (need root): loop device, `mkfs.xfs` or ext4, `crash_process`, a bench
-  run including stable-pages behavior (spec 16); `dm-log-writes` replays to every flush point and opens the journal
-  at each, checking the witness. Run if a root machine is available; otherwise the results say not run, and why.
+- [ ] Owner decision (2026-12-05): these run inside a QEMU system guest (`qemu-system-x86_64`, KVM when available),
+  where the test is root; the host needs no root and no Docker. Keep the guest suite to what needs a real kernel
+  filesystem under failure; everything else stays on the simulated disk in normal CI.
+- [ ] `overlayfs.sh`: in the guest, mounts an overlay filesystem (as Docker does) and runs the crate's real-storage
+  tests and `crash_process` on it; prints `fs_type`. Run it; keep the output.
+- [ ] `xfs-loop.sh` and `dm-log-writes.sh`: in the guest, `mkfs.xfs` or ext4 on a virtual disk, `crash_process`, and
+  stable-pages behavior (spec 16); `dm-log-writes` replays to every flush point and opens the journal at each,
+  checking the witness. A guest kill (QEMU process killed) gives a whole-machine crash for random-timing runs.
 - [ ] Commit scripts and outputs under `docs/results/phase1-data/qualify/`.
 
 ### Unit C (parallel): docs, CI and results
