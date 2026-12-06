@@ -137,7 +137,8 @@ impl Journal {
 
     /// `append`, running `observer` on the writer thread with the assigned position before the reply. The observer
     /// must be quick and must not block. If it panics, the record is refused with `ObserverPanicked` and takes no
-    /// position.
+    /// position. An observer whose drop panics fails the journal: an append refused after acceptance drops its
+    /// observer unrun on the writer thread.
     pub async fn append_observed(
         &self,
         record: Vec<u8>,
