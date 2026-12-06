@@ -814,3 +814,30 @@ fn nospace_refuses_requests_queued_behind() {
     fx.sim.clear_faults();
     fx.close().unwrap();
 }
+
+/// Review minor 1: an observer may hand its position to a barrier before the record is visible. That position is
+/// issued, not unknown: the barrier waits for it to become visible, then durable.
+#[test]
+fn wait_durable_accepts_a_position_its_observer_holds() {
+    let fx = open(29, Options::default());
+    let (pos_tx, pos_rx) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel::<()>();
+    let observer = move |p: Position| {
+        let _ = pos_tx.send(p);
+        let _ = go_rx.recv();
+    };
+    let j = fx.journal.clone();
+    let append = fx.rt.spawn(async move { j.append_observed(record(29, 0), Class::Durable, observer).await });
+    let p = pos_rx.recv_timeout(HANG).expect("the observer never ran");
+    let mut barrier = Box::pin(fx.journal.wait_durable(p));
+    let early = poll_once(barrier.as_mut());
+    assert!(early.is_pending(), "a barrier on a position its observer holds returned {early:?}");
+    // Past what any observer was offered is still unknown.
+    let next = g1(seq(p) + 1);
+    assert!(matches!(fx.block(fx.journal.wait_durable(next)), Err(Error::UnknownPosition(q)) if q == next));
+    go.send(()).unwrap();
+    assert_eq!(fx.block(append).unwrap().unwrap(), p);
+    fx.block(barrier).unwrap();
+    assert!(fx.journal.durable() >= Some(p));
+    fx.close().unwrap();
+}

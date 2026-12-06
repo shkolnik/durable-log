@@ -3,7 +3,7 @@
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::clock::{JournalClock, Kick};
@@ -242,6 +242,7 @@ fn new_shared() -> Arc<Shared> {
         synced: Synced::default(),
         checkpoint_wanted: AtomicBool::new(false),
         certify_wanted: AtomicBool::new(false),
+        offered: AtomicU64::new(0),
         main_full: AtomicBool::new(false),
         drained: AtomicBool::new(false),
         sync_done: AtomicBool::new(false),

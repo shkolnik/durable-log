@@ -158,10 +158,13 @@ impl Journal {
     /// issued.
     pub async fn wait_durable(&self, position: Position) -> Result<()> {
         let inner = &self.inner;
-        let next_seq = match inner.shared.visible.borrow().last {
+        let visible_next = match inner.shared.visible.borrow().last {
             Some(last) if last.generation() == inner.generation => last.seq() + 1,
             _ => inner.generations.entries.last().map_or(1, |e| e.first_seq),
         };
+        // A position an observer holds may not be visible yet; it is issued all the same.
+        let offered = inner.shared.offered.load(Ordering::SeqCst);
+        let next_seq = if offered > 0 { visible_next.max(offered + 1) } else { visible_next };
         match inner.generations.classify(position, next_seq) {
             PosClass::Unknown => return Err(Error::UnknownPosition(position)),
             PosClass::Lost { ended_at } => {
@@ -170,6 +173,18 @@ impl Journal {
             // An earlier generation's surviving records were certified by recovery.
             PosClass::Survived if position.generation() < inner.generation => return Ok(()),
             PosClass::Survived => {}
+        }
+        // Until the record is visible, a sync cannot capture it, so the barrier's certify request waits for that.
+        let mut visible = inner.shared.visible.subscribe();
+        loop {
+            // Read before the state checks: a failure or close after this read also changes `visible`.
+            if visible.borrow_and_update().last >= Some(position) {
+                break;
+            }
+            inner.shared.check_open_or_closing()?;
+            if visible.changed().await.is_err() {
+                return Err(Error::Closed);
+            }
         }
         let mut rx = inner.shared.durable.subscribe();
         let mut kicked = false;

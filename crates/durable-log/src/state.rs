@@ -209,6 +209,9 @@ pub(crate) struct Shared {
     /// [`Shared::want_certify`]; the sync thread consumes it as it wakes. A pass woken without it (and without a
     /// timer tick) only syncs.
     pub certify_wanted: AtomicBool,
+    /// The highest seq of this generation offered to an observer, stored by the writer before it calls the observer.
+    /// The observer may hand the position to a barrier before the record is visible; it is issued, not unknown.
+    pub offered: AtomicU64,
     /// The preparer reported the disk full for main spares; admission refuses with `NoSpace` (spec 6.3).
     pub main_full: AtomicBool,
     /// Close step 2: the writer drained its queue. Set by the writer, then it kicks `sync_kick`.
@@ -312,6 +315,15 @@ impl Shared {
         match &*lock(&self.lifecycle) {
             Lifecycle::Open => Ok(()),
             Lifecycle::Closing | Lifecycle::Closed => Err(Error::Closed),
+            Lifecycle::Failed(cause) => Err(Error::Failed(cause.clone())),
+        }
+    }
+
+    /// `Ok` while `Open` or `Closing` (the threads still run); else `Closed` or `Failed`.
+    pub fn check_open_or_closing(&self) -> Result<()> {
+        match &*lock(&self.lifecycle) {
+            Lifecycle::Open | Lifecycle::Closing => Ok(()),
+            Lifecycle::Closed => Err(Error::Closed),
             Lifecycle::Failed(cause) => Err(Error::Failed(cause.clone())),
         }
     }

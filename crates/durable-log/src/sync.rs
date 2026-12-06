@@ -297,6 +297,7 @@ mod tests {
             synced: Synced::default(),
             checkpoint_wanted: AtomicBool::new(false),
             certify_wanted: AtomicBool::new(false),
+            offered: AtomicU64::new(0),
             main_full: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),
