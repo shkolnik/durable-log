@@ -335,7 +335,8 @@ fn handle_cache_is_bounded() {
     options.open_files = 4;
     let fx = open(8, options);
     let mut want = fill_to_segment(&fx, 20);
-    // Sync, so the writer's bookkeeping lets go of the old segments' handles.
+    // A barrier: it returns at the publish, and by then the book and the sync pass let go of the old segments'
+    // handles (the pass drops them before it publishes).
     let p = fx.block(fx.journal.append_durable(b"synced".to_vec(), Class::Durable)).unwrap();
     want.push((p, b"synced".to_vec()));
     let baseline = fx.sim.open_handles();
