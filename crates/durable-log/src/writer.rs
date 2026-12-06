@@ -307,6 +307,13 @@ impl Writer {
             return false;
         }
         self.end += buf.len() as u64;
+        // The frames are in the file but not yet visible: readers must not return them (gate 4 tests).
+        if let Err(e) = hit(&self.env.failpoints, "writer.before_publish") {
+            self.fail_io("before publish", self.active_path(), e);
+            self.refuse_done();
+            buf.clear();
+            return false;
+        }
         let at = FrameAt { segment_id: self.active.id, end_offset: self.end };
         let trigger = {
             let mut book = lock(&self.shared.book);

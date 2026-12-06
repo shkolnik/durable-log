@@ -1,13 +1,533 @@
-//! Reads, the handle cache and the sparse index. Filled in by gate 4.
+//! Reads (spec 10): batches from a position onward, the handle cache and the sparse index.
+//!
+//! A read loads the visible state first, then the catalog, so the catalog covers everything visible. Segments below
+//! the visible segment are sealed: their frames run to a zero head, and the next segment's first seq continues
+//! them. In the visible segment a read never parses past the visible end offset, so a frame being written cannot
+//! look like corruption, and a record on file but not yet visible is never returned.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::error::{CorruptDetail, Error, Result};
+use crate::format::frame::{FRAME_HEAD, FrameKind, HeadParse, Payload, check_frame, decode_payload, parse_head};
+use crate::format::generations::PosClass;
+use crate::format::header::HEADER_LEN;
+use crate::format::names::{MAIN_DIR, segment_name};
+use crate::journal::{Class, Inner, Journal};
 use crate::options::Options;
+use crate::position::{Generation, Position};
+use crate::state::SegMeta;
+use crate::storage::{OpenMode, StorageFile};
 
-/// Reader state kept in the journal's `Inner`. Gate 4 adds its fields.
-pub(crate) struct ReadState;
+/// Where a read starts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Start {
+    /// The oldest record in the journal.
+    Beginning,
+    /// The record at this position, then the ones after it.
+    At(Position),
+    /// The records after this position.
+    After(Position),
+}
+
+/// Caps on one batch. A batch holds at least one record when any is visible past its start, even if that record
+/// alone is larger than `max_bytes`; a `max_records` of 0 counts as 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Limits {
+    pub max_records: usize,
+    /// The sum of the records' byte lengths.
+    pub max_bytes: usize,
+}
+
+impl Default for Limits {
+    /// 1,000 records, 4 MiB.
+    fn default() -> Self {
+        Limits { max_records: 1000, max_bytes: 4 << 20 }
+    }
+}
+
+/// Records read, oldest first, and where to continue.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Batch {
+    pub records: Vec<Record>,
+    /// `After` the last record returned; the start itself when nothing was returned.
+    pub next: Start,
+}
+
+/// One record as read.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Record {
+    pub position: Position,
+    pub class: Class,
+    pub bytes: Vec<u8>,
+    /// Whether the record was certified durable when it was read.
+    pub durable: bool,
+}
+
+impl Journal {
+    /// Reads the visible records from `start` onward, up to `limits`.
+    ///
+    /// Blocking: it reads files (`pread`). Tokio callers wrap it in `tokio::task::spawn_blocking`, or use
+    /// [`Journal::follow`]. It works also after the journal failed or closed: records already visible stay readable.
+    ///
+    /// Errors: `UnknownPosition` for a position this journal never issued; `PositionLost` for one lost in a crash;
+    /// `Corrupt` when the read meets damaged data (never a short or empty result instead); `Io`.
+    pub fn read(&self, start: Start, limits: Limits) -> Result<Batch> {
+        read_batch(&self.inner, &start, &limits)
+    }
+
+    /// The last visible record, if any. Blocking, like [`Journal::read`].
+    pub fn latest(&self) -> Result<Option<Record>> {
+        let Some(last) = self.inner.shared.visible.borrow().last else {
+            return Ok(None);
+        };
+        let batch = read_batch(&self.inner, &Start::At(last), &Limits { max_records: 1, max_bytes: 0 })?;
+        Ok(batch.records.into_iter().next())
+    }
+}
+
+/// Bytes read per chunk; also the sparse index's spacing.
+const CHUNK: u64 = 64 << 10;
+
+/// One batch (spec 10). Shared by [`Journal::read`] and followers.
+pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Result<Batch> {
+    let shared = &inner.shared;
+    // Visible first, then the catalog: the catalog then covers every visible segment.
+    let visible = *shared.visible.borrow();
+    let catalog = lock(&shared.catalog).clone();
+    let durable = shared.durable.borrow().durable;
+    let empty = Batch { records: Vec::new(), next: *start };
+
+    let target = match start {
+        Start::Beginning => None,
+        Start::At(p) => {
+            check_position(inner, *p)?;
+            Some(p.seq())
+        }
+        Start::After(p) => {
+            check_position(inner, *p)?;
+            Some(p.seq() + 1)
+        }
+    };
+    let Some(last) = visible.last else {
+        return Ok(empty);
+    };
+    let segments: Vec<SegMeta> = catalog.main.iter().filter(|s| s.id <= visible.segment_id).copied().collect();
+    let Some(first) = segments.first() else {
+        return Ok(empty);
+    };
+    let target = target.unwrap_or(first.first_seq);
+    if target > last.seq() {
+        return Ok(empty);
+    }
+    // The last segment whose first seq is at or below the target holds it.
+    let Some(mut i) = segments.iter().rposition(|s| s.first_seq <= target) else {
+        return Err(Error::UnknownPosition(Position::new(Generation::new(first.generation), target)));
+    };
+
+    let max_records = limits.max_records.max(1);
+    let mut walk = Walk {
+        inner,
+        records: Vec::new(),
+        bytes: 0,
+        target,
+        expect_at: match start {
+            Start::At(p) => Some(*p),
+            _ => None,
+        },
+        max_records,
+        max_bytes: limits.max_bytes,
+        durable,
+        done: false,
+    };
+    let (mut offset, mut expected, mut generation) = inner.read.index_lookup(segments[i], target);
+    loop {
+        let seg = segments[i];
+        let sealed = seg.id < visible.segment_id;
+        let limit = if sealed { seg.size } else { visible.end_offset };
+        let end = walk.segment(seg, sealed, limit, offset, expected, generation)?;
+        if walk.done || !sealed {
+            break;
+        }
+        // The end of a sealed segment: the next segment's first seq must continue its frames.
+        let next = segments.get(i + 1).copied();
+        match next {
+            Some(n) if n.id == seg.id + 1 && n.first_seq == end.next_seq => {}
+            _ => {
+                let detail = match next {
+                    Some(n) => format!(
+                        "sealed segment {} ends before seq {}, but segment {} starts at seq {}",
+                        seg.id, end.next_seq, n.id, n.first_seq
+                    ),
+                    None => format!("sealed segment {} has no successor", seg.id),
+                };
+                return Err(corrupt(&seg_path(inner, seg.id), end.offset, None, detail));
+            }
+        }
+        i += 1;
+        offset = HEADER_LEN;
+        expected = end.next_seq;
+        generation = Some(segments[i].generation);
+    }
+    let next = match walk.records.last() {
+        Some(r) => Start::After(r.position),
+        None => *start,
+    };
+    Ok(Batch { records: walk.records, next })
+}
+
+/// `UnknownPosition` or `PositionLost` for a position that was never issued or did not survive (spec 11).
+fn check_position(inner: &Inner, position: Position) -> Result<()> {
+    let visible_next = match inner.shared.visible.borrow().last {
+        Some(last) if last.generation() == inner.generation => last.seq() + 1,
+        _ => inner.generations.entries.last().map_or(1, |e| e.first_seq),
+    };
+    // A position an observer holds is issued even before it is visible.
+    let offered = inner.shared.offered.load(Ordering::SeqCst);
+    let next_seq = if offered > 0 { visible_next.max(offered + 1) } else { visible_next };
+    match inner.generations.classify(position, next_seq) {
+        PosClass::Survived => Ok(()),
+        PosClass::Unknown => Err(Error::UnknownPosition(position)),
+        PosClass::Lost { ended_at } => Err(Error::PositionLost { position, generation_ended_at: ended_at }),
+    }
+}
+
+/// Where a segment's walk stopped.
+struct SegEnd {
+    offset: u64,
+    next_seq: u64,
+}
+
+/// One batch's walk over frames.
+struct Walk<'a> {
+    inner: &'a Inner,
+    records: Vec<Record>,
+    bytes: usize,
+    /// Records below this seq are skipped.
+    target: u64,
+    /// For `Start::At`: the record at the target seq must have this position.
+    expect_at: Option<Position>,
+    max_records: usize,
+    max_bytes: usize,
+    durable: Option<Position>,
+    /// The limits are reached.
+    done: bool,
+}
+
+impl Walk<'_> {
+    /// Walks one segment from `offset`, where the next record has seq `expected`, to `limit`, or until the batch is
+    /// full. `generation` is the current generation, or `None` when the walk resumes at an index entry (the record
+    /// there sets it).
+    fn segment(
+        &mut self,
+        seg: SegMeta,
+        sealed: bool,
+        limit: u64,
+        mut offset: u64,
+        mut expected: u64,
+        mut generation: Option<u64>,
+    ) -> Result<SegEnd> {
+        let inner = self.inner;
+        let path = seg_path(inner, seg.id);
+        // Pinned for this segment's walk; it stays open after an eviction until the walk moves on.
+        let file = inner.read.handle(inner, seg.id, &path)?;
+        let mut reader = ChunkReader { file: &*file, path: &path, limit, buf: Vec::new(), at: 0 };
+        let salt = inner.generations.salt;
+        let mut noted = Vec::new();
+        let result = loop {
+            if offset + FRAME_HEAD as u64 > limit {
+                if sealed || offset == limit {
+                    break Ok(SegEnd { offset, next_seq: expected });
+                }
+                break Err(corrupt(&path, offset, None, "a frame crosses the visible end".into()));
+            }
+            let head: [u8; FRAME_HEAD] = reader.bytes(offset, FRAME_HEAD as u64)?.try_into().unwrap();
+            let (kind, codec, len, frame_gen, seq) = match parse_head(&head, false) {
+                HeadParse::Frame { kind, codec, len, generation, seq } => (kind, codec, len, generation, seq),
+                // The end of a sealed segment's frames.
+                HeadParse::Zero if sealed => break Ok(SegEnd { offset, next_seq: expected }),
+                HeadParse::Zero => break Err(corrupt(&path, offset, None, "zeros before the visible end".into())),
+                HeadParse::Invalid => break Err(corrupt(&path, offset, None, "not a frame".into())),
+            };
+            let at = Position::new(Generation::new(frame_gen), seq);
+            let flen = (FRAME_HEAD as u64 + u64::from(len)).next_multiple_of(8);
+            // Checked against the bytes left before anything is allocated.
+            if u64::from(len) > limit - offset - FRAME_HEAD as u64 {
+                break Err(corrupt(&path, offset, Some(at), format!("frame length {len} runs past the end")));
+            }
+            let frame = reader.bytes(offset, FRAME_HEAD as u64 + u64::from(len))?;
+            let payload = &frame[FRAME_HEAD..];
+            if !check_frame(salt, &head, payload) {
+                break Err(corrupt(&path, offset, Some(at), "bad frame checksum".into()));
+            }
+            if codec != 0 {
+                break Err(unsupported(&path, format!("frame codec {codec} at offset {offset}")));
+            }
+            let Some(decoded) = decode_payload(kind, payload) else {
+                if kind > FrameKind::GenerationStart as u8 || kind == 0 {
+                    break Err(unsupported(&path, format!("frame kind {kind} at offset {offset}")));
+                }
+                break Err(corrupt(&path, offset, Some(at), format!("frame kind {kind} with a bad payload size")));
+            };
+            match decoded {
+                Payload::Record(bytes) => {
+                    match generation {
+                        Some(g) if g != frame_gen => {
+                            break Err(corrupt(
+                                &path,
+                                offset,
+                                Some(at),
+                                format!("record of generation {frame_gen} in generation {g}"),
+                            ));
+                        }
+                        _ => generation = Some(frame_gen),
+                    }
+                    if seq != expected {
+                        break Err(corrupt(
+                            &path,
+                            offset,
+                            Some(at),
+                            format!("seq {seq} where {expected} was expected"),
+                        ));
+                    }
+                    noted.push((seq, offset));
+                    if seq >= self.target {
+                        if seq == self.target
+                            && let Some(want) = self.expect_at
+                            && want != at
+                        {
+                            break Err(corrupt(
+                                &path,
+                                offset,
+                                Some(at),
+                                format!("the record at seq {seq} is not {want}"),
+                            ));
+                        }
+                        if !self.records.is_empty() && self.bytes + bytes.len() > self.max_bytes {
+                            self.done = true;
+                            break Ok(SegEnd { offset, next_seq: expected });
+                        }
+                        self.bytes += bytes.len();
+                        self.records.push(Record {
+                            position: at,
+                            class: Class::Durable,
+                            bytes: bytes.to_vec(),
+                            durable: Some(at) <= self.durable,
+                        });
+                        if self.records.len() >= self.max_records {
+                            self.done = true;
+                            break Ok(SegEnd { offset: offset + flen, next_seq: expected + 1 });
+                        }
+                    }
+                    expected += 1;
+                }
+                // Gate 5: reapable records.
+                Payload::ReapRef(_) => {
+                    break Err(unsupported(&path, "reading reapable records arrives in gate 5".into()));
+                }
+                Payload::Checkpoint(_) | Payload::Reaped(_) => {}
+                Payload::GenerationStart(start) => {
+                    if generation.is_some_and(|g| frame_gen < g) || start.first_seq != expected {
+                        break Err(corrupt(&path, offset, None, "a GenerationStart out of order".into()));
+                    }
+                    generation = Some(frame_gen);
+                }
+            }
+            offset += flen;
+        };
+        inner.read.index_note(seg.id, &noted);
+        result
+    }
+}
+
+/// Positional reads of one segment in chunks of [`CHUNK`] bytes, never past `limit`.
+struct ChunkReader<'a> {
+    file: &'a dyn StorageFile,
+    path: &'a Path,
+    limit: u64,
+    buf: Vec<u8>,
+    /// The file offset of `buf[0]`.
+    at: u64,
+}
+
+impl ChunkReader<'_> {
+    /// `len` bytes at `offset`; the caller keeps `offset + len <= limit`. One read when they are not buffered.
+    fn bytes(&mut self, offset: u64, len: u64) -> Result<&[u8]> {
+        let end = offset + len;
+        if offset < self.at || end > self.at + self.buf.len() as u64 {
+            let want = len.max(CHUNK).min(self.limit - offset);
+            self.buf.resize(want as usize, 0);
+            self.file
+                .read_exact_at(&mut self.buf, offset)
+                .map_err(|source| Error::Io { path: self.path.to_path_buf(), source })?;
+            self.at = offset;
+        }
+        let from = (offset - self.at) as usize;
+        Ok(&self.buf[from..from + len as usize])
+    }
+}
+
+fn seg_path(inner: &Inner, id: u64) -> PathBuf {
+    inner.dir.join(MAIN_DIR).join(segment_name(id))
+}
+
+fn corrupt(path: &Path, offset: u64, position: Option<Position>, detail: String) -> Error {
+    Error::Corrupt(Box::new(CorruptDetail { path: path.to_path_buf(), offset, position, detail }))
+}
+
+fn unsupported(path: &Path, detail: String) -> Error {
+    Error::UnsupportedFormat { path: path.to_path_buf(), detail }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reader state kept in the journal's `Inner`: the handle cache and the sparse index.
+pub(crate) struct ReadState {
+    handles: Mutex<HandleCache>,
+    index: Mutex<SparseIndex>,
+}
 
 impl ReadState {
     pub(crate) fn new(options: &Options) -> ReadState {
-        let _ = options;
-        ReadState
+        ReadState {
+            handles: Mutex::new(HandleCache { cap: options.open_files, files: Vec::new() }),
+            index: Mutex::new(SparseIndex { cap: options.index_cache_segments, segments: Vec::new() }),
+        }
+    }
+
+    /// A read handle on main segment `id`, from the cache or newly opened (outside the lock).
+    fn handle(&self, inner: &Inner, id: u64, path: &Path) -> Result<Arc<dyn StorageFile>> {
+        if let Some(file) = lock(&self.handles).get(id) {
+            return Ok(file);
+        }
+        let file = inner
+            .env
+            .storage
+            .open(path, OpenMode::Read)
+            .map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
+        Ok(lock(&self.handles).insert(id, file))
+    }
+
+    /// Where to start looking for `target` in `seg`: `(offset, seq of the record there, generation)`. The segment
+    /// start (with the segment's generation) when no index entry is at or below the target.
+    fn index_lookup(&self, seg: SegMeta, target: u64) -> (u64, u64, Option<u64>) {
+        match lock(&self.index).lookup(seg.id, target) {
+            Some((seq, offset)) => (offset, seq, None),
+            None => (HEADER_LEN, seg.first_seq, Some(seg.generation)),
+        }
+    }
+
+    /// Record frames a walk passed, in order: `(seq, offset)`.
+    fn index_note(&self, id: u64, seen: &[(u64, u64)]) {
+        if !seen.is_empty() {
+            lock(&self.index).note(id, seen);
+        }
+    }
+}
+
+/// Read handles on main segments, least recently used first, at most `cap` (spec 10: `open_files`). A reader pins
+/// the handle it uses, so an evicted handle closes when its last reader lets go.
+pub(crate) struct HandleCache {
+    cap: usize,
+    files: Vec<(u64, Arc<dyn StorageFile>)>,
+}
+
+impl HandleCache {
+    fn get(&mut self, id: u64) -> Option<Arc<dyn StorageFile>> {
+        let i = self.files.iter().position(|(k, _)| *k == id)?;
+        let entry = self.files.remove(i);
+        let file = entry.1.clone();
+        self.files.push(entry);
+        Some(file)
+    }
+
+    /// Inserts `file` unless another reader got there first; returns the cached handle.
+    fn insert(&mut self, id: u64, file: Arc<dyn StorageFile>) -> Arc<dyn StorageFile> {
+        if let Some(existing) = self.get(id) {
+            return existing;
+        }
+        self.files.push((id, file.clone()));
+        while self.files.len() > self.cap {
+            self.files.remove(0);
+        }
+        file
+    }
+}
+
+/// Per main segment, the start of a record frame about every 64 KiB, `(seq, offset)` (16 bytes each, 8 KiB for a
+/// full 32 MiB segment), built as reads walk the segment. Kept for the `cap` most recently used segments
+/// (`index_cache_segments`), so its memory is bounded by `cap * segment_size / 64 KiB * 16` bytes.
+pub(crate) struct SparseIndex {
+    cap: usize,
+    segments: Vec<(u64, Vec<(u64, u64)>)>,
+}
+
+impl SparseIndex {
+    /// The last entry at or below `target`.
+    fn lookup(&mut self, id: u64, target: u64) -> Option<(u64, u64)> {
+        let i = self.segments.iter().position(|(k, _)| *k == id)?;
+        let entry = self.segments.remove(i);
+        let found = entry.1.iter().rev().find(|(seq, _)| *seq <= target).copied();
+        self.segments.push(entry);
+        found
+    }
+
+    /// Adds entries past the last one, at least [`CHUNK`] apart. Every walk starts at the segment start or at an
+    /// entry, so each record frame it passed is a valid place to resume.
+    fn note(&mut self, id: u64, seen: &[(u64, u64)]) {
+        if self.cap == 0 {
+            return;
+        }
+        let i = match self.segments.iter().position(|(k, _)| *k == id) {
+            Some(i) => i,
+            None => {
+                self.segments.push((id, Vec::new()));
+                self.segments.len() - 1
+            }
+        };
+        let mut entry = self.segments.remove(i);
+        for &(seq, offset) in seen {
+            match entry.1.last() {
+                Some(&(_, last)) if offset < last + CHUNK => {}
+                _ => entry.1.push((seq, offset)),
+            }
+        }
+        self.segments.push(entry);
+        while self.segments.len() > self.cap {
+            self.segments.remove(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_index_spacing_and_lru() {
+        let mut index = SparseIndex { cap: 2, segments: Vec::new() };
+        let seen: Vec<(u64, u64)> = (0..2000).map(|i| (i + 1, 64 + i * 128)).collect();
+        index.note(1, &seen);
+        let entries = &index.segments[0].1;
+        assert_eq!(entries[0], (1, 64));
+        assert!(entries.windows(2).all(|w| w[1].1 - w[0].1 >= CHUNK && w[1].1 - w[0].1 < CHUNK + 128));
+        // A later walk over the same frames adds nothing.
+        let before = entries.clone();
+        index.note(1, &seen[100..]);
+        assert_eq!(index.segments[0].1, before);
+        assert_eq!(index.lookup(1, 1), Some((1, 64)));
+        let (seq, offset) = index.lookup(1, 1500).unwrap();
+        assert!(seq <= 1500 && 64 + (1500 - 1) * 128 - offset < CHUNK);
+        assert_eq!(index.lookup(1, 0), None);
+        index.note(2, &seen[..1]);
+        index.note(3, &seen[..1]);
+        assert_eq!(index.lookup(1, 5), None, "the least recently used segment was dropped");
+        assert!(index.lookup(3, 5).is_some());
+        let mut off = SparseIndex { cap: 0, segments: Vec::new() };
+        off.note(1, &seen);
+        assert!(off.segments.is_empty());
     }
 }
