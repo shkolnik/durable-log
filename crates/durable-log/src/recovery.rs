@@ -25,8 +25,6 @@ use crate::storage::{OpenMode, StorageFile};
 
 /// Reads go through a window of this size, so reopening reads each segment in a few large reads.
 const CHUNK: usize = 1 << 20;
-/// Step 6 zeroes the torn tail in chunks of this size, skipping chunks that are already zero.
-const ZERO_CHUNK: u64 = 64 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -186,7 +184,18 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     let mut ctx = Ctx { mode, problems: Vec::new() };
     // Step 2.
     let gen_path = dir.join(GENERATIONS);
-    let generations = Generations::load(storage, &gen_path)?;
+    let generations = match Generations::load(storage, &gen_path) {
+        Ok(g) => g,
+        // The inspector reports what it can: the segment headers give the salt, and the table is empty.
+        Err(e) if mode == Mode::Inspect => match salt_from_headers(env, &dir.join(MAIN_DIR))? {
+            Some(salt) => {
+                ctx.problems.push(format!("{} is unusable: {e}", gen_path.display()));
+                Generations { salt, entries: Vec::new(), torn_tail: false }
+            }
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
     if mode == Mode::Repair {
         generations.rewrite(storage, &gen_path)?;
     } else if generations.torn_tail {
@@ -278,7 +287,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
 
     if mode == Mode::Inspect {
         if let Some(e) = end
-            && !scan.dirty_chunks.is_empty()
+            && scan.torn_tail
         {
             ctx.problems.push(format!(
                 "{}: torn tail after offset {} (zeroed at the next open)",
@@ -313,7 +322,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         if let Err(e) = hit(&env.failpoints, "recovery.after_validate") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
-        repair(env, dir, &segs, e_at, &scan.dirty_chunks)?;
+        repair(env, dir, &segs, e_at)?;
         if let Err(e) = hit(&env.failpoints, "recovery.after_repair") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
@@ -339,6 +348,38 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         max_generation,
         segments,
     })
+}
+
+/// Inspect mode without a usable `generations` file: the salt of the lowest-id main segment whose header is valid
+/// (a header's CRC is salted with the salt it carries). `None` if there is no such segment.
+fn salt_from_headers(env: &Env, main_dir: &Path) -> Result<Option<u64>> {
+    let storage = &*env.storage;
+    if !storage.exists(main_dir).map_err(io_err(main_dir))? {
+        return Ok(None);
+    }
+    let mut ids: Vec<u64> = storage
+        .list(main_dir)
+        .map_err(io_err(main_dir))?
+        .iter()
+        .filter_map(|name| match parse_segment_name(name) {
+            Some(SegName::Segment(id)) => Some(id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    for id in ids {
+        let path = main_dir.join(segment_name(id));
+        let file = storage.open(&path, OpenMode::Read).map_err(io_err(&path))?;
+        if file.len().map_err(io_err(&path))? < HEADER_LEN {
+            continue;
+        }
+        let mut b = [0u8; HEADER_LEN as usize];
+        file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
+        if let HeaderParse::Valid(h) = SegmentHeader::decode(&b) {
+            return Ok(Some(h.salt));
+        }
+    }
+    Ok(None)
 }
 
 /// Step 3: lists `main/` and reads every header. A foreign salt is `Corrupt` and an unknown version
@@ -539,7 +580,10 @@ impl Walk {
                     generation == g.generation
                         && g.first_seq == next_seq
                         && higher
-                        && need_gs.is_none_or(|want| want == g.generation)
+                        // At least the generation in this segment's header, not exactly it: an open can crash
+                        // after activating a new spare for generation G but before its `GenerationStart` reaches
+                        // disk; the next open resumes that segment and writes G + 1 there.
+                        && need_gs.is_none_or(|want| want <= g.generation)
                 }
                 _ if need_gs.is_some() => false,
                 Payload::Record(_) | Payload::ReapRef(_) => generation == self.cur_gen && seq == next_seq,
@@ -596,26 +640,24 @@ fn rest_is_zero(seg: &Seg, off: u64) -> Result<bool> {
 /// What the step 5 scan found after E.
 struct Scan {
     max_gen: u64,
-    /// Offsets of the 64 KiB chunks after E in E's segment that hold a non-zero byte.
-    dirty_chunks: Vec<u64>,
+    /// A non-zero byte after E in E's segment. Only the inspector's report uses it: repair zeroes that range on
+    /// every open whatever it reads (step 6).
+    torn_tail: bool,
 }
 
 /// Step 5: every 8-byte offset after E in E's segment and in every later segment, whatever its header: a valid
 /// `Checkpoint` (or `GenerationStart`) naming a position above E means certified records were lost.
 fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Position>, ctx: &mut Ctx) -> Result<Scan> {
-    let mut scan = Scan { max_gen: 0, dirty_chunks: Vec::new() };
+    let mut scan = Scan { max_gen: 0, torn_tail: false };
     for seg in segs.values().filter(|s| s.id >= e.segment_id) {
         let from = if seg.id == e.segment_id { e.end_offset.max(HEADER_LEN) } else { HEADER_LEN };
         let mut w = Window::new(&*seg.file, seg.size);
-        if seg.id == e.segment_id {
-            let mut chunk = from - from % ZERO_CHUNK;
-            while chunk < seg.size {
-                let a = chunk.max(from);
-                let b = (chunk + ZERO_CHUNK).min(seg.size);
-                if a < b && w.get(a, (b - a) as usize).map_err(io_err(&seg.path))?.iter().any(|&x| x != 0) {
-                    scan.dirty_chunks.push(chunk);
-                }
-                chunk += ZERO_CHUNK;
+        if seg.id == e.segment_id && ctx.mode == Mode::Inspect {
+            let mut at = from;
+            while at < seg.size && !scan.torn_tail {
+                let n = (seg.size - at).min(CHUNK as u64) as usize;
+                scan.torn_tail = w.get(at, n).map_err(io_err(&seg.path))?.iter().any(|&b| b != 0);
+                at += n as u64;
             }
         }
         let mut off = from.next_multiple_of(8);
@@ -634,6 +676,10 @@ fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Pos
                 continue;
             }
             scan.max_gen = scan.max_gen.max(generation);
+            // Only a `Checkpoint` or `GenerationStart` can show lost certified records, so other kinds are skipped.
+            // An unknown kind (or size) is skipped too, not `UnsupportedFormat`: a newer writer's frame that
+            // continued the prefix would have stopped the walk at E, and the walk reports it there. One found after
+            // E lies in the lost tail, which step 6 zeroes; refusing to open over it would refuse a legal crash state.
             let state = match decode_payload(kind, payload) {
                 Some(Payload::Checkpoint(s)) => s,
                 Some(Payload::GenerationStart(g)) if kind == FrameKind::GenerationStart as u8 => g.state,
@@ -657,19 +703,22 @@ fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Pos
     Ok(scan)
 }
 
-/// Step 6: zero the torn tail after E, unlink every later main segment (spares included) from the highest id down,
-/// remove leftover temp files and stale `generations.tmp`, then sync the directories.
-fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt, dirty: &[u64]) -> Result<()> {
+/// Step 6: zero everything after E in E's segment, unlink every later main segment (spares included) from the
+/// highest id down, remove leftover temp files and stale `generations.tmp`, then sync the directories.
+///
+/// The zeros are written whatever the page cache shows. After a failed sync of an earlier open's zeros, the cache
+/// reads zeros that are not on disk (spec 7); skipping "already zero" bytes would leave the stale tail on disk.
+fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Result<()> {
     let storage = &*env.storage;
     if let Some(seg) = segs.get(&e.segment_id) {
-        for &chunk in dirty {
-            let a = chunk.max(e.end_offset);
-            let b = (chunk + ZERO_CHUNK).min(seg.size);
-            seg.file.write_all_at(&vec![0u8; (b - a) as usize], a).map_err(io_err(&seg.path))?;
+        let zeros = vec![0u8; CHUNK];
+        let mut at = e.end_offset.max(HEADER_LEN);
+        while at < seg.size {
+            let n = (seg.size - at).min(CHUNK as u64) as usize;
+            seg.file.write_all_at(&zeros[..n], at).map_err(io_err(&seg.path))?;
+            at += n as u64;
         }
-        if !dirty.is_empty() {
-            seg.file.sync_data().map_err(io_err(&seg.path))?;
-        }
+        seg.file.sync_data().map_err(io_err(&seg.path))?;
     }
     let main_dir = dir.join(MAIN_DIR);
     for seg in segs.values().rev().filter(|s| s.id > e.segment_id) {
