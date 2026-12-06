@@ -458,7 +458,7 @@ pub(crate) struct JournalClock { clock: Arc<dyn Clock>, base_wall: i64, base_mon
 impl JournalClock {
     pub fn new(clock: Arc<dyn Clock>, last_reading: i64) -> JournalClock;
     pub fn now_wall(&self) -> i64;        // max(clock.wall, base_wall + (clock.now() - base_mono))
-    pub fn behind(&self) -> bool;         // clock.wall < now_wall (system clock behind journal time)
+    pub fn behind(&self) -> bool;         // clock.wall < now_wall; test only since the gate 5 review fixes
 }
 
 pub struct FailPoints { /* name -> (action, remaining), held set */ }
@@ -480,7 +480,9 @@ returned, before `visible` is published), `writer.before_reply`, `writer.activat
 `preparer.after_fill`, `preparer.after_sync`, `preparer.after_rename`, `reaper.after_marker`,
 `reaper.before_dir_sync`, `recovery.after_validate`, `recovery.after_repair`, `recovery.after_sync`,
 `recovery.after_reap_cleanup`, `follow.after_read`, `follow.before_end_check` (in `changed`, between its first
-watch check and the lifecycle read; added by the gate 4 review fixes).
+watch check and the lifecycle read; added by the gate 4 review fixes), `read.before_cache_insert` (between a
+reader's open of a reap segment and its cache insert; added by the gate 5 review fixes), `thread.start` (the first
+thing a journal thread does, after it already counts as live; added by the gate 5 review fixes).
 
 - [ ] **Tests first:** `journal_clock_never_goes_back`; `journal_clock_runs_after_forward_jump_corrected`;
   `kick_before_sleep_wakes`; `test_clock_advance_settles` (a thread sleeps in a loop counting wakes; after
@@ -1080,7 +1082,7 @@ record become readable again, or reaping lose a non-expired record?
 
 **Files:** `src/read.rs`, `tests/support/mod.rs`, `tests/join.rs`.
 
-- [ ] Wire `Generations::classify` into `read` and `latest` for earlier generations; the witness reads back through
+- [x] Wire `Generations::classify` into `read` and `latest` for earlier generations; the witness reads back through
   `Journal::read` in addition to `scan_main`.
 - [ ] **Tests:** `read_across_generations_after_reopen` (three generations, one with a lost tail: reading from
   `Beginning` returns every surviving record in order; `At(lost)` -> `PositionLost`); `follower_across_reopen`
@@ -1108,12 +1110,13 @@ Behavior (spec 9, 6.1):
   counter), and drops the current reap spare if the clamped N covers it. `NoRoom` -> next pass. Then
   `synced.wait_covers` that offset (failure point `reaper.after_marker`); remove the files; `sync_dir(reap/)`
   (failure point `reaper.before_dir_sync`). When
-  `journal_clock.behind()` and an unreaped reap segment exists, set `checkpoint_wanted` and kick the sync thread each
-  pass (a fresh clock reading in a `Checkpoint`). A `Failed` journal stops reaping.
+  an unreaped reap segment exists, set `checkpoint_wanted` and kick the sync thread each pass (a fresh clock reading
+  in a `Checkpoint`; every pass since the gate 5 review fixes, before them only while `journal_clock.behind()`). A
+  `Failed` journal stops reaping.
 - `Checkpoint`, `GenerationStart` and `Reaped` carry `reaped_through`, `next_reap_id` and the clock reading.
 - Reads skip a `ReapRef` whose expiry `<= now_wall` or whose segment id `<= reaped_through`.
 
-- [ ] **Tests first:** `reapable_round_trip_until_expiry`; `body_synced_before_ref` (300 seeds of power loss: a
+- [x] **Tests first:** `reapable_round_trip_until_expiry`; `body_synced_before_ref` (300 seeds of power loss: a
   surviving `ReapRef` always has its body); `expired_hidden_within_ttl`; `segment_unlinked_after_bound`;
   `reaped_marker_synced_before_unlink` (hold `reaper.after_marker`, then `power_loss`: the `Reaped` frame is on disk
   and every reap file still exists); `pending_dedicated_segment_not_reaped` (hold `preparer.after_fill` on a
@@ -1127,7 +1130,16 @@ Behavior (spec 9, 6.1):
   several reaper passes, kill, reopen: expired records stay hidden); `clock_forward_jump_corrected_keeps_expiring`;
   `failed_journal_stops_reaping_and_reopen_reaps`; `secret_bytes_gone_from_all_files_after_reap` (requirement 31: the
   marker is in exactly one file before the bound and in no file's `read_disk` bytes after it).
-- [ ] FAIL, implement, PASS. Commit `Reapable records and the reaper`.
+- [x] FAIL, implement, PASS. Commit `Reapable records and the reaper`.
+- As built (spec 19, gate 5 unit A): N is the highest *activated* expired id, so an idle spare is not reaped on
+  every pass; standard spares are activated in increasing id order. A dedicated segment is not: its id is allocated
+  when its large append starts and it is activated when the append is accepted, after standard segments activated
+  meanwhile (corrected by the gate 5 review fixes). `pending_spare_id_not_reaped` (first named
+  `pending_dedicated_segment_not_reaped`) holds a standard spare's id across an ENOSPC retry below an expired
+  dedicated segment. The gate 5 review fixes added `pending_dedicated_segment_not_reaped` as first planned: a large
+  append polled once and then left holds dedicated id 2 while standard segments 1 and 3 expire; `Reaped` covers only
+  1, and once the append completes and reads back, 2 and 3 go when 2 expires. `request_sized` hands back a
+  `Dedicated` guard whose drop deletes the file.
 
 ### Unit B (after A): reap rules in recovery
 
@@ -1137,7 +1149,7 @@ Behavior: spec 8.4 (`Reaped` raises `reaped_through`), 8.5 (`ReapRef` checks aft
 with `expires-at` required; strict at or below certified, prefix end above), 8.7 (reap headers and bodies in the
 rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, no resume).
 
-- [ ] **Tests first:** `idle_reap_then_kill_reopens` (reaper writes `Reaped` while idle, unlinks, kill: reopen
+- [x] **Tests first:** `idle_reap_then_kill_reopens` (reaper writes `Reaped` while idle, unlinks, kill: reopen
   succeeds and the reaped records read as gaps); `reapref_without_body_above_certified_ends_prefix`;
   `reapref_without_body_below_certified_is_corrupt`; `reap_header_torn_to_spare_is_deleted` (power loss keeps a
   body sector but not the activation header: above certified, the prefix ends before that `ReapRef`, and 8.8
@@ -1145,21 +1157,34 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
   `reaped_through_survives_long_idle_history`; `reap_ids_never_reused`; `reap_segment_not_resumed`;
   RF4 `reopen_with_new_ttl_keeps_old_expires_at`; the G3 crash drivers gain reapable appends (`DLOG_REAPABLE=1`) and
   allow gaps only for reaped records.
-- [ ] FAIL, implement, PASS. Commit `Reap rules in recovery`.
+- [x] FAIL, implement, PASS. Commit `Reap rules in recovery`.
+- As built (spec 19, gate 5 unit B): extra tests `reap_temp_file_deleted_and_id_not_reused`,
+  `bad_reap_header_is_corrupt` (foreign salt, damaged header named by a walked ref, damaged header of an old segment)
+  and `recovery_syncs_reap_bodies`. A torn reap header above every named id is deleted; any other is `Corrupt`. The
+  crash drivers under `DLOG_REAPABLE=1` print how many `ReapRef`s were live, expired and reaped after each reopen.
+  The gate 5 review fixes replaced the torn header rule (spec 8.8): an unnamed damaged header is deleted only when
+  its id is at or above the walk start's `next_reap_id`, or it is the newest reap segment above every named id.
 
 ### Unit C (after B): reads at gaps
 
 **Files:** `tests/read_gaps.rs` (and fixes in `src/read.rs` if needed).
 
-- [ ] RF5 `read_inside_reaped_gap_lost_and_unknown` (start at a reaped position: skipped with progress; at a lost
+- [x] RF5 `read_inside_reaped_gap_lost_and_unknown` (start at a reaped position: skipped with progress; at a lost
   position: `PositionLost`; never issued: `UnknownPosition`; the same for `follow`). Commit `Reads at gaps`.
+- As built (spec 19, gate 5 unit C): extra tests `start_at_expired_not_yet_reaped`,
+  `skipped_run_longer_than_max_records` (a run longer than a follower's default batch; a follower with only skipped
+  records ahead reads once and waits), `latest_skips_expired_records`, `latest_walks_back_across_segments` and
+  `expired_tail_of_an_earlier_generation`. They found one bug: `latest()` returned `None` when the last visible
+  record was expired. It now walks back one segment at a time to the last record a read would return.
 
 ### Gate 5 teeth
 
 | Seeded bug | Test that must fail |
 |---|---|
+| Read walk ignores a `GenerationStart`'s generation (unit 0) | `read_across_generations_after_reopen`, `power_loss_witness` read-back |
+| `check_position` accepts any position (unit 0) | `read_across_generations_after_reopen` |
 | Unlink before the `Reaped` frame is synced | `reaped_marker_synced_before_unlink` |
-| Writer does not clamp `Reaped.through` | `pending_dedicated_segment_not_reaped` |
+| Writer does not clamp `Reaped.through` | `pending_spare_id_not_reaped`, `pending_dedicated_segment_not_reaped` |
 | Internal waits by position instead of offset | `idle_reaped_frame_is_synced` |
 | Walk ignores `Reaped` frames | `idle_reap_then_kill_reopens` |
 | Resume a reap segment across an open | `reap_segment_not_resumed` |
@@ -1168,6 +1193,38 @@ rewrite and sync), 8.8 (cleanup, never delete a named segment, next id formula, 
 | Never-activated ids block `Reaped` | `idle_spare_does_not_block_reaping` |
 | Expiry uses the system clock directly | `clock_back_never_resurrects` |
 | No clock reading while the clock is behind | `clock_back_then_idle_then_kill_never_resurrects` |
+| Recovery keeps covered reap files (unit B) | `resurrected_reaped_file_is_deleted` |
+| Recovery keeps spare reap files (unit B) | `reap_header_torn_to_spare_is_deleted` |
+| Recovery keeps a torn reap header (unit B) | `reap_header_torn_to_spare_is_deleted` |
+| No `ReapRef` check at or below certified (unit B) | `reapref_without_body_below_certified_is_corrupt` |
+| No prefix end at a failed `ReapRef` above certified (unit B) | `reapref_without_body_above_certified_ends_prefix` |
+| Recovery sync skips reap bodies (unit B) | `recovery_syncs_reap_bodies`, `kill_then_power_loss_witness` (reapable) |
+| Next reap id ignores files on disk (unit B) | `reap_ids_never_reused`, `reap_temp_file_deleted_and_id_not_reused` |
+| Foreign-salt reap header deleted as torn (unit B) | `bad_reap_header_is_corrupt` |
+| Any damaged reap header deleted as torn (unit B) | `bad_reap_header_is_corrupt` |
+| Recovered `expires-at` map dropped at open (unit B) | `reopen_with_new_ttl_keeps_old_expires_at` |
+| `latest` is `None` when the last record is skipped (unit C) | `latest_skips_expired_records`, `latest_walks_back_across_segments` |
+| `latest` looks only in the visible segment (unit C) | `latest_walks_back_across_segments` |
+| A skipped record does not move `next` (unit C) | `start_at_expired_not_yet_reaped`, `skipped_run_longer_than_max_records` |
+| Follower reads again after an empty batch that moved (unit C) | `skipped_run_longer_than_max_records` |
+| Clock reading per pass only while behind (review M1) | `kill_then_clock_behind_at_reopen_keeps_expired_hidden` |
+| Same bug, seen idle (review M1) | `idle_journal_stops_checkpointing_after_reaping` |
+| Open restarts at R, not R + `reap_interval` (review M1) | `behind_clock_kill_between_passes_keeps_expired_hidden` |
+| Open ignores reap activation times (review M1) | `reopen_clock_starts_after_reap_activation` |
+| Clock reading every pass, even with nothing to reap (review M1) | `idle_journal_stops_checkpointing_after_reaping` |
+| Torn header deleted only if id >= `next_reap_id` (m3) | `torn_activation_of_spare_made_before_checkpoint_is_deleted` |
+| Unnamed damaged header above every named id deleted (review m3) | `bad_reap_header_is_corrupt` |
+| A reader caches a handle on a reaped segment (review m4) | `reader_never_caches_a_reaped_segment` |
+| `latest` reads every candidate's body (review m5) | `latest_walk_back_reads_one_body` |
+| No check of a `ReapRef`'s expiry against `expires-at` (review m8) | `reapref_expiring_after_its_segment` |
+| Thread counted only once it starts (review fixes, crash_sim flake) | `spawned_thread_counts_before_it_starts` |
+| Open bumps journal time after a clean close (re-review N1) | `clean_close_with_clock_behind_does_not_expire_early` |
+| `close` writes no close mark (re-review N1) | `clean_close_with_clock_behind_does_not_expire_early` |
+| Final pass skips its `Checkpoint` when nothing is new (re-review N1) | same; `sync::tests` (2 tests) |
+| Unnamed header below `next_reap_id` kept (re-review N3) | `torn_dedicated_activation_below_newer_segment_is_deleted` |
+| Read of history before the walk ignores its `ReapRef`s (re-review N3) | `bad_reap_header_is_corrupt` (fifth case) |
+| Recovery keeps a close mark seen earlier in the walk | `stale_close_mark_then_kill_still_bumps` |
+| The read of older history counts a walk that stopped early | `bad_reap_header_is_corrupt` (damaged history case) |
 
 Long-run: the G3 long-run commands with `DLOG_REAPABLE=1`.
 
@@ -1300,3 +1357,45 @@ Gate 4 review, left open (for gates 5 and 6):
 - `UnknownPosition` for a target below the first segment is built from `(first.generation, target)`; unreachable
   until reaping removes the first segments.
 - `check_position` in `read.rs` repeats the next-seq logic in `journal.rs`; share it.
+
+Gate 5 review fixes (2026-12-06): the reaper asks for a clock reading on every pass while a reap segment is
+unreaped, and its passes run at a fixed rate; open counts kept reap activation times as readings and, with the
+system clock below the newest reading and a reap segment unreaped, starts journal time at that reading plus
+`reap_interval` (M1; spec 9 states the window left). The bound in spec 9 is restated for a reopen with a shorter
+TTL and for a pending large append (m1, m2). A damaged reap header is deleted only when no walked `ReapRef` names
+it and its id is at or above the walk start's `next_reap_id`, or it is the newest reap segment above every named id
+(m3; spec 8.8). A reader never caches a handle on a reaped segment, and the reaper evicts after the unlink (m4;
+failure point `read.before_cache_insert`). `latest` reads one body per segment walked back (m5). Spec 10 states the
+unbounded skipped run (m6). Recovery checks a `ReapRef`'s expiry against its segment's `expires-at` (m8). New
+tests: `pending_dedicated_segment_not_reaped`, `idle_journal_stops_checkpointing_after_reaping` and
+`reader_never_caches_a_reaped_segment` (reap); `torn_activation_of_spare_made_before_checkpoint_is_deleted`,
+`kill_then_clock_behind_at_reopen_keeps_expired_hidden`, `behind_clock_kill_between_passes_keeps_expired_hidden`,
+`shorter_ttl_after_reopen_waits_for_older_segment`, `reapref_expiring_after_its_segment`,
+`reopen_clock_starts_after_reap_activation` and a fourth case in `bad_reap_header_is_corrupt` (reap_recovery);
+`latest_walk_back_reads_one_body` (read_gaps). `reaped_marker_synced_before_unlink` now waits for the last pass's
+`Checkpoint` to be synced before it arms its sync fault. The guard tests are in the gate 5 teeth table.
+One flake, root-caused: a release `crash_sim` run with `DLOG_REAPABLE=1` failed once in
+`crash_during_reopen_witness` ("inspect at the end": a torn tail after the last `GenerationStart`), and its replay
+passed. A journal thread entered the live-thread count only once it ran, so `wait_all_exited` could return before
+threads that had not started yet; they then wrote a `Checkpoint` while the inspector read. The new per-pass reaper
+`Checkpoint` made that visible. `Env::spawn` now counts the thread before the spawn. Seen by a diagnostic copy that
+delays each thread's start (journal writes after `stop` returned at seed 1; none with the fix), and guarded by
+`spawned_thread_counts_before_it_starts`.
+
+Gate 5 re-review fixes (2026-12-06): the final pass at close always writes a `Checkpoint`, with seq `CLOSE_MARK`
+(1). When the valid prefix ends with it, open starts journal time at `max(system clock, R)` with no
+`reap_interval` bump, so clean restarts with the clock behind no longer expire records early (N1; spec 5.2, 9). No
+format version change: older frames carry seq 0 and get the bump; older readers ignore the seq. Spec 9 states that
+the bump uses the new open's `reap_interval` (N2). A damaged reap header is deleted when no `ReapRef` in the valid
+prefix names it: the walk's refs, plus, unless its id is at or above the start's `next_reap_id`, a walk of the main
+segments before the walk start that reads their `ReapRef`s. Otherwise it is `Corrupt`. This replaces the "newest
+segment" case and both limits of spec 8.8 (N3). New tests: `clean_close_with_clock_behind_does_not_expire_early`,
+`torn_dedicated_activation_below_newer_segment_is_deleted` and a fifth case in `bad_reap_header_is_corrupt`
+(reap_recovery). The guard tests are in the gate 5 teeth table. Two test races, root-caused and fixed:
+- The new N3 test, run with the whole file, failed 5 times in 20 runs: the large append took seq 1 in id 2. Its one
+  poll got through acceptance when the preparer made the dedicated segment before the poll returned. The poll now
+  runs while the preparer holds at `preparer.after_fill`. `pending_dedicated_segment_not_reaped` had the same race
+  and gets the same fix.
+- `idle_journal_stops_checkpointing_after_reaping` failed once: `advance` waits only for the threads it woke, and
+  the reaper's kick can wake the sync thread again after it parked, so the last step could return before that
+  pass wrote its `Checkpoint`. The test now waits for the idle sleeper count first.

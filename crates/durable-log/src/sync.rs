@@ -11,7 +11,7 @@ use crate::error::FailCause;
 use crate::failpoint::hit;
 use crate::format::header::SegmentKind;
 use crate::position::Position;
-use crate::state::{CheckpointReq, FrameAt, InternalReply, InternalReq, Shared, SyncOpts, WriterHandle, WriterMsg};
+use crate::state::{CheckpointReq, InternalReply, InternalReq, Shared, SyncOpts, WriterHandle, WriterMsg};
 use crate::storage::StorageFile;
 
 /// The sync thread's body. The caller's spawn wrapper holds the `ThreadGuard` (which calls `thread_done`), runs this
@@ -36,14 +36,15 @@ pub(crate) fn run_sync(shared: Arc<Shared>, env: Env, opts: SyncOpts, writer: Wr
             return;
         }
         if shared.drained.load(Ordering::SeqCst) {
-            // Sync, `Checkpoint`, then sync again so the `Checkpoint` is on disk.
-            if pass(&shared, &env, &writer, true) {
-                pass(&shared, &env, &writer, false);
+            // Sync, the close-marked `Checkpoint` (written even with nothing new, so the next open knows the close
+            // was clean, spec 9), then sync again so it is on disk.
+            if pass(&shared, &env, &writer, true, true) {
+                pass(&shared, &env, &writer, false, false);
             }
             return;
         }
         if let Some(certify) = certify
-            && !pass(&shared, &env, &writer, certify)
+            && !pass(&shared, &env, &writer, certify, false)
         {
             return;
         }
@@ -69,6 +70,8 @@ struct ExitSignal<'a> {
 impl Drop for ExitSignal<'_> {
     fn drop(&mut self) {
         self.shared.sync_done.store(true, Ordering::SeqCst);
+        // The reaper may wait in `Synced::wait_covers` for a frame this thread will never sync.
+        self.shared.synced.wake();
         self.writer.send(WriterMsg::Wake);
     }
 }
@@ -81,9 +84,10 @@ struct Captured {
     written: u64,
 }
 
-/// One sync pass. Without `certify` (and without `checkpoint_wanted`) it only syncs what is dirty. False when the
-/// journal failed and the thread must exit.
-fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool) -> bool {
+/// One sync pass. Without `certify` (and without `checkpoint_wanted`) it only syncs what is dirty. With `close` (the
+/// final pass) it always asks for a `Checkpoint`, marked as the close. False when the journal failed and the thread
+/// must exit.
+fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool, close: bool) -> bool {
     let (position, at, files) = {
         let book = lock(&shared.book);
         let files: Vec<Captured> = book
@@ -121,10 +125,10 @@ fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool) -> boo
         return true;
     }
     let durable = shared.durable.borrow().durable;
-    if position <= durable && !wanted {
+    if position <= durable && !wanted && !close {
         return true;
     }
-    if !checkpoint(shared, writer, position, at) {
+    if !checkpoint(shared, writer, CheckpointReq { position, at, close }) {
         return false;
     }
     if let Err(e) = hit(&env.failpoints, "sync.before_publish") {
@@ -162,15 +166,15 @@ fn record_synced(shared: &Shared, files: &[Captured]) {
 
 /// Asks the writer for a `Checkpoint` of the captured prefix and waits for its reply. The reply is already on its
 /// way (the writer serves internal slots before anything else), so this wait is allowed under the idle-wait rule.
-fn checkpoint(shared: &Shared, writer: &WriterHandle, position: Option<Position>, at: FrameAt) -> bool {
+fn checkpoint(shared: &Shared, writer: &WriterHandle, req: CheckpointReq) -> bool {
     let (tx, rx) = sync_channel(1);
-    if !writer.internal(InternalReq::Checkpoint(CheckpointReq { position, at }, tx)) {
+    if !writer.internal(InternalReq::Checkpoint(req, tx)) {
         // Only this thread sends `Checkpoint` requests, and it waits for each reply.
         return fail_msg(shared, "a Checkpoint request was already pending");
     }
     match rx.recv() {
         Ok(InternalReply::Written(_)) => true,
-        Ok(InternalReply::NoRoom) => {
+        Ok(InternalReply::NoRoom | InternalReply::Unchanged) => {
             shared.counters.skipped_checkpoints.fetch_add(1, Ordering::Relaxed);
             true
         }
@@ -212,17 +216,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::AtomicU64;
     use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use crate::clock::{Clock, Kick, TestClock, Wake};
+    use crate::clock::{Clock, JournalClock, Kick, SystemClock, TestClock, Wake};
     use crate::env::TestEnv;
     use crate::error::Error;
     use crate::failpoint::{FailAction, FailPoints};
     use crate::position::Generation;
-    use crate::state::{Book, Catalog, Counters, DirtyFile, DurableState, Lifecycle, Synced, Visible, WriterInbox};
+    use crate::state::{DirtyFile, FrameAt, Lifecycle, ReapBook, Visible, WriterInbox};
     use crate::storage::{OpenMode, SimOp, SimStorage};
 
     const HANG: Duration = Duration::from_secs(60);
@@ -290,28 +294,10 @@ mod tests {
     }
 
     fn new_shared() -> Arc<Shared> {
-        let visible = Visible { last: None, segment_id: 1, end_offset: 0 };
-        Arc::new(Shared {
-            lifecycle: Mutex::new(Lifecycle::Open),
-            durable: tokio::sync::watch::channel(DurableState::default()).0,
-            visible: tokio::sync::watch::channel(visible).0,
-            catalog: Mutex::new(Arc::new(Catalog::default())),
-            book: Mutex::new(Book {
-                files: Vec::new(),
-                visible_pos: None,
-                visible_at: FrameAt::default(),
-                unsynced_bytes: 0,
-            }),
-            sync_kick: Kick::new(),
-            synced: Synced::default(),
-            checkpoint_wanted: AtomicBool::new(false),
-            certify_wanted: AtomicBool::new(false),
-            offered: AtomicU64::new(0),
-            main_full: AtomicBool::new(false),
-            drained: AtomicBool::new(false),
-            sync_done: AtomicBool::new(false),
-            counters: Counters::default(),
-        })
+        let clock = Arc::new(JournalClock::new(Arc::new(SystemClock), 0));
+        let shared = Shared::new(clock, ReapBook::default());
+        shared.visible.send_replace(Visible { last: None, segment_id: 1, end_offset: 0 });
+        shared
     }
 
     impl Rig {
@@ -388,7 +374,8 @@ mod tests {
             }
         }
 
-        /// Ends the sync thread through the close handshake, then the stub. Returns the events seen on the way.
+        /// Ends the sync thread through the close handshake, then the stub. Returns the events seen on the way. A
+        /// manual `Checkpoint` request (the final pass always asks for the close-marked one) is answered `Written`.
         fn finish(mut self) -> Vec<Event> {
             self.shared.drained.store(true, Ordering::SeqCst);
             self.kick();
@@ -396,6 +383,10 @@ mod tests {
             loop {
                 match self.next_event() {
                     Event::Exited => break,
+                    Event::Checkpoint(req, Some(reply)) => {
+                        reply.send(InternalReply::Written(FrameAt::default())).unwrap();
+                        seen.push(Event::Checkpoint(req, None));
+                    }
                     e => seen.push(e),
                 }
             }
@@ -497,9 +488,10 @@ mod tests {
         }
     }
 
-    /// The final pass found nothing new to certify: only the exit `Wake`.
-    fn no_checkpoints(events: Vec<Event>) {
-        assert!(matches!(&events[..], [Event::WakeAfterDone]), "{events:?}");
+    /// The final pass found nothing new to certify: it still asks for the close-marked `Checkpoint` (spec 9), then
+    /// only the exit `Wake` follows.
+    fn only_close_checkpoint(events: Vec<Event>) {
+        assert!(matches!(&events[..], [Event::Checkpoint(req, _), Event::WakeAfterDone] if req.close), "{events:?}");
     }
 
     fn written() -> Answer {
@@ -517,6 +509,7 @@ mod tests {
         rig.env.failpoints.release("sync.after_capture");
         let (req, _) = rig.next_checkpoint();
         assert_eq!(req.position, pos(5));
+        assert!(!req.close, "only the final pass marks its Checkpoint");
         assert_eq!(req.at, FrameAt { segment_id: 1, end_offset: 100 });
         wait_for("durable g1.5", || rig.durable() == pos(5));
         {
@@ -530,7 +523,7 @@ mod tests {
         rig.kick();
         assert_eq!(rig.next_checkpoint().0.position, pos(9));
         wait_for("durable g1.9", || rig.durable() == pos(9));
-        no_checkpoints(rig.finish());
+        only_close_checkpoint(rig.finish());
     }
 
     #[test]
@@ -727,7 +720,7 @@ mod tests {
         assert_eq!(rig.durable(), None);
         reply.expect("reply").send(InternalReply::Written(FrameAt { segment_id: 1, end_offset: 90 })).unwrap();
         wait_for("durable g1.1", || rig.durable() == pos(1));
-        no_checkpoints(rig.finish());
+        only_close_checkpoint(rig.finish());
     }
 
     #[test]
@@ -768,7 +761,7 @@ mod tests {
         rig.append(SegmentKind::Main, 40, Some(3));
         let (shared, sim) = (rig.shared.clone(), rig.sim.clone());
         let events = rig.finish();
-        assert!(matches!(&events[0], Event::Checkpoint(req, _) if req.position == pos(3)), "{events:?}");
+        assert!(matches!(&events[0], Event::Checkpoint(req, _) if req.position == pos(3) && req.close), "{events:?}");
         assert!(matches!(&events[1..], [Event::WakeAfterDone]), "{events:?}");
         assert!(shared.sync_done.load(Ordering::SeqCst));
         assert_eq!(shared.durable.borrow().durable, pos(3));

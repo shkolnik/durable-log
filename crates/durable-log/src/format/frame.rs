@@ -2,12 +2,15 @@
 //!
 //! A 28-byte head shared by main and reap frames; frames start at 8-byte aligned offsets. Little-endian.
 //! - main: magic u16 @0 (0xD1A6) | kind u8 @2 | codec u8 @3 (0) | len u32 @4 | generation u64 @8 | seq u64 @16 |
-//!   crc u32 @24 (salted over bytes 0..24 and the payload). Seq-less kinds carry seq 0.
+//!   crc u32 @24 (salted over bytes 0..24 and the payload). Seq-less kinds carry seq 0, except the close mark.
 //! - reap body: magic u16 @0 (0xD1A7) | reserved u16 @2 | len u32 @4 | generation @8 | seq @16 | crc @24.
 
 pub(crate) const FRAME_HEAD: usize = 28;
 /// Room for one `Checkpoint` (88 bytes) and one `Reaped` (48 bytes) frame.
 pub(crate) const RESERVED_TAIL: u64 = 136;
+/// The seq field of the `Checkpoint` that `close` writes as its last frame (spec 5.2, 9). Every other seq-less
+/// frame carries 0. Readers that do not know the mark see an ordinary `Checkpoint`.
+pub(crate) const CLOSE_MARK: u64 = 1;
 pub(crate) const MAIN_MAGIC: u16 = 0xD1A6;
 pub(crate) const REAP_MAGIC: u16 = 0xD1A7;
 

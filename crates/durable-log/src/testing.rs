@@ -152,6 +152,11 @@ pub fn all_synced(journal: &crate::Journal) -> bool {
     book.files.iter().all(|f| f.written == f.synced)
 }
 
+/// The reap segment ids whose read handles the journal's handle cache holds, in cache order.
+pub fn cached_reap_handles(journal: &crate::Journal) -> Vec<u64> {
+    journal.inner.read.cached(crate::format::header::SegmentKind::Reap)
+}
+
 /// A valid main frame for [`overwrite_main_frame`].
 #[derive(Clone, Copy, Debug)]
 pub enum TestFrame<'a> {
@@ -163,6 +168,15 @@ pub enum TestFrame<'a> {
     /// A `Checkpoint` with every field 0. Its frame is as long as a record frame with a 56-byte payload.
     Checkpoint {
         generation: u64,
+    },
+    /// A `ReapRef`. Its frame is as long as every other `ReapRef` frame.
+    ReapRef {
+        generation: u64,
+        seq: u64,
+        reap_id: u64,
+        offset: u64,
+        len: u32,
+        expiry: i64,
     },
 }
 
@@ -181,6 +195,10 @@ pub fn overwrite_main_frame(
         TestFrame::Record { generation, seq, bytes } => MainFrame { generation, seq, payload: Payload::Record(bytes) },
         TestFrame::Checkpoint { generation } => {
             MainFrame { generation, seq: 0, payload: Payload::Checkpoint(CheckpointState::default()) }
+        }
+        TestFrame::ReapRef { generation, seq, reap_id, offset, len, expiry } => {
+            let r = crate::format::frame::ReapRef { reap_id, offset, len, expiry };
+            MainFrame { generation, seq, payload: Payload::ReapRef(r) }
         }
     };
     let mut buf = Vec::new();

@@ -1,10 +1,9 @@
-//! Recovery (spec 8, steps 2-7; step 1 is the caller's lock, step 9 is in `open.rs`). The reap parts of steps 5, 7
-//! and 8 arrive in gate 5.
+//! Recovery (spec 8, steps 2-8; step 1 is the caller's lock, step 9 is in `open.rs`).
 //!
 //! In `Mode::Repair` nothing changes before step 6 except the table rewrite of step 2. In `Mode::Inspect` nothing
 //! changes at all, and every problem is collected instead of returned.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,8 +12,8 @@ use crate::env::Env;
 use crate::error::{CorruptDetail, Error, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload, frame_len,
-    parse_head,
+    CLOSE_MARK, CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload,
+    frame_len, parse_head,
 };
 use crate::format::generations::Generations;
 use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
@@ -46,8 +45,17 @@ pub(crate) struct Recovered {
     /// E, the end of the valid prefix. `{0, 0}` when no segment survives.
     pub end: FrameAt,
     pub next_main_id: u64,
-    /// `ReapRef`s accepted above the certified position (checked in gate 5).
-    pub reap_refs: Vec<ReapRef>,
+    /// Above every reap id the journal could have used (spec 8.8): the highest id on disk (temp files included,
+    /// counted before step 6 and step 8 delete any) and the highest id a `ReapRef` in the valid prefix names, plus
+    /// one. Open also takes `next_reap_id` and `reaped_through + 1` from `certified`.
+    pub reap_next_id: u64,
+    /// The activated reap segments that survive step 8 (ids above `reaped_through`), with their `expires-at`.
+    pub reap_activated: BTreeMap<u64, i64>,
+    /// The highest `activated_at` among `reap_activated`, or 0: a journal clock reading too (spec 9).
+    pub reap_clock: i64,
+    /// The valid prefix ends with the close-marked `Checkpoint` of a clean close, so its clock reading is the time
+    /// the previous run stopped (spec 9).
+    pub clean_close: bool,
     /// Inspect mode only.
     pub problems: Vec<String>,
     /// The seq the next record gets.
@@ -84,6 +92,42 @@ struct Seg {
     file: Arc<dyn StorageFile>,
     size: u64,
     head: Head,
+}
+
+/// A reap segment's header as read before the walk. Judged after it, against the final `reaped_through`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReapHead {
+    Active(Activation),
+    Spare,
+    /// Bad CRC, all zero, too short, a wrong kind or id, or another journal's salt. Not a legal crash state: the
+    /// preparer syncs a valid spare header before it renames the file into place, and activation is a single-sector
+    /// overwrite.
+    Damaged(&'static str),
+}
+
+struct ReapSeg {
+    path: PathBuf,
+    file: Arc<dyn StorageFile>,
+    size: u64,
+    head: ReapHead,
+}
+
+/// What the reap directory holds before anything is deleted.
+struct ReapDir {
+    dir: PathBuf,
+    segs: BTreeMap<u64, ReapSeg>,
+    /// The highest id of any `.seg` or `.seg.tmp` file, or 0.
+    max_id: u64,
+}
+
+/// A `ReapRef` met in the walk.
+#[derive(Clone, Copy)]
+struct RefAt {
+    /// Where its frame starts and ends.
+    start: FrameAt,
+    end: FrameAt,
+    position: Position,
+    r: ReapRef,
 }
 
 /// A read window over one file: a few large reads instead of one per frame.
@@ -125,7 +169,7 @@ impl Ctx {
         match self.mode {
             Mode::Repair => Err(Error::Corrupt(Box::new(d))),
             Mode::Inspect => {
-                self.problems.push(Error::Corrupt(Box::new(d)).to_string());
+                self.note(Error::Corrupt(Box::new(d)).to_string());
                 Ok(())
             }
         }
@@ -136,9 +180,16 @@ impl Ctx {
         match self.mode {
             Mode::Repair => Err(e),
             Mode::Inspect => {
-                self.problems.push(e.to_string());
+                self.note(e.to_string());
                 Ok(())
             }
+        }
+    }
+
+    /// A rerun of the walk (after a failed `ReapRef` check) meets the same problems again: each is kept once.
+    fn note(&mut self, problem: String) {
+        if !self.problems.contains(&problem) {
+            self.problems.push(problem);
         }
     }
 }
@@ -226,22 +277,26 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     }
     let lower_bound = cert;
 
+    // The reap directory, read before anything in it changes: spec 8.8 counts its ids before steps 6 and 8.
+    let reap = read_reap_dir(env, &dir.join(REAP_DIR), salt, mode, &mut ctx)?;
+
     // Step 4: the walk. The inspector starts at segment 1, so it checks all history.
     let start = if mode == Mode::Inspect { 1 } else { cert.segment_id };
-    let mut walk = Walk::new(salt, cert);
-    let end = match segs.get(&start) {
-        Some(s) if matches!(s.head, Head::Active(_)) => Some(walk.run(&segs, start, &mut ctx)?),
-        _ => {
-            if cert_pos(&lower_bound).is_some() || start != 1 {
-                let path = main_dir.join(segment_name(start));
-                ctx.corrupt(
-                    &path,
-                    0,
-                    cert_pos(&lower_bound),
-                    "the certified segment is missing or not activated".into(),
-                )?;
-            }
-            None
+    let start_ok = matches!(segs.get(&start), Some(s) if matches!(s.head, Head::Active(_)));
+    if !start_ok && (cert_pos(&lower_bound).is_some() || start != 1) {
+        let path = main_dir.join(segment_name(start));
+        ctx.corrupt(&path, 0, cert_pos(&lower_bound), "the certified segment is missing or not activated".into())?;
+    }
+    // Step 5's `ReapRef` checks come after the walk, against its final `reaped_through`. A failed check above the
+    // certified position ends the valid prefix at that `ReapRef`, so the walk runs again up to it: frames after it,
+    // a `Reaped` frame included, no longer count. Each rerun ends earlier, so this stops.
+    let mut limit = None;
+    let (walk, end) = loop {
+        let mut walk = Walk::new(salt, lower_bound, limit);
+        let end = if start_ok { Some(walk.run(&segs, start, &mut ctx)?) } else { None };
+        match check_refs(&reap, &walk, salt, &mut ctx)? {
+            Some(cut) => limit = Some(cut),
+            None => break (walk, end),
         }
     };
     max_generation = max_generation.max(walk.max_gen);
@@ -314,7 +369,53 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             })
             .collect(),
     };
-    let reap_refs = walk.refs.iter().filter(|(at, _)| *at > cert_at(&cert)).map(|(_, r)| *r).collect();
+    // Step 8's plan: which reap segments go, and which stay in the reap book.
+    let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
+    let reap_next_id = reap.max_id.max(named) + 1;
+    let mut reap_delete = Vec::new();
+    let mut reap_activated = BTreeMap::new();
+    let mut reap_clock = 0;
+    // The reap ids `ReapRef`s before the walk start name, read only if a damaged header needs it.
+    let mut before: Option<Option<BTreeSet<u64>>> = None;
+    for (&id, s) in &reap.segs {
+        match s.head {
+            // Intentionally deleted: whatever the file holds, it goes.
+            _ if id <= cert.reaped_through => reap_delete.push(id),
+            ReapHead::Active(a) => {
+                reap_activated.insert(id, a.expires_at);
+                reap_clock = reap_clock.max(a.activated_at);
+            }
+            // No accepted `ReapRef` names it (the checks above end the prefix before one that does), and a stale
+            // body in it is a secret to delete.
+            ReapHead::Spare => reap_delete.push(id),
+            ReapHead::Damaged(why) if why == FOREIGN_SALT => {
+                ctx.corrupt(&s.path, 0, None, format!("reap segment: {why}"))?;
+            }
+            // Spec 8.8: deleted only when no `ReapRef` in the valid prefix names it, so deleting it loses nothing.
+            ReapHead::Damaged(why) => {
+                let unnamed = if walk.refs.iter().any(|r| r.r.reap_id == id) {
+                    false
+                } else if id >= lower_bound.next_reap_id {
+                    // Allocated after the walk's starting checkpoint: no `ReapRef` before the walk can name it.
+                    true
+                } else {
+                    let named = match &before {
+                        Some(named) => named,
+                        None => before.insert(refs_before(&segs, start, salt, &mut ctx)?),
+                    };
+                    named.as_ref().is_some_and(|named| !named.contains(&id))
+                };
+                if unnamed {
+                    if mode == Mode::Inspect {
+                        ctx.problems.push(format!("{}: {why} (deleted at the next open)", s.path.display()));
+                    }
+                    reap_delete.push(id);
+                } else {
+                    ctx.corrupt(&s.path, 0, None, format!("reap segment: {why}"))?;
+                }
+            }
+        }
+    }
     let segments = if mode == Mode::Inspect { seg_infos(&segs, &walk, e_at) } else { Vec::new() };
     let next_seq = walk.next_seq.unwrap_or(1);
 
@@ -327,11 +428,12 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
         if end.is_some() {
-            recovery_sync(env, dir, &segs, &cert, e_at)?;
+            recovery_sync(env, dir, &segs, &reap, &walk.refs, &cert, e_at)?;
         }
         if let Err(e) = hit(&env.failpoints, "recovery.after_sync") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
+        reap_cleanup(env, &dir.join(REAP_DIR), &reap, &reap_delete)?;
     }
 
     Ok(Recovered {
@@ -342,7 +444,10 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         last,
         end: e_at,
         next_main_id: e_at.segment_id + 1,
-        reap_refs,
+        reap_next_id,
+        reap_activated,
+        reap_clock,
+        clean_close: end.is_some() && walk.closed,
         problems: ctx.problems,
         next_seq,
         max_generation,
@@ -415,6 +520,147 @@ fn read_headers(env: &Env, main_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ctx
     Ok(segs)
 }
 
+/// `ReapHead::Damaged` for a valid header with another journal's salt: `Corrupt` wherever it is, like a main one.
+const FOREIGN_SALT: &str = "the header salt is not this journal's";
+
+/// Lists `reap/` and reads every segment header. An unknown version is `UnsupportedFormat`; everything else is
+/// judged after the walk, against the final `reaped_through`.
+fn read_reap_dir(env: &Env, reap_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ctx) -> Result<ReapDir> {
+    let storage = &*env.storage;
+    let open_mode = if mode == Mode::Repair { OpenMode::ReadWrite } else { OpenMode::Read };
+    let mut out = ReapDir { dir: reap_dir.to_path_buf(), segs: BTreeMap::new(), max_id: 0 };
+    if !storage.exists(reap_dir).map_err(io_err(reap_dir))? {
+        return Ok(out);
+    }
+    for name in storage.list(reap_dir).map_err(io_err(reap_dir))? {
+        let id = match parse_segment_name(&name) {
+            Some(SegName::Segment(id)) => id,
+            Some(SegName::Temp(id)) => {
+                out.max_id = out.max_id.max(id);
+                continue;
+            }
+            None => continue,
+        };
+        out.max_id = out.max_id.max(id);
+        let path = reap_dir.join(&name);
+        let file = storage.open(&path, open_mode).map_err(io_err(&path))?;
+        let size = file.len().map_err(io_err(&path))?;
+        let mut head = ReapHead::Damaged("the header is short");
+        if size >= HEADER_LEN {
+            let mut b = [0u8; HEADER_LEN as usize];
+            file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
+            head = match SegmentHeader::decode(&b) {
+                HeaderParse::Valid(h) if h.salt != salt => ReapHead::Damaged(FOREIGN_SALT),
+                HeaderParse::Valid(h) if h.kind == SegmentKind::Reap && h.id == id => {
+                    h.activation.map_or(ReapHead::Spare, ReapHead::Active)
+                }
+                HeaderParse::Valid(_) => ReapHead::Damaged("the header names another kind or id"),
+                HeaderParse::UnsupportedVersion(v) => {
+                    ctx.unsupported(&path, format!("segment format version {v}"))?;
+                    ReapHead::Damaged("unsupported format version")
+                }
+                HeaderParse::AllZero | HeaderParse::Damaged => ReapHead::Damaged("the header is damaged"),
+            };
+        }
+        out.segs.insert(id, ReapSeg { path, file, size, head });
+    }
+    Ok(out)
+}
+
+/// Step 5's `ReapRef` checks, after the walk. Each `ReapRef` in the valid prefix must name a reap segment covered by
+/// the final `reaped_through`, or one with a valid, activated header (with `expires-at`) holding a body frame whose
+/// position and length match. A failure at or below the certified position is `Corrupt`. Above it, the first
+/// failure ends the valid prefix: its frame start is returned, and the walk reruns up to it.
+fn check_refs(reap: &ReapDir, walk: &Walk, salt: u64, ctx: &mut Ctx) -> Result<Option<FrameAt>> {
+    for at in &walk.refs {
+        if at.r.reap_id <= walk.cert.reaped_through {
+            continue;
+        }
+        let Some(detail) = check_ref(reap, at, salt)? else { continue };
+        if at.end <= cert_at(&walk.cert) {
+            let path = reap.dir.join(segment_name(at.r.reap_id));
+            ctx.corrupt(&path, at.r.offset, Some(at.position), format!("{detail} (ReapRef at or below certified)"))?;
+        } else {
+            return Ok(Some(at.start));
+        }
+    }
+    Ok(None)
+}
+
+/// Why `at`'s body is not where its `ReapRef` says, or its expiry is past its segment's `expires-at` (the writer
+/// never puts a body there, spec 9), or `None` if neither.
+fn check_ref(reap: &ReapDir, at: &RefAt, salt: u64) -> Result<Option<String>> {
+    let r = &at.r;
+    let Some(seg) = reap.segs.get(&r.reap_id) else {
+        return Ok(Some(format!("reap segment {} is missing", r.reap_id)));
+    };
+    match seg.head {
+        ReapHead::Active(a) if a.expires_at != 0 && r.expiry > a.expires_at => {
+            return Ok(Some(format!(
+                "the ReapRef expires after its segment (expiry {}, expires-at {})",
+                r.expiry, a.expires_at
+            )));
+        }
+        ReapHead::Active(a) if a.expires_at != 0 => {}
+        ReapHead::Active(_) => return Ok(Some("the reap header has no expires-at".into())),
+        ReapHead::Spare => return Ok(Some("the reap header was never activated".into())),
+        ReapHead::Damaged(why) => return Ok(Some(format!("reap header: {why}"))),
+    }
+    let body_end = r.offset + FRAME_HEAD as u64 + u64::from(r.len);
+    if r.offset < HEADER_LEN || body_end > seg.size {
+        return Ok(Some("the reap body is past the end of its segment".into()));
+    }
+    // Bounded by the file size above, before anything is allocated.
+    let mut buf = vec![0u8; FRAME_HEAD + r.len as usize];
+    seg.file.read_exact_at(&mut buf, r.offset).map_err(io_err(&seg.path))?;
+    let head: [u8; FRAME_HEAD] = buf[..FRAME_HEAD].try_into().unwrap();
+    let matches = match parse_head(&head, true) {
+        HeadParse::Frame { len, generation, seq, .. } => {
+            len == r.len && generation == at.position.generation().get() && seq == at.position.seq()
+        }
+        _ => false,
+    };
+    if !matches {
+        return Ok(Some("no reap body frame for this position at the ReapRef's offset".into()));
+    }
+    if !check_frame(salt, &head, &buf[FRAME_HEAD..]) {
+        return Ok(Some("bad reap body checksum".into()));
+    }
+    Ok(None)
+}
+
+/// Step 8: the reap ids that `ReapRef`s in the main segments before `start`, the segment the walk starts in, name
+/// (spec 8.8). Read only for a damaged reap header that the walk and the starting checkpoint cannot clear, so its
+/// cost (a read of that history) is paid rarely. It walks from segment 1 with the walk's rules, as the inspector
+/// does, and stops at the start of `start`. `None` if it does not get there (damage or a gap in that history): no
+/// id can then be ruled out.
+fn refs_before(segs: &BTreeMap<u64, Seg>, start: u64, salt: u64, ctx: &mut Ctx) -> Result<Option<BTreeSet<u64>>> {
+    if start <= 1 {
+        return Ok(Some(BTreeSet::new()));
+    }
+    if !matches!(segs.get(&1), Some(s) if matches!(s.head, Head::Active(_))) {
+        return Ok(None);
+    }
+    let stop = FrameAt { segment_id: start, end_offset: HEADER_LEN };
+    let mut walk = Walk::new(salt, nothing_certified(), Some(stop));
+    let end = walk.run(segs, 1, ctx)?;
+    Ok((end == stop).then(|| walk.refs.iter().map(|r| r.r.reap_id).collect()))
+}
+
+/// Step 8: unlink the reap segments `delete` names (covered by `reaped_through`, never activated, or with a torn
+/// activation), then fsync `reap/`.
+fn reap_cleanup(env: &Env, reap_dir: &Path, reap: &ReapDir, delete: &[u64]) -> Result<()> {
+    let storage = &*env.storage;
+    for id in delete {
+        let path = &reap.segs[id].path;
+        storage.remove_file(path).map_err(io_err(path))?;
+    }
+    if !delete.is_empty() {
+        storage.sync_dir(reap_dir).map_err(io_err(reap_dir))?;
+    }
+    Ok(())
+}
+
 /// The state in a segment's opening frame (a `Checkpoint` or `GenerationStart`), if it is valid.
 fn opening_state(s: &Seg, salt: u64, ctx: &mut Ctx) -> Result<Option<CheckpointState>> {
     let off = HEADER_LEN;
@@ -464,10 +710,14 @@ struct Walk {
     next_seq: Option<u64>,
     last: Option<Position>,
     max_gen: u64,
-    refs: Vec<(FrameAt, ReapRef)>,
+    refs: Vec<RefAt>,
+    /// Where a failed `ReapRef` check ended the valid prefix: the walk stops at this frame start.
+    limit: Option<FrameAt>,
     /// `(generation, first seq)` of every `GenerationStart` met.
     gs_seen: Vec<(u64, u64)>,
     counts: BTreeMap<u64, Counts>,
+    /// The last frame accepted is a `Checkpoint` with `CLOSE_MARK`: the previous run closed cleanly (spec 9).
+    closed: bool,
 }
 
 /// How a segment's frames ended.
@@ -479,7 +729,7 @@ enum SegEnd {
 }
 
 impl Walk {
-    fn new(salt: u64, cert: CheckpointState) -> Walk {
+    fn new(salt: u64, cert: CheckpointState, limit: Option<FrameAt>) -> Walk {
         Walk {
             salt,
             cert,
@@ -488,8 +738,10 @@ impl Walk {
             last: None,
             max_gen: 0,
             refs: Vec::new(),
+            limit,
             gs_seen: Vec::new(),
             counts: BTreeMap::new(),
+            closed: false,
         }
     }
 
@@ -539,6 +791,9 @@ impl Walk {
         let mut w = Window::new(&*seg.file, seg.size);
         let mut off = HEADER_LEN;
         loop {
+            if self.limit == Some(FrameAt { segment_id: seg.id, end_offset: off }) {
+                return Ok(SegEnd::Stop(off));
+            }
             if off + FRAME_HEAD as u64 > seg.size {
                 return Ok(SegEnd::Clean(off));
             }
@@ -589,6 +844,7 @@ impl Walk {
                 return Ok(SegEnd::Stop(off));
             }
             *first_of_walk = false;
+            self.closed = matches!(payload, Payload::Checkpoint(_)) && seq == CLOSE_MARK;
             let counts = self.counts.entry(seg.id).or_default();
             counts.frames += 1;
             match payload {
@@ -599,7 +855,8 @@ impl Walk {
                     self.last = Some(p);
                     self.next_seq = Some(seq + 1);
                     if let Payload::ReapRef(r) = payload {
-                        self.refs.push((at, r));
+                        let start = FrameAt { segment_id: seg.id, end_offset: off };
+                        self.refs.push(RefAt { start, end: at, position: p, r });
                     }
                 }
                 Payload::Checkpoint(s) => raise(&mut self.cert, &s),
@@ -745,15 +1002,40 @@ fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Resul
 /// failed sync they may be clean but missing on disk. Only the rewrite makes the latter dirty again. The zeros after
 /// a predecessor's last frame can be such pages: an earlier open zeroed a torn frame there and its sync failed, so
 /// this open's walk read zeros and went on to the next segment (gate 3 re-review).
-fn recovery_sync(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, cert: &CheckpointState, e: FrameAt) -> Result<()> {
+///
+/// Reap side first (spec 8.7, in the order of 5.3): the header and body frame of every reap segment a `ReapRef`
+/// above the certified position names (unless `reaped_through` covers it), rewritten and synced before the main
+/// segments, so a crash in between never leaves a synced `ReapRef` without its body.
+fn recovery_sync(
+    env: &Env,
+    dir: &Path,
+    segs: &BTreeMap<u64, Seg>,
+    reap: &ReapDir,
+    refs: &[RefAt],
+    cert: &CheckpointState,
+    e: FrameAt,
+) -> Result<()> {
     let storage = &*env.storage;
+    let mut touched = BTreeMap::new();
+    for at in refs.iter().filter(|at| at.end > cert_at(cert) && at.r.reap_id > cert.reaped_through) {
+        // `check_refs` accepted it, so the segment exists and the body lies inside it.
+        let seg = &reap.segs[&at.r.reap_id];
+        if touched.insert(at.r.reap_id, seg).is_none() {
+            rewrite(&*seg.file, &seg.path, 0, HEADER_LEN)?;
+        }
+        let end = (at.r.offset + frame_len(at.r.len as usize) as u64).min(seg.size);
+        rewrite(&*seg.file, &seg.path, at.r.offset, end)?;
+    }
+    for seg in touched.values() {
+        seg.file.sync_data().map_err(io_err(&seg.path))?;
+    }
     for seg in segs.values().filter(|s| s.id >= cert.segment_id && s.id <= e.segment_id) {
         let end = if seg.id == e.segment_id { e.end_offset } else { seg.size };
         let from = if seg.id == cert.segment_id { cert.end_offset.min(end) } else { 0 };
         if seg.id != cert.segment_id {
-            rewrite(seg, 0, HEADER_LEN)?;
+            rewrite(&*seg.file, &seg.path, 0, HEADER_LEN)?;
         }
-        rewrite(seg, from.max(HEADER_LEN), end)?;
+        rewrite(&*seg.file, &seg.path, from.max(HEADER_LEN), end)?;
         seg.file.sync_data().map_err(io_err(&seg.path))?;
     }
     for sub in [MAIN_DIR, REAP_DIR] {
@@ -764,14 +1046,14 @@ fn recovery_sync(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, cert: &Checkp
 }
 
 /// Reads `a..b` and writes the same bytes back, in chunks.
-fn rewrite(seg: &Seg, a: u64, b: u64) -> Result<()> {
+fn rewrite(file: &dyn StorageFile, path: &Path, a: u64, b: u64) -> Result<()> {
     let mut at = a;
     let mut buf = Vec::new();
     while at < b {
         let n = (b - at).min(CHUNK as u64) as usize;
         buf.resize(n, 0);
-        seg.file.read_exact_at(&mut buf, at).map_err(io_err(&seg.path))?;
-        seg.file.write_all_at(&buf, at).map_err(io_err(&seg.path))?;
+        file.read_exact_at(&mut buf, at).map_err(io_err(path))?;
+        file.write_all_at(&buf, at).map_err(io_err(path))?;
         at += n as u64;
     }
     Ok(())
