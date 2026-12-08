@@ -111,7 +111,6 @@ impl Options {
     }
 
     /// `clock_checkpoint_interval`, or `reap_interval` when it is not set.
-    #[expect(dead_code, reason = "gate 1 unit D uses it")]
     pub(crate) fn effective_clock_checkpoint_interval(&self) -> Duration {
         self.clock_checkpoint_interval.unwrap_or(self.reap_interval)
     }

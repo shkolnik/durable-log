@@ -336,6 +336,34 @@ fn sync_passes_do_not_chain_under_steady_appends() {
     fx.close().unwrap();
 }
 
+/// R16: exposure runs from the first record write the previous certifying capture did not cover to the publish of
+/// `durable`. Two records 30 ms apart; the pass is held before its publish until 200 ms after the first write.
+#[test]
+fn exposure_runs_from_first_uncaptured_write_to_publish() {
+    let fx = open(24, Options::default());
+    fx.wait_parked();
+    let first = fx.append(record(24, 0)).unwrap();
+    // Before the first tick (100 ms after open): nothing wakes.
+    fx.clock.advance(Duration::from_millis(30));
+    let second = fx.append(record(24, 1)).unwrap();
+    assert!(second > first);
+    fx.env.failpoints.set("sync.before_publish", FailAction::Hold, 0);
+    let j = fx.journal.clone();
+    let barrier = fx.rt.spawn(async move { j.wait_durable(second).await });
+    fx.env.failpoints.wait_until_held("sync.before_publish");
+    let clock = fx.clock.clone();
+    bounded(move || clock.advance(Duration::from_millis(170)));
+    fx.env.failpoints.release("sync.before_publish");
+    fx.block(barrier).unwrap().unwrap();
+    // The `Checkpoint` frame's own sync follows; it certifies nothing new.
+    fx.wait_parked();
+    let info = fx.journal.info();
+    assert_eq!(info.certifies, 1);
+    assert_eq!(info.exposure_max, Duration::from_millis(200));
+    assert_eq!(info.exposure_total, Duration::from_millis(200));
+    fx.close().unwrap();
+}
+
 #[test]
 fn barrier_not_held_by_spare_fill() {
     // The second fill (spare 2) holds; spare 1 is taken at open.

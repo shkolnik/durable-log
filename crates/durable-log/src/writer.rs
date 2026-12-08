@@ -527,6 +527,10 @@ impl Writer {
             let mut book = lock(&self.shared.book);
             self.record_written(&mut book.files);
             book.unsynced_bytes += buf.len() as u64 + reap_written;
+            // The exposure note (spec 6.4, R16): the oldest record write no certifying capture has covered yet.
+            if book.oldest_uncertified.is_none() {
+                book.oldest_uncertified = Some(self.env.clock.now());
+            }
             book.visible_pos = Some(last);
             book.visible_at = at;
             book.unsynced_bytes >= self.sync_trigger_bytes
@@ -675,8 +679,16 @@ impl Writer {
         }
         if let Some(state) = checkpoint {
             self.certified = state;
+            self.checkpoint_written();
         }
         self.after_internal_frame()
+    }
+
+    /// A `Checkpoint` frame, with its clock reading, is written: the reaper's idle reading is due `C` after it
+    /// (spec 9, R13).
+    fn checkpoint_written(&self) {
+        let now = u64::try_from(self.env.clock.now().as_nanos()).unwrap_or(u64::MAX);
+        self.shared.last_checkpoint_at.store(now, Ordering::SeqCst);
     }
 
     /// Kicks the sync so the frame is synced at once, not at the next tick (spec 5.4). The kick comes before the
@@ -762,6 +774,7 @@ impl Writer {
             self.fail_io("write opening checkpoint", path, e);
             return Err(());
         }
+        self.checkpoint_written();
         let end = HEADER_LEN + buf.len() as u64;
         {
             let mut book = lock(&self.shared.book);
