@@ -104,6 +104,16 @@ struct Model {
     calls: u64,
     handles: usize,
     trace: VecDeque<String>,
+    fs_type: SimFsType,
+}
+
+/// What `fs_type` answers; `sim` unless a test sets it.
+struct SimFsType(Option<String>);
+
+impl Default for SimFsType {
+    fn default() -> Self {
+        SimFsType(Some("sim".to_string()))
+    }
 }
 
 /// splitmix64: small, deterministic and good enough for choosing subsets.
@@ -512,8 +522,14 @@ impl SimStorage {
                 inodes.insert(*ino, Inode { cache: disk.clone(), disk, ..Inode::default() });
             }
         }
-        let model = Model { cached: ns.clone(), durable: ns, inodes, next_ino: m.next_ino, ..Model::default() };
+        let fs_type = SimFsType(m.fs_type.0.clone());
+        let model =
+            Model { cached: ns.clone(), durable: ns, inodes, next_ino: m.next_ino, fs_type, ..Model::default() };
         SimStorage::from_model(model)
+    }
+    /// The filesystem type every path reports from now on; `None` for an unknown one. The default is `sim`.
+    pub fn set_fs_type(&self, fs_type: Option<&str>) {
+        self.m().fs_type = SimFsType(fs_type.map(str::to_string));
     }
     pub fn read_cache(&self, path: &Path) -> Option<Vec<u8>> {
         let m = self.m();
@@ -697,7 +713,7 @@ impl Storage for SimSession {
         let p = norm(path);
         let mut m = lock(&self.model);
         m.begin(format!("fs_type {}", p.display()), &[], &[&p], self.epoch, None).ok()?;
-        Some("sim".to_string())
+        m.fs_type.0.clone()
     }
 }
 

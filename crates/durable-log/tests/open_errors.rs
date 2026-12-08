@@ -95,3 +95,86 @@ fn open_on_a_foreign_directory_leaves_no_lock_file() {
     assert!(matches!(r, Err(Error::UnsupportedFormat { .. })), "{:?}", r.err());
     assert_eq!(tree(tmp.path()), before);
 }
+
+/// The filesystem class and the network refusal on simulated storage (spec 8.1, 13; R12).
+#[cfg(feature = "fault-injection")]
+mod filesystem {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use durable_log::{Error, FsClass, Journal, Options, SimOp, Storage, TestEnv, inspect_with};
+
+    const DIR: &str = "/j";
+    /// Hang guard only: turns a hang into a failure. Never a timing assertion.
+    const HANG: Duration = Duration::from_secs(60);
+
+    fn close(journal: Journal) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("hung") }).unwrap();
+    }
+
+    #[test]
+    fn network_filesystem_is_refused_before_anything_is_created() {
+        let (env, sim, _clock) = TestEnv::sim(1);
+        sim.set_fs_type(Some("nfs4"));
+        let r = Journal::open_with(DIR, Options::default(), &env);
+        match r {
+            Err(Error::UnsupportedFilesystem { path, fs_type }) => {
+                assert_eq!(path, Path::new(DIR));
+                assert_eq!(fs_type, "nfs4");
+            }
+            Err(e) => panic!("expected UnsupportedFilesystem, got {e:?}"),
+            Ok(_) => panic!("open succeeded on nfs4"),
+        }
+        assert!(!sim.exists(Path::new(DIR)).unwrap(), "the journal directory was created");
+        assert_eq!(sim.op_count(SimOp::Create), 0);
+        assert_eq!(sim.op_count(SimOp::Open), 0);
+        // Every fuse.* type is refused the same way.
+        sim.set_fs_type(Some("fuse.sshfs"));
+        let r = Journal::open_with(DIR, Options::default(), &env);
+        assert!(matches!(r, Err(Error::UnsupportedFilesystem { .. })), "{:?}", r.err());
+        assert_eq!(sim.op_count(SimOp::Create), 0);
+    }
+
+    #[test]
+    fn network_filesystem_opens_with_the_option() {
+        let (env, sim, _clock) = TestEnv::sim(2);
+        sim.set_fs_type(Some("nfs4"));
+        let mut options = Options::default();
+        options.allow_network_fs = true;
+        let journal = Journal::open_with(DIR, options.clone(), &env).expect("open with allow_network_fs");
+        let info = journal.info();
+        assert_eq!(info.fs_class, FsClass::Network);
+        assert_eq!(info.fs_type.as_deref(), Some("nfs4"));
+        close(journal);
+        // `inspect` does not check the filesystem.
+        inspect_with(DIR, &env).expect("inspect on nfs4");
+        // A reopen without the option is refused too, and changes nothing.
+        let before = (sim.op_count(SimOp::Create), sim.op_count(SimOp::Open));
+        let r = Journal::open_with(DIR, Options::default(), &env);
+        assert!(matches!(r, Err(Error::UnsupportedFilesystem { .. })), "{:?}", r.err());
+        assert_eq!((sim.op_count(SimOp::Create), sim.op_count(SimOp::Open)), before);
+        let journal = Journal::open_with(DIR, options, &env).expect("reopen with allow_network_fs");
+        close(journal);
+    }
+
+    #[test]
+    fn info_reports_the_class() {
+        let cases: &[(Option<&str>, FsClass)] = &[
+            (Some("overlay"), FsClass::Qualified),
+            (Some("btrfs"), FsClass::CopyOnWrite),
+            (Some("tmpfs"), FsClass::MemoryOnly),
+            (Some("fuseblk"), FsClass::Unknown),
+            (None, FsClass::Unknown),
+        ];
+        for (i, (fs_type, class)) in cases.iter().enumerate() {
+            let (env, sim, _clock) = TestEnv::sim(10 + i as u64);
+            sim.set_fs_type(*fs_type);
+            let journal = Journal::open_with(DIR, Options::default(), &env).expect("open");
+            let info = journal.info();
+            assert_eq!(info.fs_class, *class, "{fs_type:?}");
+            assert_eq!(info.fs_type.as_deref(), *fs_type);
+            close(journal);
+        }
+    }
+}

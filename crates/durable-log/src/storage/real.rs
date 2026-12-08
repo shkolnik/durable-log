@@ -58,8 +58,9 @@ impl Storage for RealStorage {
         }
     }
     fn fs_type(&self, path: &Path) -> Option<String> {
-        // Resolve through the nearest existing ancestor, so a path not created yet still answers.
-        let mut probe: PathBuf = path.to_path_buf();
+        // Resolve through the nearest existing ancestor, so a path not created yet still answers. Made absolute
+        // first: a relative path would pop down to "" and never resolve.
+        let mut probe: PathBuf = std::path::absolute(path).ok()?;
         let canonical = loop {
             if let Ok(c) = fs::canonicalize(&probe) {
                 break c;
@@ -199,5 +200,66 @@ mod tests {
         assert_eq!(fs_type_in(info, Path::new("/data/deeper")).as_deref(), Some("xfs"));
         assert_eq!(fs_type_in(info, Path::new("/data x/j")).as_deref(), Some("tmpfs"));
         assert_eq!(fs_type_in(info, Path::new("/home")).as_deref(), Some("ext4"));
+    }
+
+    /// Plan review focus 2: mountinfo as real systems write it, and the paths open gives the check.
+    #[test]
+    fn mountinfo_parsing_handles_escapes_and_nested_mounts() {
+        let info = "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+                    40 22 8:2 / /mnt/my\\040disk rw,relatime shared:2 - btrfs /dev/sdb1 rw\n\
+                    41 22 8:3 / /data rw,relatime shared:3 - xfs /dev/sdc1 rw\n\
+                    42 41 0:50 / /data/share rw,relatime shared:4 master:1 - nfs4 host:/export rw,vers=4.2\n\
+                    43 22 0:51 / /mnt/a\\134b rw - tmpfs tmpfs rw\n";
+        let ty = |p: &str| fs_type_in(info, Path::new(p));
+        // An escaped space in the mount point.
+        assert_eq!(ty("/mnt/my disk/j").as_deref(), Some("btrfs"));
+        assert_eq!(ty("/mnt/my disk").as_deref(), Some("btrfs"));
+        assert_eq!(ty("/mnt/my\\040disk/j").as_deref(), Some("ext4"));
+        // An escaped backslash.
+        assert_eq!(ty("/mnt/a\\b/j").as_deref(), Some("tmpfs"));
+        // Nested mounts: the longest mount point that holds the path wins, by whole components.
+        assert_eq!(ty("/data/share/j").as_deref(), Some("nfs4"));
+        assert_eq!(ty("/data/shared/j").as_deref(), Some("xfs"));
+        assert_eq!(ty("/data/j").as_deref(), Some("xfs"));
+        assert_eq!(ty("/database").as_deref(), Some("ext4"));
+        // A path below a directory that does not exist: the mount that would hold it.
+        assert_eq!(ty("/data/share/missing/deeper/j").as_deref(), Some("nfs4"));
+        // A mount on top of another at the same point: the later line wins.
+        let over = format!("{info}50 41 0:60 / /data rw - overlay overlay rw\n");
+        assert_eq!(fs_type_in(&over, Path::new("/data/j")).as_deref(), Some("overlay"));
+        assert_eq!(fs_type_in(&over, Path::new("/data/share/j")).as_deref(), Some("nfs4"));
+        // Lines without the separator are skipped.
+        assert_eq!(fs_type_in("garbage\n", Path::new("/j")), None);
+    }
+
+    /// Real storage resolves a symlink to its target's filesystem, and a relative or missing path through the
+    /// nearest existing ancestor.
+    #[test]
+    fn real_fs_type_follows_symlinks_and_relative_paths() {
+        // A relative path that does not exist resolves through the current directory.
+        let cwd = RealStorage.fs_type(&std::env::current_dir().unwrap());
+        assert!(cwd.is_some());
+        assert_eq!(RealStorage.fs_type(Path::new("no-such-journal-dir")), cwd);
+        assert_eq!(RealStorage.fs_type(Path::new("no-such-journal-dir/a/b")), cwd);
+        let info = fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let here = RealStorage.fs_type(tmp.path()).unwrap();
+        // A mount whose type differs from the temp directory's, with a directory we can link to.
+        let other = info.lines().find_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mount = PathBuf::from(unescape(left.split(' ').nth(4)?));
+            let fs = right.split(' ').next()?;
+            let canonical = fs::canonicalize(&mount).ok()?;
+            let differs = fs != here && fs_type_in(&info, &canonical).as_deref() == Some(fs);
+            (differs && canonical.is_dir()).then(|| (canonical, fs.to_string()))
+        });
+        let Some((target, target_type)) = other else {
+            eprintln!("skipped the symlink case: no mount of another type is visible");
+            return;
+        };
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(RealStorage.fs_type(&link).as_deref(), Some(target_type.as_str()));
+        assert_eq!(RealStorage.fs_type(&link.join("missing/j")).as_deref(), Some(target_type.as_str()));
     }
 }
