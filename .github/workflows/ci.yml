@@ -64,7 +64,9 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --version | sed -n 2p
-          shellcheck bench/*.sh bench/load/*.sh .github/scripts/*.sh
+          # SC1091: the qualify scripts source files by paths that exist only at run time (and in the guest).
+          shellcheck -e SC1091 bench/*.sh bench/load/*.sh .github/scripts/*.sh crates/durable-log/scripts/*.sh \
+            qualify/*.sh qualify/guest/*.sh
       - name: actionlint
         run: '"$RUNNER_TEMP/actionlint"'
 
