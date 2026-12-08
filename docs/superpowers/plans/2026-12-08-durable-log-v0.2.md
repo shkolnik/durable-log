@@ -649,8 +649,9 @@ New failure points: `open.clean.before_mark`, `open.clean.after_mark`, `open.cle
 
 ### Unit 0b (serial, an agent; beside unit A, before B to F start): the open path refactor
 
-**Files:** `src/open.rs`, `src/open_clean.rs` (new), `src/lib.rs` (the `mod` line). Disjoint from unit A's files,
-so it runs in its own worktree while A runs. B to F start when unit A and unit 0b are both merged.
+**Files:** `src/open.rs`, `src/open_clean.rs` (new), `src/lib.rs` (the `mod open_clean` line only; unit 0 does
+not add it). Disjoint from unit A's files, so it runs in its own worktree while A runs. B to F start when unit
+A and unit 0b are both merged.
 
 A refactor with no behavior change: no test file changes, and the whole suite is green on its commit. It is its
 own unit because it is too much for a signatures step: it splits v1's `start_generation` and moves code.
