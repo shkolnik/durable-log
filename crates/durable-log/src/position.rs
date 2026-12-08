@@ -29,13 +29,18 @@ impl Position {
         Position { generation, seq }
     }
 
-    /// The position with this generation and sequence number. Every pair is accepted; whether the journal issued
-    /// it is checked where the position is used.
+    /// The position with this generation and sequence number, for consumers that store the two numbers
+    /// themselves. Every pair is accepted, `(0, 0)` and `(u64::MAX, u64::MAX)` included. Whether the journal issued
+    /// it is checked where it is used: reads and [`Journal::wait_durable`](crate::Journal::wait_durable) answer
+    /// `UnknownPosition` for a position never issued and `PositionLost` for one lost in a crash, exactly as for a
+    /// stored position. `Position::from_parts(g, s).parts() == (g, s)` for every pair.
     pub const fn from_parts(generation: u64, seq: u64) -> Position {
         Position { generation: Generation(generation), seq }
     }
 
-    /// The `(generation, seq)` pair; [`Position::from_parts`] turns it back into this position.
+    /// The `(generation, seq)` pair; [`Position::from_parts`] turns it back into this position. There is no
+    /// single-number form: comparing only the seq is a deliberate `parts().1`, and seqs of different generations
+    /// may be equal.
     pub const fn parts(&self) -> (u64, u64) {
         (self.generation.0, self.seq)
     }
@@ -49,7 +54,19 @@ impl Position {
         self.seq
     }
 
-    /// The 17-byte encoding: a version byte (1), then generation and seq big-endian. Sorts like `Ord`.
+    /// The 17-byte encoding, a stable format that is part of the crate's contract:
+    ///
+    /// - byte 0 is the version byte, `1`;
+    /// - bytes 1..9 are the generation, big-endian;
+    /// - bytes 9..17 are the seq, big-endian.
+    ///
+    /// The byte order of encodings equals the `Ord` order of positions, so the bytes can serve as a key in other
+    /// stores. `g8.103` encodes as `01 00 00 00 00 00 00 00 08 00 00 00 00 00 00 00 67`.
+    ///
+    /// The version byte rule: version 1 means this layout for as long as the crate exists. A different layout
+    /// would get a new version byte and a new method; `encode` keeps writing version 1 and
+    /// [`Position::decode`] keeps reading it. A consumer may rely on byte 0 being 1 and may build or parse the 17
+    /// bytes itself.
     pub fn encode(&self) -> [u8; 17] {
         let mut out = [0u8; 17];
         out[0] = ENCODING_VERSION;
@@ -58,7 +75,9 @@ impl Position {
         out
     }
 
-    /// Decodes [`Position::encode`]'s output. A wrong length or version is `Error::InvalidPosition`.
+    /// Decodes [`Position::encode`]'s format. It takes exactly 17 bytes with version byte 1; anything else is
+    /// `Error::InvalidPosition`. Like [`Position::from_parts`], it accepts any generation and seq; the journal
+    /// checks the position where it is used.
     pub fn decode(bytes: &[u8]) -> Result<Position> {
         let bytes: &[u8; 17] =
             bytes.try_into().map_err(|_| Error::InvalidPosition(format!("expected 17 bytes, got {}", bytes.len())))?;
@@ -76,6 +95,9 @@ impl Position {
 /// The version byte that starts every encoded position.
 const ENCODING_VERSION: u8 = 1;
 
+/// The text form, a stable format that is part of the crate's contract: `g<generation>.<seq>`, both in decimal ASCII
+/// digits without sign, spaces or leading zeros, for example `g8.103`. Each position has exactly one text form, and
+/// [`FromStr`](std::str::FromStr) reads it back.
 impl std::fmt::Display for Position {
     /// `g{generation}.{seq}`, for example `g8.103`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,9 +105,13 @@ impl std::fmt::Display for Position {
     }
 }
 
+/// Parses the text form that `Display` writes, and only that form: `g<generation>.<seq>` in decimal ASCII digits.
+/// A sign, a space, a leading zero (`g08.103`), a value above `u64::MAX` or any other text is
+/// `Error::InvalidPosition`.
 impl std::str::FromStr for Position {
     type Err = crate::error::Error;
 
+    /// See the impl's documentation.
     fn from_str(s: &str) -> Result<Position> {
         let bad = || Error::InvalidPosition(format!("expected g<generation>.<seq>, got {s:?}"));
         let rest = s.strip_prefix('g').ok_or_else(bad)?;
@@ -249,6 +275,48 @@ mod tests {
             "g00.0",
             "g0.00",
         ] {
+            assert!(matches!(s.parse::<Position>(), Err(Error::InvalidPosition(_))), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn from_parts_round_trips() {
+        // Both are usable in const context.
+        const P: Position = Position::from_parts(8, 103);
+        const PARTS: (u64, u64) = P.parts();
+        assert_eq!(PARTS, (8, 103));
+        assert_eq!(P, pos(8, 103));
+        let mut rng = StdRng::seed_from_u64(0x9a27);
+        for _ in 0..1_000 {
+            let (g, s) = (random_u64(&mut rng), random_u64(&mut rng));
+            let p = Position::from_parts(g, s);
+            assert_eq!(p.parts(), (g, s));
+            assert_eq!((p.generation().get(), p.seq()), (g, s));
+            assert_eq!(Position::from_parts(p.parts().0, p.parts().1), p);
+        }
+        for (g, s) in [(0, 0), (u64::MAX, u64::MAX), (0, u64::MAX), (u64::MAX, 0)] {
+            assert_eq!(Position::from_parts(g, s).parts(), (g, s));
+        }
+    }
+
+    #[test]
+    fn encode_layout_is_pinned() {
+        let golden: [u8; 17] = [
+            0x01, // version byte
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, // generation 8, big-endian
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x67, // seq 103, big-endian
+        ];
+        assert_eq!(Position::from_parts(8, 103).encode(), golden);
+        assert_eq!(Position::decode(&golden).unwrap(), Position::from_parts(8, 103));
+    }
+
+    #[test]
+    fn text_form_is_pinned() {
+        assert_eq!(Position::from_parts(8, 103).to_string(), "g8.103");
+        assert_eq!(Position::from_parts(0, 0).to_string(), "g0.0");
+        assert_eq!(Position::from_parts(u64::MAX, u64::MAX).to_string(), format!("g{0}.{0}", u64::MAX));
+        assert_eq!("g8.103".parse::<Position>().unwrap(), Position::from_parts(8, 103));
+        for s in ["g08.103", "g8.+103", "g8. 103"] {
             assert!(matches!(s.parse::<Position>(), Err(Error::InvalidPosition(_))), "{s:?}");
         }
     }

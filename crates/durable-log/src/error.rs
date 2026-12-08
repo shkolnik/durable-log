@@ -100,20 +100,21 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// For callers that only branch on the kind of error (R14).
 impl Error {
-    /// True for [`Error::Closed`].
+    /// True for [`Error::Closed`]: the journal is closing or closed; reopen to go on.
     pub fn is_closed(&self) -> bool {
-        todo!()
+        matches!(self, Error::Closed)
     }
 
-    /// True for [`Error::Failed`].
+    /// True for [`Error::Failed`]: the journal failed for good; reopen to go on.
     pub fn is_failed(&self) -> bool {
-        todo!()
+        matches!(self, Error::Failed(_))
     }
 
-    /// True for [`Error::NoSpace`].
+    /// True for [`Error::NoSpace`]: the disk is full; the journal stays open and may be retried.
     pub fn is_no_space(&self) -> bool {
-        todo!()
+        matches!(self, Error::NoSpace)
     }
 }
 
@@ -204,5 +205,72 @@ mod tests {
         let without = Error::Failed(Arc::new(FailCause { what: "w".into(), path: None, source: None }));
         assert!(without.source().is_none());
         assert!(Error::Closed.source().is_none());
+    }
+
+    /// One value of every variant, with its name.
+    fn every_variant() -> Vec<(&'static str, Error)> {
+        let p = Position::from_parts(1, 2);
+        let cause = || Arc::new(FailCause { what: "x".into(), path: None, source: None });
+        vec![
+            ("Locked", Error::Locked),
+            ("Closed", Error::Closed),
+            ("Failed", Error::Failed(cause())),
+            ("NoSpace", Error::NoSpace),
+            ("TooLarge", Error::TooLarge { len: 2, max: 1 }),
+            ("NoReapTtl", Error::NoReapTtl),
+            ("ObserverPanicked", Error::ObserverPanicked),
+            ("PositionLost", Error::PositionLost { position: p, generation_ended_at: None }),
+            ("UnknownPosition", Error::UnknownPosition(p)),
+            (
+                "Corrupt",
+                Error::Corrupt(Box::new(CorruptDetail {
+                    path: PathBuf::from("/j"),
+                    offset: 0,
+                    position: None,
+                    detail: "x".into(),
+                })),
+            ),
+            ("UnsupportedFormat", Error::UnsupportedFormat { path: PathBuf::from("/j"), detail: "x".into() }),
+            (
+                "UnsupportedFilesystem",
+                Error::UnsupportedFilesystem { path: PathBuf::from("/j"), fs_type: "nfs".into() },
+            ),
+            ("InvalidOptions", Error::InvalidOptions("x".into())),
+            ("InvalidPosition", Error::InvalidPosition("x".into())),
+            ("Io", Error::Io { path: PathBuf::from("/j"), source: std::io::Error::other("x") }),
+        ]
+    }
+
+    /// The match has no wildcard: a new variant fails to compile here until `every_variant` lists it.
+    fn listed(e: &Error) -> bool {
+        match e {
+            Error::Locked
+            | Error::Closed
+            | Error::Failed(_)
+            | Error::NoSpace
+            | Error::TooLarge { .. }
+            | Error::NoReapTtl
+            | Error::ObserverPanicked
+            | Error::PositionLost { .. }
+            | Error::UnknownPosition(_)
+            | Error::Corrupt(_)
+            | Error::UnsupportedFormat { .. }
+            | Error::UnsupportedFilesystem { .. }
+            | Error::InvalidOptions(_)
+            | Error::InvalidPosition(_)
+            | Error::Io { .. } => true,
+        }
+    }
+
+    #[test]
+    fn error_kind_helpers() {
+        let all = every_variant();
+        assert_eq!(all.len(), 15);
+        for (name, e) in &all {
+            assert!(listed(e));
+            assert_eq!(e.is_closed(), *name == "Closed", "is_closed on {name}");
+            assert_eq!(e.is_failed(), *name == "Failed", "is_failed on {name}");
+            assert_eq!(e.is_no_space(), *name == "NoSpace", "is_no_space on {name}");
+        }
     }
 }
