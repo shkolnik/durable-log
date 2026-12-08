@@ -132,3 +132,12 @@ The review's estimate for the full design: 1,800-2,600 production and 2,800-4,20
 8. Followers after the last handle closes. Decided 2026-12-06: "On the open question I accept your recommendation."
    A follower ends at once when every handle is gone, including `close` on the last one; records it had not read
    stay on disk for a reader after reopen.
+9. Phase 1 hand-off, decided 2026-12-08. Load target reading (plain vs barrier-inclusive p99): "Defer - let's
+   revisit with numbers on the next build." Sync timing in `Info`: "Accept - follow up". Zeroing on open: "All
+   things being equal, I think the more control a library consumer has over when to "pay the file initialization
+   penalty" required to allocate the initial file, the better. This is more or less a "pause the world" moment so it
+   will depend app to app what is the best point for that to happen." Distribution: "Distro over git repo for now."
+   (a git dependency, not crates.io). Calls open to correction (spec 15): "Discuss after next round of revisions."
+   Adoption: "Leaning towards yes, but the lead agent on the project has established specific criteria."
+10. First-consumer feedback (2026-12-08) is designed in spec revision 5. The owner said its open questions are not
+   blockers: "can you continue now and we discuss later?" The proposals stay marked for the owner to correct.
