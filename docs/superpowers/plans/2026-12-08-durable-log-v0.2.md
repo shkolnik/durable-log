@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or
 > superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-Plan draft 2, 2026-12-08. Reviewed once; the fixes are in and not yet re-reviewed (see the review log at the end).
+Plan draft 3, 2026-12-08. Reviewed twice; the second round of fixes is in (see the review log at the end).
 
 **Goal:** Build version 0.2 of the `durable-log` crate: spec revision 5 on top of the merged v1. New read and
 position API, an open that writes almost nothing after a clean close, consumer control over the zero-fill, burned
@@ -34,17 +34,17 @@ unit 0 or an earlier gate committed, so they run in separate worktrees at once.
 G1 API, no format --> G2 Format revision 2, --> G3 Retention      --> G4 Qualification, --> G5 Sealing
    change                clean open, crash       (recovery review)     benchmark, docs,      (optional: the
    unit 0, then          open without R7         unit 0, then          results               owner decides, Q3)
-   A to E parallel       unit 0, A, then         A, B, C parallel,     A, B, C parallel,     unit 0, A (with B),
+   A to E parallel       unit 0, A and 0b, then  A, B, C parallel,     A, B, C parallel,     unit 0, A (with B),
                          B to F parallel         then D                then D                then C and D
 ```
 
 | Gate | Units | Parallel |
 |---|---|---|
 | 1 | 0 signatures; A `AtOrAfter`; B positions, `visible`; C filesystem class; D timing, clock; E tokio | A to E |
-| 2 | 0; A format; B writer and reads; C preparer; D clean open; E crash open, new journal; F drivers | B to F |
+| 2 | 0 signatures; 0b open path split; A format; B writer and reads; C preparer; D clean open; E crash open, new journal; F drivers | A with 0b; B to F |
 | 3 | 0; A trim call and writer; B recovery; C readers; D drivers | A, B, C |
 | 4 | A benchmark; B guest qualification; C documentation; D measurements and results | A, B, C |
-| 5 | 0; A recovery and open; B readers; C drivers; D replay, cells, results | A with B; C with D |
+| 5 | 0; A recovery and open; B readers; C drivers; D replay, cells, results | A with B; then C with D |
 
 The gates are serial: each changes files the next one builds on (`writer.rs`, `recovery.rs`, `open.rs`). The
 parallelism is inside the gates.
@@ -58,7 +58,7 @@ units named, not the gate order.
 | Q | Lean taken | First used | If the owner says otherwise |
 |---|---|---|---|
 | Q6 | `Position::from_parts` and `parts` exist | G1 units 0, B | Drop two functions and `from_parts_round_trips` |
-| Q10 | Network filesystems refused, opt-in option | G1 unit C | `fsclass::check` never refuses; class only |
+| Q10 | Network filesystems refused, opt-in option | G1 units 0, C | `fsclass::check` never refuses; class only |
 | Q11 | `clock_checkpoint_interval` defaults to `reap_interval` | G1 units 0, D | Change one default and one test value |
 | Q12 | Exposure counters in `Info` | G1 units 0, D | Drop the note (D) and three `Info` fields (unit 0) |
 | Q14 | Tokio floor is "builds and passes" | G1 unit E | The script's floor becomes the lowest clean release |
@@ -234,7 +234,7 @@ crate's own tests stay green on this commit.
 
 ```rust
 // read.rs
-#[non_exhaustive]                                  // new; exhaustive matches in the crate get their arm
+#[non_exhaustive]            // new; it bites matches outside the crate (integration tests, bench), not inside
 pub enum Start { Beginning, At(Position), After(Position), AtOrAfter(Position) }
 // read_batch's AtOrAfter arm is todo!() until unit A.
 
@@ -338,7 +338,8 @@ unit tests in `position.rs` and `error.rs`.
 
 **Interfaces.** Consumes `next_seq_to_issue`, `classify_position`, `from_parts` and `parts` (unit 0, written in
 full there). Produces the tests and the documented contract of `from_parts` and `parts`, the three error helpers,
-`visible` and `visible_after`. The rustdoc of `encode`, `decode`, `Display` and `FromStr` states the stable formats of spec 11, the version byte rule included.
+`visible` and `visible_after`. The rustdoc of `encode`, `decode`, `Display` and `FromStr` states
+the stable formats of spec 11, the version byte rule included.
 `visible_after`: return the watch's value as soon as it is above `seen` (`None` is below every position);
 otherwise read the lifecycle; if the journal ended, look at the watch once more, then return `Closed` or
 `Failed(cause)`. It subscribes to `Shared::visible` and reads no file.
@@ -431,8 +432,9 @@ Produces the `Info` values of spec 13:
 
 ### Unit E (parallel): the tokio floor (R4)
 
-**Files:** `crates/durable-log/scripts/tokio-floor.sh`, `.github/workflows/ci.yml` (job `minimal tokio`, added to
-`ci-green`), `crates/durable-log/Cargo.toml` (the two `tokio` requirements).
+**Files:** `crates/durable-log/scripts/tokio-floor.sh`, `.github/workflows/ci.yml` (job `minimal tokio`, which
+runs the script's `check` mode only; added to `ci-green`), `crates/durable-log/Cargo.toml` (the two `tokio`
+requirements).
 
 The floor cannot be found inside the workspace: there is one `Cargo.lock`, and other members ask for a newer tokio
 (`qualify/tools` wants `1.54`), so `cargo update -p tokio --precise <lower>` fails there (the plan review ran it).
@@ -442,14 +444,25 @@ workspace's `Cargo.lock` is never touched, and no other member's tokio requireme
 - [ ] Write `crates/durable-log/scripts/tokio-floor.sh`. Setup, both modes: copy `crates/durable-log` (without
   `target`) and `rust-toolchain.toml` into a new `mktemp -d` directory; in the copy's `Cargo.toml` add an empty
   `[workspace]` table and replace `[lints] workspace = true` by the root manifest's two lint tables as `[lints.rust]`
-  and `[lints.clippy]`; `cargo generate-lockfile` there. The copy is removed on exit. `find`: walk the tokio 1.x
-  minors downward from the newest; for each, in the copy, `cargo update -p tokio --precise <version>`, then
+  and `[lints.clippy]`; `cargo generate-lockfile` there. The copy is removed on exit. One trial of a version
+  `1.N.0`: in the copy, `cargo update -p tokio --precise 1.N.0`, then
   `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test` with default features,
-  `--no-default-features` and `--features fault-injection`; print the lowest that passes all. `check`: read the
-  requirement from `crates/durable-log/Cargo.toml`, pin tokio to it the same way, run the same commands. Pinned
-  toolchain only; no nightly flag.
-- [ ] Run `bash crates/durable-log/scripts/tokio-floor.sh find`. Expected: a version near 1.27 (inferred in spec
-  13; the run decides).
+  `--no-default-features` and `--features fault-injection`. `--precise` wants a full version: the script appends
+  `.0` to a requirement such as `1.28`.
+  `find`: first rewrite both tokio requirements in the copy (`[dependencies]` and `[dev-dependencies]`) to `"1"`;
+  with the committed requirement left in, cargo refuses every lower pin. Then walk down one minor at a time from
+  the requirement committed in `crates/durable-log/Cargo.toml`, and stop at the first version that fails a trial;
+  print the last one that passed. A cheap build (`cargo build --all-targets`) goes first in each trial, so a
+  version that does not compile costs seconds. A full trial takes minutes (the `fault-injection` tests alone
+  about three), so the walk is not run over every minor and not from the newest release.
+  `check`: read the requirement from `crates/durable-log/Cargo.toml`, leave it as it is, and run one trial at it.
+  Pinned toolchain only; no nightly flag.
+- [ ] Run `bash crates/durable-log/scripts/tokio-floor.sh find`. Expected: 1.28. The plan review ran the approach
+  by hand: 1.27.0 does not build (`watch::Receiver::wait_for` is missing), 1.28.0 builds all targets, 1.29.0 and
+  1.30.0 passed the parts that were run; the tests were not run at 1.28, so the script's run decides. Spec 13
+  says "near 1.27", inferred; the results state the measured floor.
+- [ ] In gate 4 the floor is not searched again: `find` then starts at the committed floor, so it is one passing
+  trial and one failing build.
 - [ ] Check the RustSec database for tokio advisories between the floor and the locked version. Raise the floor
   only for one that touches `sync::{Semaphore, watch, oneshot}` or `task::spawn_blocking` (Q14). Write the floor,
   the advisories looked at and the decision into the pull request, and keep them for the gate 4 results.
@@ -499,17 +512,23 @@ writes?
 Depends on Q1, Q2, Q4, Q7, Q13 (table at the top). Trim halves of this gate's tests wait for gate 3 (spec 16.1,
 "Gates"); gate 2 runs those tests with a reaper pass alone.
 
-Order: unit 0, then unit A alone (everything needs the format), then B, C, D, E and F written in parallel against
-unit 0's signatures. Merge order: C, B, D, E, F. What waits for what:
+Order: unit 0 (signatures, the coordinator), then unit A (the format) and unit 0b (the open path refactor) side by
+side, then B, C, D, E and F written in parallel against those. Merge order: C, B, D, E, F. What waits for what:
 - B calls C's `request_short` in the close rule. B's tests that need a short segment at close
   (`clean_close_at_a_segment_end_rolls_the_mark`, second half, and
   `close_on_a_full_disk_without_room_leaves_no_mark`) go green when C is merged.
-- D's tests open through `Journal::open`. Unit 0 wires the dispatch (`open_existing` calls `clean_open` when
+- D's tests open through `Journal::open`. Unit 0b wires the dispatch (`open_existing` calls `clean_open` when
   `Recovered::tail` is `Clean`), so D needs nothing from E. The dispatch is dead until D: unit 0 and unit A set
-  `tail` to `Crash(NoCloseMark)` always, and `clean_open` is `todo!()` until D writes it. D goes green when B and C
-  are merged.
+  `tail` to `Crash(NoCloseMark)` always, and `clean_open` is `todo!()` until D writes it. D's own tests go green
+  when B and C are merged.
 - E goes green when B and C are merged. E's last step (the v1 tests) runs on the branch with D merged.
 - F goes green when D and E are merged.
+
+**The red window.** The gate branch is green on the whole suite up to and including the merges of C and B. When D
+merges, clean reopens stop making a new generation, so the v1 tests that expect one fail until E's last step
+changes them, and the `crash_sim` and `crash_process` witness fails until F. In that window a unit's check is its
+own tests plus every test outside those two groups. The branch is green again at F's merge, and only then do the
+gate checks, the teeth and the review run.
 
 The failure points of a short segment, and who hits each:
 - `open.short.after_rename`: inside `make_short` (unit C), after the rename and before its `sync_dir`. It is hit
@@ -521,19 +540,42 @@ The failure points of a short segment, and who hits each:
 ### Unit 0 (first, alone, coordinator): shared signatures
 
 Files: `src/format/frame.rs`, `src/format/header.rs` (constants and types only), `src/options.rs`, `src/error.rs`,
-`src/state.rs`, `src/env.rs`, `src/journal.rs`, `src/preparer.rs`, `src/recovery.rs`, `src/open.rs`,
-`src/open_clean.rs`, `src/testing.rs`, `src/failpoint.rs`, `src/lib.rs`, and `tests/write_path.rs` (the three
-`Error::ObserverPanicked` patterns become `Error::ObserverPanicked { .. }`; a workspace-wide search found no other
-use outside `src/`). Commit `v0.2 gate 2 signatures`.
+`src/state.rs`, `src/env.rs`, `src/journal.rs`, `src/preparer.rs`, `src/recovery.rs`, `src/testing.rs`,
+`src/failpoint.rs`, `src/lib.rs`; the users of the changed types, for their match arms and literals only:
+`src/writer.rs` (builds `ObserverPanicked`, `CheckpointState` and `SegmentHeader` values, matches
+`InternalReply`), `src/read.rs` (`decode_payload`, the `Payload` match), `src/sync.rs` and `src/reap.rs`
+(`InternalReply::Closed`), `src/open.rs` (struct literals, the two new `Preparer::start` arguments); and
+`tests/write_path.rs` (the three `Error::ObserverPanicked` patterns become `Error::ObserverPanicked { .. }`; a
+workspace-wide search found no other use outside `src/`). Commit `v0.2 gate 2 signatures`.
+
+**The state of this commit.** It builds, clippy is clean, and every v1 test passes unchanged except those three
+patterns. Nothing a v1 test can reach is `todo!()`, and no byte on disk changes:
+- The format stays v1's on disk. The constants that change sizes are not touched here: unit A sets
+  `RESERVED_TAIL`, `CHECKPOINT_LEN`, `GENERATION_START_LEN` and `HEADER_VERSION` to the values below, in the same
+  commit that fixes the v1 tests that pin the old ones. Unit 0 adds the new names (`V1_*`, `OPEN_MARK`, `OPEN_PAD`,
+  `GEN_FLAG_SEALS`) and the new fields; the encoder does not write `trimmed_through` or `flags` yet, and the
+  decoder sets both to 0.
+- New match arms take the nearest v1 behavior: `PayloadParse::Unsupported` is handled as v1 handled `None`;
+  `Payload::Withdrawn` and `Payload::Trimmed` are never produced and are skipped like an internal frame;
+  `InternalReply::Closed` is never sent, and the sync thread and the reaper treat it as `NoRoom`.
+- The writer builds `ObserverPanicked { position }` from the offered position; the rest of its panic path is v1's.
+- Written in full: `Preparer::ready_count` and `Preparer::pending_fills` (from the preparer's existing state),
+  `Journal::info()`, `testing::pending_main_fills`, `Recovered::was_clean`, `frame_len` as `const fn`.
+  `Preparer::start` takes its two new arguments and ignores them (v1 behavior; callers pass `Background` and an
+  empty list). `Recovered::tail` is `Crash(NoCloseMark)`, `later_spares` empty.
+- `todo!()`, reached by no v1 path: `make_short`, `prepare_now`, `request_short`, `Journal::prepare`.
+
+Green commits in this gate: unit 0, unit 0b and unit A are each green on the whole suite. After that see "The red
+window" below.
 
 ```rust
 // format/frame.rs
-pub(crate) const RESERVED_TAIL: u64 = 192;             // Checkpoint 96 + Reaped 48 + Trimmed 48
+pub(crate) const RESERVED_TAIL: u64 = 192;             // Checkpoint 96 + Reaped 48 + Trimmed 48 (set by unit A)
 pub(crate) const V1_RESERVED_TAIL: u64 = 136;
 pub(crate) const OPEN_MARK: u64 = 2;                   // CLOSE_MARK stays 1
 pub(crate) const OPEN_PAD: u64 = 4096;
-pub(crate) const CHECKPOINT_LEN: usize = 64;           pub(crate) const V1_CHECKPOINT_LEN: usize = 56;
-pub(crate) const GENERATION_START_LEN: usize = 104;    pub(crate) const V1_GENERATION_START_LEN: usize = 88;
+pub(crate) const CHECKPOINT_LEN: usize = 64;           pub(crate) const V1_CHECKPOINT_LEN: usize = 56;   // unit A
+pub(crate) const GENERATION_START_LEN: usize = 104;    pub(crate) const V1_GENERATION_START_LEN: usize = 88;  // A
 pub(crate) const GEN_FLAG_SEALS: u64 = 1;
 pub(crate) const fn frame_len(payload_len: usize) -> usize;   // v1 has a plain fn; unit 0 makes it const
 const _: () = assert!(OPEN_PAD as usize >= frame_len(GENERATION_START_LEN));   // spec C7
@@ -546,7 +588,7 @@ pub(crate) enum PayloadParse<'a> { Ok(Payload<'a>), Unsupported(&'static str) }
 pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> PayloadParse<'_>;      // v1 returned Option
 
 // format/header.rs
-pub(crate) const HEADER_VERSION: u16 = 2;              // decode accepts 1 and 2; the preparer writes 2
+pub(crate) const HEADER_VERSION: u16 = 2;              // unit A; decode accepts 1 and 2; the preparer writes 2
 pub(crate) struct SegmentHeader { pub version: u16, .. }
 
 // options.rs
@@ -599,8 +641,22 @@ Recovered { .., pub tail: TailState,
 impl Recovered { pub fn was_clean(&self) -> bool; }     // unit 0: returns v1's `clean_close` field
 // v1's `clean_close` (the walk ended on a close mark) overlaps `tail`. Unit 0 keeps the field and makes open.rs
 // read it only through was_clean(). Unit D deletes the field and makes was_clean() `tail == TailState::Clean`.
+```
 
-// open.rs: a refactor with no behavior change, v1 tests green. v1's private `Start` becomes `pub(crate) struct
+New failure points: `open.clean.before_mark`, `open.clean.after_mark`, `open.clean.after_sync`,
+`open.short.after_rename`, `open.short.after_activate`, `close.before_mark`, `close.after_mark`,
+`writer.before_spare_wait`. v1's `open.after_activate` stays.
+
+### Unit 0b (serial, an agent; beside unit A, before B to F start): the open path refactor
+
+**Files:** `src/open.rs`, `src/open_clean.rs` (new), `src/lib.rs` (the `mod` line). Disjoint from unit A's files,
+so it runs in its own worktree while A runs. B to F start when unit A and unit 0b are both merged.
+
+A refactor with no behavior change: no test file changes, and the whole suite is green on its commit. It is its
+own unit because it is too much for a signatures step: it splits v1's `start_generation` and moves code.
+
+```rust
+// open.rs: v1's private `Start` becomes `pub(crate) struct
 // Boot` with two more fields, `opened_clean: bool` and `kept_spares: Vec<Spare>`; `start_generation` is split:
 fn begin_generation(..) -> Result<Boot>;                // table entry, GenerationStart, their syncs
 pub(crate) fn start_threads(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>, boot: Boot)
@@ -613,14 +669,14 @@ pub(crate) fn reap_leftovers(env: &Env, dir: &Path, rec: &Recovered, keep_spare:
 
 // open_clean.rs
 pub(crate) fn clean_open(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>, rec: Recovered)
-    -> Result<Journal>;                                 // C6 to C9; ends in start_threads
+    -> Result<Journal>;                                 // C6 to C9; ends in start_threads; todo!() until unit D
 ```
 
-New failure points: `open.clean.before_mark`, `open.clean.after_mark`, `open.clean.after_sync`,
-`open.short.after_rename`, `open.short.after_activate`, `close.before_mark`, `close.after_mark`,
-`writer.before_spare_wait`. v1's `open.after_activate` stays.
+- [ ] Do the split. `cargo test -p durable-log --features fault-injection` and the gate checks: PASS, with
+  `git diff --stat` showing no file under `tests/`. The v1 gate 3 long run (`DLOG_SEEDS=20000 ... --test
+  crash_sim`): PASS. Commit `Open path split for the clean open`.
 
-### Unit A (first, alone): format revision 2, the walk's decoding, v1 fixtures (R17)
+### Unit A (after unit 0, beside unit 0b): format revision 2, the walk's decoding, v1 fixtures (R17)
 
 **Files:** `src/format/frame.rs`, `src/format/header.rs`, `src/testing.rs`, `src/recovery.rs` (the walk's frame
 handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `tests/format_rev2.rs`.
@@ -769,8 +825,8 @@ two new `start` arguments and `Journal::prepare` as unit 0 declares them. `make_
 **Files:** `src/recovery.rs` (step 5d and "Clean or crash"), `src/open_clean.rs`, `src/inspect.rs` (the state and
 its reason); tests `tests/clean_open.rs`.
 
-**Interfaces.** Consumes `Recovered`, `TailState`, `Boot`, `start_threads`, `start_reading`, `reap_leftovers`,
-the dispatch in `open_existing` (all unit 0), `make_short` (unit C), unit B's close mark. Produces:
+**Interfaces.** Consumes `Recovered`, `TailState` (unit 0), `Boot`, `start_threads`, `start_reading`,
+`reap_leftovers`, the dispatch in `open_existing` (unit 0b), `make_short` (unit C), unit B's close mark. Produces:
 - `recover` sets `tail`; the `clean_close` field goes and `was_clean()` reads `tail`. Conditions a to d use only
   what the walk read. If they hold it reads the probe, the bytes
   from E to `min(E + 1 MiB, segment end)`; all zero is `Clean` and the full scan is skipped. Every other case, and
@@ -834,14 +890,17 @@ the dispatch in `open_existing` (all unit 0), `make_short` (unit C), unit B's cl
     `preparer.after_rename`; clean reopen; a barrier record rolls into the kept spare; power loss: the record is
     there.
   - RF 3: `clean_reopen_with_another_segment_size_drops_the_old_spare`.
-- [ ] FAIL, implement, PASS after B and C are merged. Commit `Clean open`.
+- [ ] FAIL, implement, PASS after B and C are merged: this unit's own tests. With D in, the v1 tests that expect a
+  new generation after a clean reopen fail, and so does the crash drivers' witness; those are E's last step and
+  F's work (see "The red window"). List the failing v1 tests in the unit's report for E. Commit `Clean open`.
 
 ### Unit E (parallel; green after B and C): crash open without R7, new journal, prefill at open (spec 8.6, 8.9, R8)
 
 **Files:** `src/open.rs`; tests `tests/crash_open.rs`, `tests/prefill.rs`; in the last step also the v1 test
 files it names, `bench/write-speed/src/` and `qualify/tools/src/bin/dlog-qualify.rs`.
 
-**Interfaces.** Consumes `Recovered::tail`, the dispatch (unit 0), `make_short`, `Preparer::start` with its mode,
+**Interfaces.** Consumes `Recovered::tail`, the dispatch and `begin_generation` (unit 0b), `make_short`,
+`Preparer::start` with its mode,
 `testing::pending_main_fills`. Produces:
 - Crash open: step 6 as v1 (unlink every later main segment, spares included; zero every byte after E; sync).
   Step 9: the new generation always. Case a: the `GenerationStart` (flags 0) at E when it fits the data area.
@@ -979,7 +1038,10 @@ A, B and C.
 ### Unit 0 (first, alone, coordinator): shared signatures
 
 Files: `src/trim.rs`, `src/error.rs`, `src/state.rs`, `src/journal.rs`, `src/recovery.rs`, `src/storage/sim.rs`,
-`src/testing.rs`, `src/failpoint.rs`, `src/lib.rs`. Commit `v0.2 gate 3 signatures`.
+`src/testing.rs`, `src/failpoint.rs`, `src/lib.rs`; and, for struct literals only (`SegMeta::activated_at` and
+`Catalog::trimmed_through`, both set to 0), `src/writer.rs`, `src/open.rs` and `src/open_clean.rs`. The commit is
+green on the whole suite: the two trim calls are `todo!()` and nothing else can reach them. Commit
+`v0.2 gate 3 signatures`.
 
 ```rust
 // trim.rs
@@ -1261,9 +1323,12 @@ gate's open-time cells.
   `[workspace] exclude`, with a `[workspace]` table and a lock file of its own. It depends on
   `durable-log = { path = "../../target/v1-src/crates/durable-log" }`. `run-open.sh` makes that directory with
   `git worktree add --detach target/v1-src e1162a0` (the v1 merge commit) when `STORES` names `durable-log-v1`,
-  builds `bench/open-v1` with `--release`, and removes the worktree on exit with `git worktree remove`. Its binary
-  takes the `open` flags below for the states `new`, `clean` and `crash-kill` and writes the same JSON fields
-  `open_ms` and `wchar_bytes`. There is no git dependency and no `deny.toml` entry. `cargo deny` and the workspace
+  builds `bench/open-v1` with `--release`, and removes the worktree on exit with `git worktree remove`. It runs
+  `git worktree prune` first, so a `target/v1-src` entry left by a killed run does not block the add. The build
+  uses `CARGO_TARGET_DIR=target/open-v1` (under the ignored `/target`), so nothing new appears in `git status`.
+  Its binary takes the `open` flags below for the states `new`, `clean` and `crash-kill` and writes the same JSON
+  fields `open_ms` and `wchar_bytes`, with `format!` by hand: its only dependencies are v1 and tokio.
+  There is no git dependency and no `deny.toml` entry. `cargo deny` and the workspace
   checks do not see this crate; CI does not build it; `run-open.sh` runs `cargo clippy -- -D warnings` on it
   before the first cell.
 - Store `durable-log-crate`: reads `Journal::info()` before and after each run and writes an `info` object into
@@ -1487,7 +1552,7 @@ either way. Review question: after sealing, does any walk, read, scan or rewrite
 seal offset; is any byte from before the crash trusted; and does every cut of a sealing open leave a state the
 next open recovers?
 
-Order: unit 0, then A; B is written against unit 0 and goes green after A; C and D after A and B.
+Order: unit 0, then A; B is written against unit 0 and goes green after A; then C and D, in parallel, after A and B.
 
 ### Unit 0 (first, alone, coordinator): shared signatures
 
@@ -1564,7 +1629,7 @@ New failure points: `open.seal.after_frame`, `open.seal.after_sync`.
   walking back, a follower; `fence_hits() == 0`); `read_that_stops_below_a_seal_is_corrupt`.
 - [ ] FAIL, implement, PASS after A is merged. Commit `Reads across a sealed segment`.
 
-### Unit C (after A and B): crash drivers and long runs with the seal path on
+### Unit C (after A and B; parallel with D): crash drivers and long runs with the seal path on
 
 **Files:** `tests/support/mod.rs`, `tests/crash_sim.rs`.
 
@@ -1572,7 +1637,7 @@ New failure points: `open.seal.after_frame`, `open.seal.after_sync`.
   seed; `tail_is_zero_on_disk_whenever_open_returns` skips sealed tails and only those.
 - [ ] Commit `Crash drivers with sealed segments`.
 
-### Unit D (after A): qualification, open-time cells, results
+### Unit D (after A and B; parallel with C): qualification, open-time cells, results
 
 **Files:** `qualify/tools/src/bin/dlog-qualify.rs` (the `crash-open` workload leaves a tail above 1 MiB at its
 first kill), `bench/write-speed/src/open.rs` (nothing new: the `crash-long-tail` state now seals),
@@ -1664,3 +1729,17 @@ findings and a list of minor ones. Not yet re-reviewed.
 
 One correction to the review's text, checked by search: `Error::ObserverPanicked` is used three times outside
 `src/`, all in `tests/write_path.rs`; the benchmark and the qualification tool do not name it.
+
+Draft 3 (2026-12-08): fixes for the focused re-review of draft 2. Its verdict: no blocker; the approaches of B1
+(the floor on a copy outside the workspace) and M6 (the v1 crate outside the workspace) were run and work.
+
+| Finding | Fix |
+|---|---|
+| MA1 (run). `find` fails: the copy keeps the committed tokio requirement, so no lower pin resolves; `--precise 1.28` is rejected; the floor is probably 1.28, not near 1.27 | `find` rewrites both requirements in the copy to `"1"`; the script appends `.0`; the expected floor is 1.28 with what the review ran and what it did not (G1 unit E) |
+| MA2. G2 unit 0: files under-listed, green state undefined, the reserve constant against the v1 pins, `info()` on `todo!()`, too big for a coordinator step | Files list the users of the changed types; a paragraph states what is real, what is `todo!()` and that the commit is green; unit A sets the four size constants with the pins; `ready_count` and `pending_fills` are real in unit 0; the open path split is a new serial unit 0b |
+| Minor 1. G3 unit 0 struct literals | `writer.rs`, `open.rs`, `open_clean.rs` listed; the commit's green state is stated |
+| Minor 2. G2 red window | A paragraph "The red window"; D's PASS covers its own tests and names whose the other failures are |
+| Minor 3. Cost of `find`; what CI runs | Walk down from the committed floor, stop at the first failure, cheap build first; gate 4 does not search again; the CI job runs `check` |
+| Minor 4. `bench/open-v1` leftovers | `CARGO_TARGET_DIR=target/open-v1`; `git worktree prune` at the start |
+| Minor 5. `#[non_exhaustive]` comment | Says it bites integration tests and the bench |
+| Nits | Gate 5 order is the same in the table, the order line and both unit headers (C with D, after A and B); Q10 names unit 0; the v1 binary writes JSON by hand |
