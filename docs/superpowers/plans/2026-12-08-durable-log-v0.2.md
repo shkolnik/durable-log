@@ -3,7 +3,7 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or
 > superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-Plan draft 1, 2026-12-08. Not reviewed yet (see the review log at the end).
+Plan draft 2, 2026-12-08. Reviewed once; the fixes are in and not yet re-reviewed (see the review log at the end).
 
 **Goal:** Build version 0.2 of the `durable-log` crate: spec revision 5 on top of the merged v1. New read and
 position API, an open that writes almost nothing after a clean close, consumer control over the zero-fill, burned
@@ -57,21 +57,22 @@ units named, not the gate order.
 
 | Q | Lean taken | First used | If the owner says otherwise |
 |---|---|---|---|
-| Q6 | `Position::from_parts` and `parts` exist | G1 unit B | Drop two functions and `from_parts_round_trips` |
+| Q6 | `Position::from_parts` and `parts` exist | G1 units 0, B | Drop two functions and `from_parts_round_trips` |
 | Q10 | Network filesystems refused, opt-in option | G1 unit C | `fsclass::check` never refuses; class only |
-| Q11 | `clock_checkpoint_interval` defaults to `reap_interval` | G1 unit D | Change one default and one test value |
-| Q12 | Exposure counters in `Info` | G1 unit D | Drop the note and three `Info` fields |
+| Q11 | `clock_checkpoint_interval` defaults to `reap_interval` | G1 units 0, D | Change one default and one test value |
+| Q12 | Exposure counters in `Info` | G1 units 0, D | Drop the note (D) and three `Info` fields (unit 0) |
 | Q14 | Tokio floor is "builds and passes" | G1 unit E | The script's floor becomes the lowest clean release |
-| Q1 | New generation only at create and crash opens | G2 unit D | C9 appends a table entry; R6 tests flip |
+| Q1 | New generation only at create and crash opens | G2 units D, F | C9 appends a table entry; R6 tests in D and F flip |
 | Q2 | 1 MiB probe at a clean open | G2 unit D | Condition e becomes the full scan; G4 has the numbers |
-| Q4 | Barrier on a withdrawn position is `Ok`; error gains a field | G2 unit B | A withdrawn set; one test flips |
-| Q7 | `Prefill::Background`; a new journal starts short | G2 unit C | A full first segment; two tests flip |
+| Q4 | Barrier on a withdrawn position is `Ok`; error gains a field | G2 units 0, B | A withdrawn set; one test flips |
+| Q7 | `Prefill::Background`; a new journal starts short | G2 units 0, C, E | A full first segment; two tests flip |
 | Q13 | No way back to v1 | G2 unit A | No change possible without dropping R9 and R10 |
 | Q5 | Explicit trim calls only; a never-issued position refused | G3 unit A | An age option is a new unit |
 | Q8 | Default `segment_size` stays 32 MiB | G4 unit C | One default, the README tables |
 | Q9 | No automatic `+C` on btrfs | G4 units B, C | A cargo feature and an `ioctl`: a new unit, needs `unsafe` |
 | Q15 | Both readings of the load target reported (D7) | G4 unit D | Nothing to build; the owner reads the numbers |
 | Q3 | Sealing built only if the owner asks after G4 | G5 | G5 is dropped, or runs right after G4 |
+| Decision 7 | The guest also runs one cold-cache clean open (spec 21, item 2) | G4 unit B | Drop the cell; warm numbers only |
 
 Q16 (the calls open to correction, D11) is covered by Q1, Q4, Q8, Q9 and Q11.
 
@@ -93,12 +94,12 @@ Execution is subagent-driven. The coordinator does unit 0 and the merges; it wri
    - `cargo test --workspace --all-features --locked`
    - `cargo test -p durable-log --features fault-injection --locked --target x86_64-unknown-linux-musl`
    - `cargo test -p durable-log --features fault-injection --locked --target aarch64-unknown-linux-musl`
-   - `bash scripts/tokio-floor.sh check` (from gate 1 on)
+   - `bash crates/durable-log/scripts/tokio-floor.sh check` (from gate 1 on)
    - `shellcheck` on every changed script, `actionlint` if the workflow changed
    - the gate's long-run command.
 4. **Teeth:** for every row of the gate's teeth table, put the bug into production code, run the named test, keep
    the failing output, revert. Results go into the pull request body.
-5. **Review:** a fresh reviewer agent on the most capable model (Fable) reads the spec sections, the gate's units
+5. **Review:** a fresh reviewer agent on the most capable model reads the spec sections, the gate's units
    and the diff, with the gate's review question. Fix; re-review until no blocker or major finding remains.
 6. **Independent verification:** another agent, from a clean clone of the gate branch, re-runs the gate checks and
    two teeth rows of its choice, and any load-bearing measurement the gate reports.
@@ -168,10 +169,10 @@ Inputs the spec implies but none of its listed tests meets. Each has its test in
 | `src/visible.rs` (new) | `visible`, `visible_after`, the shared position classification | 1 |
 | `src/read.rs`, `src/follow.rs` | `AtOrAfter`; `Withdrawn` gaps; trim floor; seals | 1, 2, 3, 5 |
 | `src/format/generations.rs` | `at_or_after_target` | 1 |
-| `src/sync.rs` | pass timing, exposure; reap-first in every pass; `Closed` to sync waiters | 1, 3 |
+| `src/sync.rs` | pass timing, exposure; reap-first in every pass | 1, 3 |
 | `src/reap.rs` | idle clock checkpoints by their own interval | 1 |
 | `src/format/{frame,header}.rs` | format revision 2 | 2 |
-| `src/testing.rs` | scanner kinds, fixture loader, counting storage | 2, 4 |
+| `src/testing.rs` | scanner kinds, fixture loader, pending fills, cached main handles, counting storage | 2, 3, 4 |
 | `src/writer.rs` | `Withdrawn`; internal-frame order; close rule; short segments; `Trimmed` | 2, 3 |
 | `src/preparer.rs` | short segments, prefill modes, `prepare`, kept spares | 2 |
 | `src/recovery.rs` | revision 2 walk; clean or crash; gap rule and leftovers; seals | 2, 3, 5 |
@@ -181,8 +182,9 @@ Inputs the spec implies but none of its listed tests meets. Each has its test in
 | `src/inspect.rs`, `examples/inspect.rs` | revision 5 report fields | 2, 3, 5 |
 | `src/storage/sim.rs` | settable filesystem type; subset mode for unlinks; read fence | 1, 3, 5 |
 | `tests/fixtures/v1/` (new) | journals written by v1, and their generator | 2 |
-| `scripts/tokio-floor.sh` (new), `.github/workflows/ci.yml` | the tokio floor and its job | 1 |
+| `crates/durable-log/scripts/tokio-floor.sh` (new), `.github/workflows/ci.yml` | the tokio floor and its job | 1 |
 | `bench/`, `qualify/` | open-time mode, `Info` timing, replay workloads, btrfs, guest speed | 4, 5 |
+| `bench/open-v1/` (new, outside the workspace), root `Cargo.toml` | v1's open time for comparison | 4 |
 | `crates/durable-log/README.md`, `CHANGELOG.md` (new) | spec 20, breaking changes | 4 |
 | `docs/results/phase2-durable-log.md` (new) | results | 4, 5 |
 
@@ -192,23 +194,26 @@ v1 does for `read.rs` and `follow.rs`.
 
 ## Size estimate per gate
 
-Non-blank lines, counted by `scripts/count-lines.sh`. From spec 22, with the tests moved between gates as its
-"Gates" notes say, and with the work review round 2 added after that table was made: the marks' rollover, the close
-flag, the crash open without R7 stated in full (gate 2); leftovers in any subset, the floor only from walked
-frames, the accepted next seq (gate 3); the seal of a trimmed segment (gate 5). The numbers carry about 30% either
-way; v1's history says the error is more likely upward. Results files and this plan are not counted.
+Non-blank lines, counted by `crates/durable-log/scripts/count-lines.sh`. From spec 22, with the tests moved
+between gates as its "Gates" notes say, and with the work review round 2 added after that table was made: the
+marks' rollover, the close flag, the crash open without R7 stated in full (gate 2); leftovers in any subset, the
+floor only from walked frames, the accepted next seq (gate 3); the seal of a trimmed segment (gate 5). Two rows
+were raised after the plan review: gate 2's tests include about 150 lines of v1 tests rewritten for R6, R8 and R9,
+and gate 4's "Other" covers the benchmark modes, the v1 comparison crate and the guest scripts this plan asks for,
+about 1.6 times the spec's figure. The numbers carry about 30% either way; v1's history says the error is more
+likely upward. Results files and this plan are not counted.
 
 | Gate | Items | Production | Test | Other |
 |---|---|---|---|---|
 | 1 | R1, R2, R3, R4, R12 (refusal), R13, R14, R16 | 370 | 820 | 60 |
-| 2 | R5, R6, R8, R9, R17, crash open without R7; round 2: +120 / +300 | 910 | 2,070 | 0 |
+| 2 | R5, R6, R8, R9, R17, crash open without R7; round 2: +120 / +300; v1 tests: +150 | 910 | 2,220 | 0 |
 | 3 | R10; tests moved in from R1, R2, R5, R17; round 2: +60 / +200 | 620 | 1,510 | 0 |
-| 4 | R11, R15, guest speed, replay workloads, open-time mode, counting storage | 40 | 20 | 940 |
+| 4 | R11, R15, guest speed, replay workloads, benchmark modes, v1 comparison crate | 40 | 20 | 1,500 |
 | 5 | R7; round 2: +20 / +40 | 400 | 840 | 60 |
-| | **Total** | **about 2,340** | **about 5,260** | **about 1,060** |
+| | **Total** | **about 2,340** | **about 5,410** | **about 1,620** |
 
-Spec 22 says 2,120 / 4,700 / 1,060; the difference is the round 2 work. Without gate 5: about 1,940 / 4,420 /
-1,000. Each pull request reports its real counts against its row.
+Spec 22 says 2,120 / 4,700 / 1,060; the difference is the round 2 work and the two raised rows. Without gate 5:
+about 1,940 / 4,570 / 1,560. Each pull request reports its real counts against its row.
 
 ---
 
@@ -233,7 +238,7 @@ crate's own tests stay green on this commit.
 pub enum Start { Beginning, At(Position), After(Position), AtOrAfter(Position) }
 // read_batch's AtOrAfter arm is todo!() until unit A.
 
-// position.rs
+// position.rs: both written in full by unit 0 (two lines each); unit A's tests build positions with from_parts
 impl Position {
     pub const fn from_parts(generation: u64, seq: u64) -> Position;
     pub const fn parts(&self) -> (u64, u64);       // (generation, seq)
@@ -265,6 +270,8 @@ pub(crate) fn next_seq_to_issue(inner: &Inner) -> u64;        // one past the vi
 pub(crate) fn classify_position(inner: &Inner, p: Position) -> PosClass;
 // These two are written in full by unit 0: v1's logic moved here from read.rs (`check_position`) and journal.rs
 // (`wait_durable`), which now both call classify_position. A move with no behavior change; v1's tests stay green.
+// PosClass is v1's `format::generations::PosClass { Survived, Lost { ended_at: Option<Position> }, Unknown }`,
+// unchanged and crate-private: integration tests see it only through the public errors.
 
 // format/generations.rs
 impl Generations { pub(crate) fn at_or_after_target(&self, p: Position) -> Option<u64>; }
@@ -329,9 +336,9 @@ A follower with such a start waits on the visible watch and reads again.
 **Files:** `src/position.rs`, `src/visible.rs`, `src/error.rs`; tests `tests/positions.rs`, `tests/visible.rs`,
 unit tests in `position.rs` and `error.rs`.
 
-**Interfaces.** Consumes `next_seq_to_issue` and `classify_position` (unit 0). Produces `from_parts`, `parts`, the
-three error helpers, `visible` and `visible_after`. The rustdoc of `encode`, `decode`, `Display` and `FromStr`
-states the stable formats of spec 11, the version byte rule included.
+**Interfaces.** Consumes `next_seq_to_issue`, `classify_position`, `from_parts` and `parts` (unit 0, written in
+full there). Produces the tests and the documented contract of `from_parts` and `parts`, the three error helpers,
+`visible` and `visible_after`. The rustdoc of `encode`, `decode`, `Display` and `FromStr` states the stable formats of spec 11, the version byte rule included.
 `visible_after`: return the watch's value as soon as it is above `seen` (`None` is below every position);
 otherwise read the lifecycle; if the journal ended, look at the watch once more, then return `Closed` or
 `Failed(cause)`. It subscribes to `Shared::visible` and reads no file.
@@ -346,8 +353,9 @@ otherwise read the lifecycle; if the journal ended, look at the watch once more,
     is written in gate 3).
   - `barrier_on_future_position_returns_unknown_at_once`: the writer is held at `writer.before_publish` with one
     append in it; `wait_durable((g, last + 2))` polled once is `Ready(Err(UnknownPosition))`.
-  - `position_offered_to_an_observer_counts_as_issued`: inside the observer, `classify_position` on its own position
-    is `Survived`, and a barrier started there completes after the append (the panic half is written in gate 2).
+  - `position_offered_to_an_observer_counts_as_issued`: inside the observer, `read(Start::At(p), ..)` on its own
+    position returns an empty batch, not `UnknownPosition`, and a `wait_durable(p)` future created there completes
+    with `Ok` after the append (the panic half is written in gate 2).
   - RF 1: `extreme_positions_are_unknown`: `wait_durable` on `(0, 0)` and on the maximum is `UnknownPosition`.
   - `visible_tracks_appends`; `visible_is_none_when_empty`; `visible_after_reopen_is_last_surviving`.
   - `visible_after_wakes_on_append`: pending while the writer is held, `Ok(Some(p))` after release.
@@ -423,21 +431,32 @@ Produces the `Info` values of spec 13:
 
 ### Unit E (parallel): the tokio floor (R4)
 
-**Files:** `scripts/tokio-floor.sh`, `.github/workflows/ci.yml` (job `minimal tokio`, added to `ci-green`),
-`crates/durable-log/Cargo.toml` (the two `tokio` requirements).
+**Files:** `crates/durable-log/scripts/tokio-floor.sh`, `.github/workflows/ci.yml` (job `minimal tokio`, added to
+`ci-green`), `crates/durable-log/Cargo.toml` (the two `tokio` requirements).
 
-- [ ] Write `scripts/tokio-floor.sh` with two modes. `find`: walk the tokio 1.x minors downward from the locked
-  one; for each, on a copy of `Cargo.lock`, `cargo update -p tokio --precise <version>`, then
-  `cargo clippy -p durable-log --all-targets --all-features -- -D warnings` and `cargo test -p durable-log` with
-  default features, `--no-default-features` and `--features fault-injection`; print the lowest that passes all.
-  `check`: read the requirement from `crates/durable-log/Cargo.toml`, pin tokio to it the same way, run the same
-  commands. Both restore `Cargo.lock`. Pinned toolchain only; no nightly flag.
-- [ ] Run `bash scripts/tokio-floor.sh find`. Expected: a version near 1.27 (inferred in spec 13; the run decides).
+The floor cannot be found inside the workspace: there is one `Cargo.lock`, and other members ask for a newer tokio
+(`qualify/tools` wants `1.54`), so `cargo update -p tokio --precise <lower>` fails there (the plan review ran it).
+The script therefore works on a copy of the crate outside the workspace, with a lock file of its own. The
+workspace's `Cargo.lock` is never touched, and no other member's tokio requirement limits the crate's floor.
+
+- [ ] Write `crates/durable-log/scripts/tokio-floor.sh`. Setup, both modes: copy `crates/durable-log` (without
+  `target`) and `rust-toolchain.toml` into a new `mktemp -d` directory; in the copy's `Cargo.toml` add an empty
+  `[workspace]` table and replace `[lints] workspace = true` by the root manifest's two lint tables as `[lints.rust]`
+  and `[lints.clippy]`; `cargo generate-lockfile` there. The copy is removed on exit. `find`: walk the tokio 1.x
+  minors downward from the newest; for each, in the copy, `cargo update -p tokio --precise <version>`, then
+  `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test` with default features,
+  `--no-default-features` and `--features fault-injection`; print the lowest that passes all. `check`: read the
+  requirement from `crates/durable-log/Cargo.toml`, pin tokio to it the same way, run the same commands. Pinned
+  toolchain only; no nightly flag.
+- [ ] Run `bash crates/durable-log/scripts/tokio-floor.sh find`. Expected: a version near 1.27 (inferred in spec
+  13; the run decides).
 - [ ] Check the RustSec database for tokio advisories between the floor and the locked version. Raise the floor
   only for one that touches `sync::{Semaphore, watch, oneshot}` or `task::spawn_blocking` (Q14). Write the floor,
   the advisories looked at and the decision into the pull request, and keep them for the gate 4 results.
-- [ ] Set the requirement; `bash scripts/tokio-floor.sh check`: PASS. `shellcheck`, `actionlint`: PASS.
-- [ ] Commit `Tokio floor and its CI job`. The committed `Cargo.lock` keeps a current tokio.
+- [ ] Set the requirement; `bash crates/durable-log/scripts/tokio-floor.sh check`: PASS. `shellcheck` and
+  `actionlint`: PASS.
+- [ ] Commit `Tokio floor and its CI job`. The workspace's `Cargo.lock` keeps a current tokio; the other members'
+  tokio requirements stay as they are.
 
 ### Gate 1 teeth
 
@@ -456,6 +475,10 @@ Produces the `Info` values of spec 13:
 | Ask for an idle `Checkpoint` on every reaper pass | `recent_checkpoint_suppresses_the_idle_one` |
 | Measure the pass from the tick, not the capture | `sync_time_equals_held_time` |
 | Any capture takes the exposure note | `kick_only_pass_does_not_restart_exposure` |
+
+The two classification rows ("without the next seq", "without the offered seq") guard code that unit 0 moved, not
+code written test-first in this gate: their tests pass when first written, and the teeth run is what shows they
+guard it.
 
 Long-run: `DLOG_SEEDS=5000 cargo test --release -p durable-log --features fault-injection --test at_or_after`, and
 the v1 gate 3 command (`DLOG_SEEDS=20000 ... --test crash_sim`), which must be unchanged by this gate.
@@ -476,14 +499,32 @@ writes?
 Depends on Q1, Q2, Q4, Q7, Q13 (table at the top). Trim halves of this gate's tests wait for gate 3 (spec 16.1,
 "Gates"); gate 2 runs those tests with a reaper pass alone.
 
-Order: unit 0, then unit A alone (everything needs the format), then B, C, D, E and F in parallel. D and E are
-written against unit 0's signatures and go green when B and C are merged; F goes green when D and E are merged.
+Order: unit 0, then unit A alone (everything needs the format), then B, C, D, E and F written in parallel against
+unit 0's signatures. Merge order: C, B, D, E, F. What waits for what:
+- B calls C's `request_short` in the close rule. B's tests that need a short segment at close
+  (`clean_close_at_a_segment_end_rolls_the_mark`, second half, and
+  `close_on_a_full_disk_without_room_leaves_no_mark`) go green when C is merged.
+- D's tests open through `Journal::open`. Unit 0 wires the dispatch (`open_existing` calls `clean_open` when
+  `Recovered::tail` is `Clean`), so D needs nothing from E. The dispatch is dead until D: unit 0 and unit A set
+  `tail` to `Crash(NoCloseMark)` always, and `clean_open` is `todo!()` until D writes it. D goes green when B and C
+  are merged.
+- E goes green when B and C are merged. E's last step (the v1 tests) runs on the branch with D merged.
+- F goes green when D and E are merged.
+
+The failure points of a short segment, and who hits each:
+- `open.short.after_rename`: inside `make_short` (unit C), after the rename and before its `sync_dir`. It is hit
+  for every short segment, whoever asked: a clean open, a crash open, a new journal, or the writer at close.
+- `open.short.after_activate`: by the caller, after it wrote the activation and the first frame into the short
+  segment and before that segment's `sync_data`. Unit D hits it in C7 (the open mark's short segment); unit E hits
+  it in case b of the crash open and in the new journal.
 
 ### Unit 0 (first, alone, coordinator): shared signatures
 
 Files: `src/format/frame.rs`, `src/format/header.rs` (constants and types only), `src/options.rs`, `src/error.rs`,
 `src/state.rs`, `src/env.rs`, `src/journal.rs`, `src/preparer.rs`, `src/recovery.rs`, `src/open.rs`,
-`src/open_clean.rs`, `src/failpoint.rs`, `src/lib.rs`. Commit `v0.2 gate 2 signatures`.
+`src/open_clean.rs`, `src/testing.rs`, `src/failpoint.rs`, `src/lib.rs`, and `tests/write_path.rs` (the three
+`Error::ObserverPanicked` patterns become `Error::ObserverPanicked { .. }`; a workspace-wide search found no other
+use outside `src/`). Commit `v0.2 gate 2 signatures`.
 
 ```rust
 // format/frame.rs
@@ -494,7 +535,8 @@ pub(crate) const OPEN_PAD: u64 = 4096;
 pub(crate) const CHECKPOINT_LEN: usize = 64;           pub(crate) const V1_CHECKPOINT_LEN: usize = 56;
 pub(crate) const GENERATION_START_LEN: usize = 104;    pub(crate) const V1_GENERATION_START_LEN: usize = 88;
 pub(crate) const GEN_FLAG_SEALS: u64 = 1;
-const _: () = assert!(OPEN_PAD as usize >= frame_len(GENERATION_START_LEN));   // spec C7; frame_len is const fn
+pub(crate) const fn frame_len(payload_len: usize) -> usize;   // v1 has a plain fn; unit 0 makes it const
+const _: () = assert!(OPEN_PAD as usize >= frame_len(GENERATION_START_LEN));   // spec C7
 pub(crate) enum FrameKind { .., Withdrawn = 6, Trimmed = 7 }
 pub(crate) struct CheckpointState { .., pub trimmed_through: u64 }
 pub(crate) struct GenerationStart { .., pub flags: u64 }
@@ -515,6 +557,8 @@ pub(crate) const SHORT_SEGMENT: u64 = 1 << 20;
 
 // env.rs: Env gains `pub short_segment: u64` (SHORT_SEGMENT in Env::real); TestEnv gains
 // `pub short_segment: Option<u64>` so a simulated journal can use short segments below its segment_size.
+// `None` (the default) means SHORT_SEGMENT. Every user takes `min(env.short_segment, options.segment_size)`, so
+// a journal with segments of 1 MiB or less (most v1 tests) keeps a first segment of its full size.
 
 // error.rs
 Error::ObserverPanicked { position: Position }         // was a unit variant
@@ -536,8 +580,12 @@ impl Preparer {
     pub fn prepare_now(&self) -> std::result::Result<(), SpareError>;   // blocking: fill up to `spares`
     pub fn request_short(&self) -> std::sync::mpsc::Receiver<std::result::Result<Spare, SpareError>>;
     pub fn ready_count(&self) -> usize;
+    pub fn pending_fills(&self) -> usize;               // fills registered and not yet finished
 }
 impl Journal { pub fn prepare(&self) -> Result<()>; }   // in preparer.rs
+
+// testing.rs: written in full by unit 0; it calls Preparer::pending_fills on the main preparer
+pub fn pending_main_fills(journal: &crate::Journal) -> usize;
 
 // recovery.rs
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -548,12 +596,20 @@ pub(crate) enum TailState { Clean, Crash(CrashReason) }
 Recovered { .., pub tail: TailState,
             pub later_spares: Vec<(u64, u64)>,          // (id, size) of valid spares after E's segment
             pub trimmed_through: u64 }                  // always 0 until gate 3
+impl Recovered { pub fn was_clean(&self) -> bool; }     // unit 0: returns v1's `clean_close` field
+// v1's `clean_close` (the walk ended on a close mark) overlaps `tail`. Unit 0 keeps the field and makes open.rs
+// read it only through was_clean(). Unit D deletes the field and makes was_clean() `tail == TailState::Clean`.
 
 // open.rs: a refactor with no behavior change, v1 tests green. v1's private `Start` becomes `pub(crate) struct
 // Boot` with two more fields, `opened_clean: bool` and `kept_spares: Vec<Spare>`; `start_generation` is split:
 fn begin_generation(..) -> Result<Boot>;                // table entry, GenerationStart, their syncs
 pub(crate) fn start_threads(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>, boot: Boot)
     -> Result<Journal>;
+// Two more v1 pieces become pub(crate), bodies unchanged, because clean_open (unit D, another file) needs them:
+pub(crate) fn start_reading(env: &Env, options: &Options, rec: &Recovered) -> i64;   // journal time at open
+pub(crate) fn reap_leftovers(env: &Env, dir: &Path, rec: &Recovered, keep_spare: Option<u64>) -> Result<()>;
+    // step 8, cut out of v1's start_generation; the crash open passes None
+// open_existing gets the dispatch: `TailState::Clean` goes to clean_open, anything else to the crash open.
 
 // open_clean.rs
 pub(crate) fn clean_open(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>, rec: Recovered)
@@ -604,7 +660,12 @@ handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `
   - `walk_accepts_withdrawn_in_the_seq_rule`; `walk_does_not_enter_a_segment_of_a_later_generation_without_its_start`
     (hand-built segments through `testing::overwrite_main_frame`).
   - `inspect_reports_header_versions_and_frame_counts`.
-- [ ] FAIL, implement, update the v1 tests that pin 88 and 136, PASS. Commit `Format revision 2`.
+- [ ] FAIL, implement, update the v1 tests that pin the old sizes, PASS. Commit `Format revision 2`. The v1 pins
+  (opening `Checkpoint` frame 88 becomes 96, reserve 136 becomes 192): `tests/write_path.rs` and `tests/reap.rs`
+  (their own `RESERVED_TAIL` constants), `tests/reap.rs` (`64 + 88`), `tests/recovery.rs` (the "later segment's
+  records start" constant, `+ 88`, and `MIB - 136`), and the unit tests in `frame.rs`
+  (`reserved_tail_fits_internal_frames`, `unknown_kind_decodes_none`). Add `src/testing.rs`'s frame scan if it
+  pins a size. These files are unit A's for this step.
 
 ### Unit B (parallel, after A): writer and reads: `Withdrawn`, internal-frame order, the close rule (R9, spec 5.2, 12)
 
@@ -614,7 +675,8 @@ handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `
 **Interfaces.** Consumes unit 0, unit A's frames, `Preparer::request_short`. Produces:
 - Observer panic (spec 6.2 step 3): the writer keeps `offered`, encodes a `Withdrawn` frame with the position,
   writes no reap body, drops a dedicated segment the request held, returns the permits, and answers
-  `ObserverPanicked { position }`. The frame is published and synced like a record's.
+  `ObserverPanicked { position }`. The frame is published and synced like a record's. It also starts the exposure
+  note of gate 1 unit D: the writer sets `oldest_uncertified` for a `Withdrawn` frame as for a `Record`.
 - Reads, `latest` and followers skip a `Withdrawn` frame as a gap and move the cursor past it.
 - Internal frames (spec 5.2, in this order): the data area; else the next segment when a spare is ready (roll, the
   opening `Checkpoint`, then the frame); else the reserve part kept for its kind; else `NoRoom`. The writer keeps
@@ -644,6 +706,9 @@ handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `
     `observer_panic_with_dedicated_segment_deletes_it`; `observer_panic_returns_its_permits`
     (`testing::queue_free_bytes` is back to its start).
   - `withdrawn_frame_fits_where_the_record_would`: the record would end exactly at the data area's last byte.
+  - `withdrawn_frame_starts_exposure` (`tests/write_path.rs`): the only write is a panicking observer's append; the
+    pass is held at `sync.before_publish` until 200 ms of test clock after it; `exposure_max == 200 ms` and
+    `certifies == 1`.
   - Gate 1 rows: `at_or_after_in_gap_skips_forward` gains the withdrawn position;
     `at_or_after_equals_filtered_full_read` gains panicking observers;
     `position_offered_to_an_observer_counts_as_issued` gains the half after the panic.
@@ -668,8 +733,9 @@ handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `
 
 **Files:** `src/preparer.rs` (unit tests there).
 
-**Interfaces.** Produces `make_short`, `Preparer::{prepare_now, request_short, ready_count}`, the two new `start`
-arguments and `Journal::prepare` as unit 0 declares them.
+**Interfaces.** Produces `make_short`, `Preparer::{prepare_now, request_short, ready_count, pending_fills}`, the
+two new `start` arguments and `Journal::prepare` as unit 0 declares them. `make_short` hits
+`open.short.after_rename` between its rename and its `sync_dir`.
 - `Background`: as v1, refill whenever fewer than `spares` are ready. `OnOpen`: as `Background`; the open calls
   `prepare_now`. `Explicit`: fill only for `prepare_now`, or when `wait_ready` finds nothing ready (it registers
   one fill before it returns "not ready").
@@ -685,8 +751,11 @@ arguments and `Journal::prepare` as unit 0 declares them.
   - `make_short_on_a_full_disk_leaves_no_file`.
   - `explicit_mode_fills_only_on_request`: after `start` and three test clock advances no file exists; after
     `prepare_now` one spare is in the disk snapshot.
-  - `explicit_wait_ready_registers_a_fill`: `wait_ready` with nothing ready leaves one pending fill
-    (`testing` accessor), with the preparer held at `preparer.after_fill`.
+  - `explicit_wait_ready_registers_a_fill`: `wait_ready` with nothing ready leaves `pending_fills() == 1`, with
+    the preparer held at `preparer.after_fill`.
+  - `short_segment_rename_is_cut_before_the_directory_fsync`: killed at `open.short.after_rename`, then a power
+    loss: the disk snapshot holds either no file or the whole short segment, never a short file under the final
+    name.
   - `prepare_now_is_idempotent` (`op_count(Create)` is unchanged by the second call);
     `prepare_now_reports_disk_full`; `prepare_now_returns_after_the_directory_fsync` (held at
     `preparer.after_rename`: the call is pending).
@@ -700,9 +769,10 @@ arguments and `Journal::prepare` as unit 0 declares them.
 **Files:** `src/recovery.rs` (step 5d and "Clean or crash"), `src/open_clean.rs`, `src/inspect.rs` (the state and
 its reason); tests `tests/clean_open.rs`.
 
-**Interfaces.** Consumes `Recovered`, `TailState`, `Boot`, `start_threads`, `make_short`, unit B's close mark.
-Produces:
-- `recover` sets `tail`. Conditions a to d use only what the walk read. If they hold it reads the probe, the bytes
+**Interfaces.** Consumes `Recovered`, `TailState`, `Boot`, `start_threads`, `start_reading`, `reap_leftovers`,
+the dispatch in `open_existing` (all unit 0), `make_short` (unit C), unit B's close mark. Produces:
+- `recover` sets `tail`; the `clean_close` field goes and `was_clean()` reads `tail`. Conditions a to d use only
+  what the walk read. If they hold it reads the probe, the bytes
   from E to `min(E + 1 MiB, segment end)`; all zero is `Clean` and the full scan is skipped. Every other case, and
   `Mode::Inspect` always, runs v1's full scan. `later_spares` lists the valid spare headers after E's segment.
 - `clean_open`, in this order:
@@ -716,12 +786,13 @@ Produces:
      reserve); else into the first kept spare (activated with this generation and the next seq, the mark as its
      opening frame, one more `sync_data`); else into a `make_short` segment; `DiskFull` there fails the open with
      `NoSpace`. Then `sync_dir` on `main/` and `reap/`.
-  3. C8: reap leftovers as step 8, except that a kept reap spare stays.
+  3. C8: `reap_leftovers` with the kept reap spare's id, so that it stays.
   4. C9: `start_threads` with the generation and next seq of the run that closed, `opened_clean = true`,
      `durable` at the last position, journal time `max(system clock, R)`, the kept spares as ready. No table
      entry, no `GenerationStart`.
   Failure points: `open.clean.before_mark` (before the C7 write), `open.clean.after_mark` (after it, before the
-  sync), `open.clean.after_sync`.
+  sync), `open.clean.after_sync`; and `open.short.after_activate` when the open mark goes into a short segment
+  (after the activation and the mark are written, before that segment's `sync_data`).
 - `InspectReport` gains `state: &'static str` (`"clean"` or `"crash"`) and `crash_reason: Option<&'static str>`.
 
 - [ ] **Tests first** (`tests/clean_open.rs`):
@@ -767,16 +838,18 @@ Produces:
 
 ### Unit E (parallel; green after B and C): crash open without R7, new journal, prefill at open (spec 8.6, 8.9, R8)
 
-**Files:** `src/open.rs`; tests `tests/crash_open.rs`, `tests/prefill.rs`.
+**Files:** `src/open.rs`; tests `tests/crash_open.rs`, `tests/prefill.rs`; in the last step also the v1 test
+files it names, `bench/write-speed/src/` and `qualify/tools/src/bin/dlog-qualify.rs`.
 
-**Interfaces.** Consumes `Recovered::tail`, `clean_open`, `make_short`, `Preparer::start` with its mode. Produces:
-- `open_existing` calls `clean_open` for `TailState::Clean`, the crash open otherwise.
+**Interfaces.** Consumes `Recovered::tail`, the dispatch (unit 0), `make_short`, `Preparer::start` with its mode,
+`testing::pending_main_fills`. Produces:
 - Crash open: step 6 as v1 (unlink every later main segment, spares included; zero every byte after E; sync).
   Step 9: the new generation always. Case a: the `GenerationStart` (flags 0) at E when it fits the data area.
-  Case b: `make_short` with the next id, its activation, the frame as its first, `sync_data`; hits
-  `open.short.after_rename` and `open.short.after_activate`. Case c: `DiskFull` there is `NoSpace`. No `SEALS`
-  is ever written.
-- New journal: the `generations` file, one `make_short` segment as segment 1, a `GenerationStart`.
+  Case b: `make_short` with the next id (always a new file: step 6 removed every spare, so no old spare can be
+  reused), its activation, the frame as its first; then it hits `open.short.after_activate`; then `sync_data`.
+  Case c: `DiskFull` there is `NoSpace`. No `SEALS` is ever written.
+- New journal: the `generations` file, one `make_short` segment as segment 1, a `GenerationStart`, the same point
+  before its `sync_data`.
 - `Prefill::OnOpen`: after `start_threads`, `prepare_now` on both preparers before `open` returns; `NoSpace` closes
   the journal again and is returned.
 
@@ -785,6 +858,9 @@ Produces:
     the open the disk model is zero from E to the segment's end.
   - `generation_start_without_room_goes_into_a_short_segment_with_flags_0`;
     `crash_open_without_room_or_space_is_nospace`.
+  - `crash_open_short_segment_is_a_new_file`: a kill leaves a prepared spare with stale bytes written into its
+    data area by hand; E's segment has no room. After the open the spare's file is gone (`op_count(Remove)`), the
+    short segment was created (`op_count(Create)`), is `short_segment` long, and is zero after its first frame.
   - `segment_made_by_an_open_is_entered_only_through_its_generation_start`: killed at `open.short.after_activate`;
     the next open's walk ends in the old segment, the unfinished short segment is unlinked, the witness holds.
   - `crash_open_without_r7_cut_at_every_call`: every storage call of a case b crash open, as a kill and as a power
@@ -794,20 +870,41 @@ Produces:
   - `background_open_does_not_wait_for_the_spare` (the preparer is held at `preparer.after_fill`; `open` returns);
     `on_open_returns_with_spares_ready` (the spare's name is in the disk snapshot when `open` returns);
     `explicit_fills_nothing_until_prepare`.
-  - `explicit_append_that_needs_a_spare_fills_on_demand`: the writer is held at `writer.before_spare_wait`; the
-    preparer has one fill pending; after release the append completes and `spare_waits == 1`.
+  - `explicit_append_that_needs_a_spare_fills_on_demand`: the writer is held at `writer.before_spare_wait`;
+    `testing::pending_main_fills` is 1; after release the append completes and `spare_waits == 1`.
   - `prepare_is_idempotent`; `prepare_reports_nospace`; `prepare_on_closed_or_failed_journal_errors`.
   - `info_reports_spares_and_wait_time`: `spare_wait_time` equals the test clock advance while the fill was held.
   - `read_and_index_across_a_short_segment`.
 - [ ] FAIL, implement, PASS after B and C are merged. Commit `Crash open without sealing, short first segment`.
+- [ ] **The v1 tests, on the branch with D merged.** R6 and the short first segment change what v1's tests may
+  expect, and these files are unit E's for this step. Run the whole suite; for each failure decide from the spec
+  whether the test's expectation changed, and change only that. Never loosen an assertion to make it pass; a
+  failure that the spec does not explain is a bug in this gate.
+  - Generation after a clean close and reopen (R6: it stays). Files with assertions on a generation, by count of
+    matching lines at the v1 merge: `tests/recovery.rs` (79; for example the `pos("g2…")` checks after a close and
+    reopen), `tests/join.rs` (14), `tests/read_gaps.rs` (10), `tests/reap_recovery.rs` (7), `tests/write_path.rs`
+    (5), `tests/reap.rs` (4), `tests/read.rs` (2). A test that needs a new generation gets it by a kill, not by a
+    close. `tests/crash_sim.rs` and `tests/crash_process.rs` are unit F's.
+  - The first segment. With `TestEnv::short_segment: None` a journal with segments of 1 MiB or less is laid out as
+    before. Tests with larger segments that pin an offset, a segment id or a file size in segment 1 change:
+    look in `tests/recovery.rs`, `tests/write_path.rs`, `tests/reap.rs` and `tests/open_errors.rs`.
+  - The benchmark and the qualification tool: build them (`cargo clippy --workspace --all-targets`); fix what the
+    new `Info` fields, `Options::prefill` or the error shape break. Files: `bench/write-speed/src/`,
+    `qualify/tools/src/bin/dlog-qualify.rs`.
+  - List every changed test in the pull request, each with the spec item that changed it. Commit
+    `v1 tests follow R6 and the short first segment`.
 
 ### Unit F (parallel; green after D and E): witness and crash drivers
 
 **Files:** `tests/support/mod.rs`, `tests/crash_sim.rs`, `tests/crash_process.rs`.
 
-- [ ] `Witness::check` takes `opened_clean: bool`: after a crash open the generation is higher, after a clean open
-  it is the same; gaps are allowed for reaped records and for `Withdrawn` frames; no `Position` names two records,
-  also across clean restarts in one generation.
+- [ ] `Witness::check` keeps its signature and its meaning (the open was a crash open):
+  `qualify/tools/src/bin/dlog-qualify.rs` includes `tests/support/mod.rs` by path and calls it, and that file is
+  not in this unit. A new `Witness::check_open(seed, after, durable_before, generation, opened_clean: bool)` holds
+  the rules, and `check` calls it with `false`. After a crash open the generation is higher, after a clean open it
+  is the same; gaps are allowed for reaped records and for `Withdrawn` frames; no `Position` names two records,
+  also across clean restarts in one generation. `cargo clippy --workspace --all-targets -- -D warnings` must pass
+  in this unit's worktree (it builds the qualification tool against the changed support module).
 - [ ] `power_loss_witness`, `kill_then_power_loss_witness` and `crash_during_reopen_witness` gain clean close and
   reopen steps between crashes and observers that panic at seeded appends.
 - [ ] `tail_is_zero_on_disk_whenever_open_returns`: a check the drivers call after every successful open: in the
@@ -839,6 +936,7 @@ Produces:
 | Zero only a tail of at most 1 MiB | `crash_open_zeroes_the_whole_tail` |
 | Enter an open-made segment anyway | `segment_made_by_an_open_is_entered_only_through_its_generation_start` |
 | Skip the short segment's directory fsync | `crash_open_without_r7_cut_at_every_call` |
+| Reuse an old spare as the short segment in case b | `crash_open_short_segment_is_a_new_file` |
 | Accept the `SEALS` flag | `seals_flag_is_unsupported_format_without_r7` |
 | Read an unknown flag bit as a torn tail | `unknown_flag_is_unsupported_format` |
 | Write a frame across the end of the data area | `v1_full_segment_after_upgrade_defers_internal_frames` |
@@ -854,7 +952,7 @@ Long-run: `DLOG_SEEDS=20000 cargo test --release -p durable-log --features fault
 same with `DLOG_REAPABLE=1`, and `cargo test --release -p durable-log --features fault-injection --test
 crash_process`.
 
-**Acceptance:** all gate checks; all 27 teeth rows fail as named; every v1 fixture opens; the byte and call counts
+**Acceptance:** all gate checks; all 28 teeth rows fail as named; every v1 fixture opens; the byte and call counts
 of `clean_reopen_writes_one_small_range` hold; the v1 merge commit's `examples/inspect`, run on a journal this
 branch wrote, reports `UnsupportedFormat` and writes nothing.
 
@@ -881,7 +979,7 @@ A, B and C.
 ### Unit 0 (first, alone, coordinator): shared signatures
 
 Files: `src/trim.rs`, `src/error.rs`, `src/state.rs`, `src/journal.rs`, `src/recovery.rs`, `src/storage/sim.rs`,
-`src/failpoint.rs`, `src/lib.rs`. Commit `v0.2 gate 3 signatures`.
+`src/testing.rs`, `src/failpoint.rs`, `src/lib.rs`. Commit `v0.2 gate 3 signatures`.
 
 ```rust
 // trim.rs
@@ -899,6 +997,8 @@ Error::Trimmed { first_kept: Position }
 pub(crate) enum InternalReq { .., Trimmed(u64, SyncSender<InternalReply>) }   // through, clamped by the writer
 pub(crate) struct InternalSlots { .., pub trimmed: Option<InternalReq> }
 pub(crate) struct SegMeta { .., pub activated_at: i64 }                        // the header's activated-at
+    // unit 0 sets 0 everywhere; unit A's writer sets it when it activates a segment; unit B's recovery reads it
+    // from each surviving segment's header
 pub(crate) struct Catalog { pub main: Vec<SegMeta>, pub trimmed_through: u64 }  // main holds kept segments only
 impl Catalog { pub fn first_kept(&self) -> Option<Position>; }  // None while trimmed_through == 0; else the
                                                                 // generation and first seq of main[0]
@@ -916,6 +1016,9 @@ pub enum UnlinkLoss { Prefix, AnySubset }
 impl SimStorage { pub fn power_loss_with(&self, seed: u64, unlinks: UnlinkLoss); }
     // power_loss(seed) stays and equals power_loss_with(seed, Prefix). AnySubset keeps a seeded arbitrary subset
     // of each directory's un-fsynced unlinks.
+
+// testing.rs: written in full by unit 0, as v1's cached_reap_handles (`read.cached(SegmentKind::Main)`)
+pub fn cached_main_handles(journal: &crate::Journal) -> Vec<u64>;
 ```
 
 New failure points: `trim.before_frame`, `trim.after_frame` (written, not synced), `trim.after_sync`,
@@ -946,8 +1049,13 @@ New failure points: `trim.before_frame`, `trim.after_frame` (written, not synced
   reading }` by the placement order; from then on every `Checkpoint` and `GenerationStart` carries
   `trimmed_through`. In the close call a waiting `Trimmed` request is served in front of the mark; once
   `close_served` is set the answer is `Closed`.
-- Sync: every pass, a kick-only one included, syncs the captured reap segments before the main segments. When
-  the sync thread exits it wakes every `Synced` waiter with `Closed`.
+- Writer, on activation: stores the header's activated-at in the new `SegMeta::activated_at`.
+- Sync: every pass, a kick-only one included, syncs the captured reap segments before the main segments.
+- `Synced` waiters when the sync thread exits. Nothing new is needed in `state.rs`: v1's `Synced::wait_covers`
+  returns `Closed` once the lifecycle is `Closed` or `sync_done` is set, and v1's exit guard in `sync.rs`
+  (`ExitSignal`) sets `sync_done` and calls `synced.wake()` on every exit path, unwinding included. A trim waits
+  through the same call as the reaper does. Unit A adds a test that pins this for a waiter that is not the reaper;
+  it is a guard on v1 code, not written test-first. A failed journal is covered as well (`Shared::fail` notifies).
 - `ThreadExits::exited` takes `trim_gate` before it drops the `LockGuard`.
 
 - [ ] **Tests first** (`tests/trim.rs`; 1 MiB segments, 64 KiB short segments):
@@ -982,6 +1090,9 @@ New failure points: `trim.before_frame`, `trim.after_frame` (written, not synced
     front of the mark and the trim completes; at `close.after_mark` it gets `Closed`.
   - `v1_full_segment_after_upgrade_defers_internal_frames`, the trim part: with a spare the `Trimmed` frame lands
     in the next segment; without one the trim is `NoSpace`.
+  - `synced_waiter_is_released_when_the_sync_thread_exits` (unit test in `sync.rs`, a guard): a thread waits in
+    `wait_covers` for an offset that is never synced; the sync thread's exit guard runs; the waiter returns
+    `Closed`. No lifecycle change is made in the test.
   - RF 5: `trim_older_than_zero_and_max`. RF 1: `trim_before_extreme_positions` (`(0, 0)` drops nothing; the
     maximum is `UnknownPosition`).
 - [ ] FAIL, implement, PASS. Commit `Retention: trim calls, the Trimmed marker and the trim gate`.
@@ -1001,7 +1112,7 @@ New failure points: `trim.before_frame`, `trim.after_frame` (written, not synced
   id from W to the one below the walk start must be at or below K, else `Corrupt`; a missing id above K is
   `Corrupt` at or below the certified position and ends the prefix above it; no valid opening frame anywhere and
   no segment 1 is `Corrupt`. `Recovered::catalog` holds the segments above K; `trim_leftovers` the existing ones
-  at or below it.
+  at or below it. Each `SegMeta::activated_at` is read from its segment's header, at a clean open too.
 - Step 8 and C8 call `unlink_trim_leftovers` after step 7's and C7's syncs, never before. The step 8 walk for a
   damaged reap header starts at segment K + 1.
 - The inspector walks from the lowest segment that exists, applies the gap rule, and reports `trimmed_through`,
@@ -1036,6 +1147,9 @@ New failure points: `trim.before_frame`, `trim.after_frame` (written, not synced
     `no_valid_opening_frame_and_no_segment_one_is_corrupt`.
   - `trim_floor_survives_rollovers_and_reopens`: the segment with the `Trimmed` frame is trimmed later; after a
     reopen the floor comes from a `Checkpoint`.
+  - `trim_older_than_after_reopen_uses_the_header_times`: segments activated at test clock 0, 10, 20 and 30 min;
+    a clean close and reopen, and again a kill and reopen; at 35 min `trim_older_than(12 min)` drops the first two
+    both times.
   - `reap_segment_named_only_by_trimmed_refs_is_reaped_on_schedule`;
     `damaged_reap_header_named_only_by_trimmed_refs_is_deleted`.
   - `inspect_reports_the_floor_and_leftovers`.
@@ -1065,8 +1179,8 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
     on).
   - `batch_in_progress_finishes_on_its_pinned_handle`: a read held at `read.before_cache_insert` on segment 1; the
     trim unlinks it; after release the batch returns segment 1's records.
-  - `no_cached_handle_outlives_a_trim`: `testing` shows no cached main handle at or below the floor after the
-    trim, also when a read raced it.
+  - `no_cached_handle_outlives_a_trim`: `testing::cached_main_handles` (unit 0) holds no id at or below the floor
+    after the trim, also when a read raced it.
   - Gate 1 rows: `at_or_after_in_trimmed_range_starts_at_first_kept`; the trimmed row of
     `made_up_position_is_classified`; trims in `at_or_after_equals_filtered_full_read`.
 - [ ] FAIL, implement, PASS after A is merged. Commit `Reads and positions below the trim floor`.
@@ -1078,7 +1192,10 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 - [ ] The workload calls `trim_before` and `trim_older_than` at seeded points; crashes use
   `power_loss_with(seed, AnySubset)`.
 - [ ] `Witness`: a barrier-confirmed record may be absent only below a floor that a completed or cut trim call
-  could have set; the witness records each trim call's target and whether it returned.
+  could have set; the witness records each trim call's target and whether it returned, through two new methods
+  (`trim_called`, `trim_returned`). `check`, `check_open`, `check_survivors` and `settle` keep their signatures:
+  the qualification tool includes this file by path and is not in this unit.
+  `cargo clippy --workspace --all-targets -- -D warnings` must pass in this unit's worktree.
 - [ ] After every open: no main id above the reported floor is missing.
 - [ ] PASS. Commit `Crash drivers with trims`.
 
@@ -1104,11 +1221,13 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 | Cache a handle below the floor | `no_cached_handle_outlives_a_trim` |
 | Release `LOCK` before the trim gate | `close_waits_for_a_trim_in_progress` |
 | Set the close flag only when the mark was written | `trim_frame_after_a_markless_close_does_not_hang_close` |
+| Drop `synced.wake()` from the sync thread's exit (a guard on v1 code) | `synced_waiter_is_released_when_the_sync_thread_exits` |
+| Leave `activated_at` at 0 in recovery | `trim_older_than_after_reopen_uses_the_header_times` |
 
 Long-run: the gate 2 commands (`crash_sim` with 20,000 seeds, with and without `DLOG_REAPABLE=1`; `crash_process`),
 now with trims in the workload.
 
-**Acceptance:** all gate checks; all 18 teeth rows fail as named; the long runs pass with trims; the review names
+**Acceptance:** all gate checks; all 20 teeth rows fail as named; the long runs pass with trims; the review names
 no blocker or major finding on the six points of its brief.
 
 ---
@@ -1126,7 +1245,8 @@ gate's open-time cells.
 ### Unit A (parallel): benchmark
 
 **Files:** `bench/write-speed/src/{main,stores,report}.rs`, `bench/write-speed/src/open.rs` (new),
-`bench/write-speed/Cargo.toml`, `deny.toml`, `bench/run-open.sh`, `bench/run-fill.sh`, `bench/README.md`,
+`bench/write-speed/Cargo.toml`, `bench/open-v1/` (new: `Cargo.toml`, `Cargo.lock`, `src/main.rs`), the root
+`Cargo.toml` (`exclude`), `bench/run-open.sh`, `bench/run-fill.sh`, `bench/README.md`,
 `crates/durable-log/src/testing.rs`, `src/env.rs`, `src/recovery.rs` (one switch), `tests/reap.rs`.
 
 **Interfaces.** Produces:
@@ -1134,9 +1254,18 @@ gate's open-time cells.
   Storage>, Arc<StorageCounts>)` with `StorageCounts { bytes_written, data_syncs, dir_syncs: AtomicU64 }`; and
   `TestEnv::full_tail_scan: bool`, which makes a clean open run the full scan of step 5d in place of the probe
   (Q2's option b, for measuring only).
-- Bench manifest: `durable-log-v1 = { package = "durable-log", git = "<this repository's URL>", rev = "<the v1
-  merge commit, e1162a0>" }`; feature `open-stats = ["durable-log/fault-injection"]`. `deny.toml` allows that one
-  git source. Latency runs use the build without `open-stats`.
+- Bench manifest: feature `open-stats = ["durable-log/fault-injection"]`. No dependency on v1 here: the workspace
+  has one lock file, and a second `durable-log` in it would tie the crate's tokio to v1's for good. Latency runs
+  use the build without `open-stats`.
+- The v1 comparison, open mode only: `bench/open-v1`, a small crate that the root manifest lists under
+  `[workspace] exclude`, with a `[workspace]` table and a lock file of its own. It depends on
+  `durable-log = { path = "../../target/v1-src/crates/durable-log" }`. `run-open.sh` makes that directory with
+  `git worktree add --detach target/v1-src e1162a0` (the v1 merge commit) when `STORES` names `durable-log-v1`,
+  builds `bench/open-v1` with `--release`, and removes the worktree on exit with `git worktree remove`. Its binary
+  takes the `open` flags below for the states `new`, `clean` and `crash-kill` and writes the same JSON fields
+  `open_ms` and `wchar_bytes`. There is no git dependency and no `deny.toml` entry. `cargo deny` and the workspace
+  checks do not see this crate; CI does not build it; `run-open.sh` runs `cargo clippy -- -D warnings` on it
+  before the first cell.
 - Store `durable-log-crate`: reads `Journal::info()` before and after each run and writes an `info` object into
   the run's JSON (`syncs`, `sync_time_total_ms`, `sync_time_max_ms`, `certifies`, `exposure_total_ms`,
   `exposure_max_ms`, `spare_waits`, `spare_wait_ms`). New `run` flags: `--segment-mib N`, `--prefill
@@ -1146,7 +1275,7 @@ gate's open-time cells.
 - `report`: per store and cell, three latency rows (plain appends, barrier appends, all appends) with p50, p99,
   p99.9 and max, the ratio of each p99 to the no-sync control of the same run, both readings of the 100 ms target,
   and the sync columns: passes per second, mean and maximum pass time, mean and maximum exposure.
-- `write-speed open --store durable-log-crate|durable-log-v1 --state new|clean|crash-kill|crash-long-tail|
+- `write-speed open --state new|clean|crash-kill|crash-long-tail|
   crash-short-tail --segment-mib 32|4 --prefill background|on-open --tail-check probe|scan --cell LABEL --rep N
   --dir DIR --out FILE`. It builds the state, then times one `open`. States: `clean` appends 2,000 records and
   closes; the crash states re-execute the binary as a child that appends without barriers and is killed through
@@ -1157,15 +1286,35 @@ gate's open-time cells.
   `prepare()` on an `Explicit` journal (the fill rate R is `segment_size / prepare_ms`); `disk_bytes_after_open`
   and `disk_bytes_after_rollover` (allocated blocks of the journal directory).
 - `bench/run-open.sh OUTDIR [REPS]` and `bench/run-fill.sh OUTDIR [REPS]` wrap these with the load scripts, as
-  `run-phase0.sh` does: same settle step, same PID-only stop, load files deleted on exit. `run-open.sh` takes
-  `open_ms` from the plain binary and, when `OPEN_STATS_BIN` is set, runs each cell once more with that binary for
-  the sync counts and for `--tail-check scan`.
+  `run-phase0.sh` does: same settle step, same PID-only stop, load files deleted on exit. Each writes `meta.txt`
+  and one JSON file per run into `OUTDIR`, and a `tables.md` through `write-speed report`. Settings are
+  environment variables, each a space-separated list; unit D's commands use exactly these:
+
+  | Script | Setting | Values | Default |
+  |---|---|---|---|
+  | both | `CELLS` | `quiet`, `cpu`, `cpu-fsync` | `quiet` |
+  | both | `SEGMENT_MIB` | whole numbers | `32` |
+  | both | `BIN` | path of the `write-speed` binary all cells use | `target/release/write-speed` |
+  | `run-open.sh` | `STORES` | `durable-log-crate`, `durable-log-v1` | `durable-log-crate` |
+  | `run-open.sh` | `STATES` | `new`, `clean`, `crash-kill`, `crash-long-tail`, `crash-short-tail` | `new clean crash-kill` |
+  | `run-open.sh` | `PREFILL` | `background`, `on-open` | `background` |
+  | `run-open.sh` | `TAIL_CHECK` | `probe`, `scan` | `probe` |
+  | `run-fill.sh` | `PREFILL` | `background`, `explicit`, `explicit-prepared` | `background` |
+  | `run-fill.sh` | `RATES_MIB` | whole numbers, or `max` | `max` |
+  | `run-fill.sh` | `SECS` | seconds per run | `30` |
+
+  One invocation uses one binary for all its cells, so two numbers that are compared come from the same build.
+  `TAIL_CHECK` with `scan`, and the sync counts, need `BIN` to be an `open-stats` build; `run-open.sh` asks the
+  binary (`write-speed open --has-open-stats`) and stops with a message if it is not. `durable-log-v1` cells
+  skip the states and settings v1 does not have (`crash-long-tail`, `crash-short-tail`, `on-open`, `scan`) and
+  say so in `meta.txt`.
 - `tests/reap.rs`: `idle_writes_per_hour` prints and asserts the `Checkpoint` writes and syncs of one idle hour of
   test clock with one unreaped reap segment: 120 at `C` 30 s, 12 at `C` 5 min.
 
 - [ ] Write the above; `cargo test -p durable-log --features fault-injection --test reap idle_writes_per_hour`
-  passes; a 5 s run of each new mode and of `open` in each state works; `shellcheck` passes; `cargo deny check`
-  passes.
+  passes; a 5 s run of each new mode and of `open` in each state works, for both stores; `shellcheck` passes;
+  `cargo deny check` passes with `deny.toml` unchanged; `bash crates/durable-log/scripts/tokio-floor.sh check`
+  still passes; after `run-open.sh` ends, `git worktree list` shows no `target/v1-src`.
 - [ ] Commit `Benchmark: open time, sync timing, fill rate`.
 
 ### Unit B (parallel; the guest speed script after A is merged): qualification in the guest
@@ -1174,7 +1323,11 @@ gate's open-time cells.
 `qualify/guest/replay-v02.sh`, `qualify/btrfs.sh`, `qualify/guest/btrfs.sh`, `qualify/guest-speed.sh`,
 `qualify/guest/speed.sh`, `qualify/run-all.sh`, `qualify/README.md`.
 
-Owner decision 7 holds: the guest runs only what needs a real filesystem to fail. Guest cells stay out of CI.
+Owner decision 7 holds: the guest runs only what needs a real filesystem to fail, plus the guest speed numbers
+spec 21 asks for. One cell is neither: the cold-cache clean open in `guest-speed.sh`. Spec 21 item 2 wants a
+cold-cache number for Q2 and the guest is the one place where dropping the page cache disturbs nothing else, so
+the plan keeps it, as an owner-optional cell: `GUEST_COLD_OPEN=0` drops it (see the table at the top). Guest cells
+stay out of CI.
 
 - [ ] `dlog-qualify`: two workloads, each with its witness lines and `dmsetup` marks as the v1 workload.
   `trim-clean`: appends with barriers, a `trim_before`, clean close, clean open, more appends with barriers, kill.
@@ -1193,8 +1346,13 @@ Owner decision 7 holds: the guest runs only what needs a real filesystem to fail
 - [ ] `guest-speed.sh` (a benchmark, not qualification; no pass or fail): the `write-speed` binary in the guest on
   overlayfs with its upper layer on ext4, and on that ext4: bursty append p99, barrier p50 and p99, quiet, and
   under `fsync-load.sh` if it runs in the guest. On btrfs with and without `+C`: `durable-log-prewritten` against
-  `durable-log-bare` (a growing file), append p99. And the cold clean open: after `echo 3 >
-  /proc/sys/vm/drop_caches`, `write-speed open --state clean --tail-check probe` and `scan`, at 32 MiB and 4 MiB.
+  `durable-log-bare` (a growing file), append p99. And, unless `GUEST_COLD_OPEN=0`, the cold clean open: after
+  `echo 3 > /proc/sys/vm/drop_caches`, `write-speed open --state clean --tail-check probe` and `scan`, at 32 MiB
+  and 4 MiB. The guest gets one binary, the static musl `open-stats` build of `write-speed` (the script builds it
+  with `--features open-stats --target x86_64-unknown-linux-musl` and puts it into the initramfs); the probe and
+  the scan numbers both come from it. The guest's latency numbers come from that binary too and are labeled so.
+- [ ] `run-all.sh`: add `replay-v02.sh`, `btrfs.sh` and `guest-speed.sh` after the v1 scripts, each with its own
+  output directory under `QUALIFY_OUT`. Unit D runs only `run-all.sh`, so no script runs twice.
 - [ ] Teeth for the checker, as v1 kept them in `teeth.txt`: with "unlink before the marker is synced" and with
   "skip the open mark's sync" seeded, run `replay-v02.sh`. Record what happens. `dm-log-writes` replays in write
   order, so a bug that needs reordering may pass here; if one does, the results say so and name the simulated test
@@ -1232,21 +1390,26 @@ The measurement commands, in the order of spec 21. Each cell is 30 s and 3 runs 
 ```sh
 cargo build --release -p write-speed && cargo build --release -p write-speed --features open-stats \
   --target-dir target/open-stats
-export OPEN_STATS_BIN=target/open-stats/release/write-speed
+STATS=target/open-stats/release/write-speed
 
 # 1. Open time: new, clean, crash; default and small segments; quiet and loaded; both prefill modes; v1 beside it.
+#    Times from the plain binary; then the sync and byte counts, one run per cell, from the open-stats binary.
 CELLS="quiet cpu-fsync" SEGMENT_MIB="32 4" PREFILL="background on-open" \
   STATES="new clean crash-kill crash-long-tail crash-short-tail" STORES="durable-log-crate durable-log-v1" \
   bench/run-open.sh target/bench-results/p2-open 3
+BIN=$STATS CELLS=quiet SEGMENT_MIB="32 4" PREFILL="background on-open" \
+  STATES="new clean crash-kill crash-long-tail crash-short-tail" STORES=durable-log-crate \
+  bench/run-open.sh target/bench-results/p2-open-counts 1
 
-# 2. The clean probe against a full scan: warm cache on the host, cold cache in the guest (item 7).
-CELLS=quiet SEGMENT_MIB="32 4" STATES=clean TAIL_CHECK="probe scan" STORES=durable-log-crate \
+# 2. The clean probe against a full scan, both from the open-stats binary: warm cache on the host, cold cache in
+#    the guest (item 7, the same build).
+BIN=$STATS CELLS=quiet SEGMENT_MIB="32 4" STATES=clean TAIL_CHECK="probe scan" STORES=durable-log-crate \
   bench/run-open.sh target/bench-results/p2-probe 3
 
 # 3 and 4. Sync timing and exposure from Info; plain, barrier and all-appends latency against the no-sync control.
+#    run-phase0.sh writes tables.md itself.
 CELLS="quiet cpu-fsync" MODES=bursty STORES="durable-log-crate durable-log-nosync durable-log-prewritten" \
   bench/run-phase0.sh target/bench-results/p2-latency 30 3
-target/release/write-speed report target/bench-results/p2-latency
 # The independent verifier re-runs the load cell into a new directory:
 CELLS=cpu-fsync MODES=bursty STORES="durable-log-crate durable-log-nosync" \
   bench/run-phase0.sh target/bench-results/p2-latency-rerun 30 3
@@ -1261,18 +1424,22 @@ cargo test -p durable-log --features fault-injection --test reap idle_writes_per
 target/release/write-speed run --store durable-log-crate --mode idle --clock-checkpoint-secs 30 --secs 300 \
   --cell quiet --rep 1 --dir target/bench-data/idle --out target/bench-results/p2-idle.json
 
-# 7. Guest: replay workloads (ext4, XFS), btrfs with and without +C and its ENOSPC probe, then the speed numbers.
-QUALIFY_OUT=docs/results/phase2-data/qualify qualify/replay-v02.sh    # FILESYSTEMS="ext4 xfs" SEEDS="1 2 3 4 5 6"
-QUALIFY_OUT=docs/results/phase2-data/qualify qualify/btrfs.sh
-QUALIFY_OUT=docs/results/phase2-data/qualify qualify/guest-speed.sh
-QUALIFY_OUT=docs/results/phase2-data/qualify qualify/run-all.sh       # the v1 scripts again, on the 0.2 crate
+# 7. Guest, one command: the v1 scripts again on the 0.2 crate, then replay-v02.sh (ext4, XFS), btrfs.sh (with
+#    and without +C, and the ENOSPC probe), guest-speed.sh. Defaults: FILESYSTEMS="ext4 xfs", SEEDS="1 2 3 4 5 6".
+QUALIFY_OUT=docs/results/phase2-data/qualify qualify/run-all.sh
 
 # 8. The tokio floor.
-bash scripts/tokio-floor.sh find && bash scripts/tokio-floor.sh check
+bash crates/durable-log/scripts/tokio-floor.sh find && bash crates/durable-log/scripts/tokio-floor.sh check
 
 # 9. Disk use against the formulas: disk_bytes_after_open and disk_bytes_after_rollover in p2-open.
 # 10. Size.
 bash crates/durable-log/scripts/count-lines.sh
+
+# Raw data into the repository: every run's JSON, meta.txt and tables.md.
+mkdir -p docs/results/phase2-data/bench
+cp -r target/bench-results/p2-open target/bench-results/p2-open-counts target/bench-results/p2-probe \
+  target/bench-results/p2-latency target/bench-results/p2-latency-rerun target/bench-results/p2-fill \
+  target/bench-results/p2-idle.json docs/results/phase2-data/bench/
 ```
 
 `docs/results/phase2-durable-log.md`, in this order:
@@ -1369,6 +1536,14 @@ New failure points: `open.seal.after_frame`, `open.seal.after_sync`.
     segment is reaped; no later open or read returns it.
   - `crash_open_cut_at_every_call`: every storage call of a sealing open, as a kill and as a power loss, then two
     more opens; the witness holds and the unfinished short segment is gone.
+  - `sealing_segment_without_its_frame_is_not_entered`: killed at `open.seal.after_frame`; the short segment's
+    first frame is then zeroed by hand (`testing::overwrite_main_frame`), so the header is activated and the frame
+    is missing. The next open's walk ends at E in the old segment, applies no seal, unlinks the short segment, and
+    every barrier record reads back.
+  - `sealing_open_short_segment_is_a_new_file`: as gate 2's `crash_open_short_segment_is_a_new_file`, with a long
+    tail: the stale spare is removed, the short segment is created, and it is zero after its first frame.
+  - `sealing_frame_is_synced_before_open_returns`: the test clock is paused, so the sync thread makes no pass;
+    when `open` returns, the disk snapshot holds the sealing frame and the short segment's name.
   - `walk_that_stops_below_a_seal_is_corrupt`; `frame_across_a_seal_is_corrupt`;
     `seal_naming_another_segment_is_corrupt`; `seal_of_a_trimmed_segment_is_checked_by_name_only`.
   - `damaged_sealing_frame_is_corrupt_not_a_cut`: a bit flip in the sealing frame with records after it.
@@ -1416,11 +1591,11 @@ first kill), `bench/write-speed/src/open.rs` (nothing new: the `crash-long-tail`
 |---|---|
 | Parse past a seal in the walk | `sealed_tail_is_never_read` |
 | Write the frame without `SEALS` | `stale_reapref_behind_a_seal_stays_dead` |
-| Enter an open-made segment without its frame | `crash_open_cut_at_every_call` |
+| Enter an open-made segment without its frame | `sealing_segment_without_its_frame_is_not_entered` |
 | Rewrite past a seal in step 7 | `recovery_sync_never_rewrites_a_sealed_tail` |
-| Reuse an old spare as the short segment | `kill_then_power_loss_witness` |
+| Reuse an old spare as the short segment | `sealing_open_short_segment_is_a_new_file` |
 | Skip the short segment's `fdatasync` | `crash_open_cut_at_every_call` |
-| Start the threads before the sealing frame is synced | `power_loss_witness` |
+| Start the threads before the sealing frame is synced | `sealing_frame_is_synced_before_open_returns` |
 | Read past a seal in a reader | `sealed_tail_is_never_read_by_readers` |
 
 Long-run: `DLOG_SEEDS=20000 cargo test --release -p durable-log --features fault-injection --test crash_sim`, and
@@ -1454,12 +1629,38 @@ Run against the spec, per the writing-plans skill. Fixed inline; what is worth k
   `TailState`, `Boot`, `start_threads`, `clean_open`, `unlink_trim_leftovers`, `Catalog::first_kept`,
   `power_loss_with` and `fence_reads` are each declared once, in a unit 0, and used under that name.
 - **Open points an executor must not guess.** The exact fields of v1's private `Start` in `open.rs` (unit 0 of
-  gate 2 reads the file and keeps them). The tokio floor (the script decides). The full hash of the v1 merge
-  commit for the bench dependency (read it from `git rev-parse e1162a0`).
+  gate 2 reads the file and keeps them). The tokio floor (the script decides). Which v1 tests change in gate 2
+  (unit E's last step runs the suite and decides each from the spec).
 - **Proportion.** This plan is about two thirds of the spec's length and about as long as the v1 plan; code blocks
   hold signatures only.
 
 ## Plan review log
 
-Draft 1 (2026-12-08): written from spec revision 5 after its second review. Not yet reviewed. A plan review comes
-before gate 1 starts; its findings and each gate's review fixes are recorded here, as in the v1 plan.
+Draft 1 (2026-12-08): written from spec revision 5 after its second review. A plan review comes before gate 1
+starts; its findings and each gate's review fixes are recorded here, as in the v1 plan.
+
+Draft 2 (2026-12-08): fixes for the review of draft 1, whose verdict was "needs fixes": one blocker, seven major
+findings and a list of minor ones. Not yet re-reviewed.
+
+| Finding | Fix |
+|---|---|
+| B1. The tokio floor cannot be found inside the workspace: one lock file, and another member needs a newer tokio | The script works on a copy of the crate outside the workspace with its own lock (G1 unit E). No v1 dependency enters the workspace (G4 unit A) |
+| M1. G1 unit A needs `from_parts`, which unit B wrote | Unit 0 writes `from_parts` and `parts` in full; B keeps their tests and docs |
+| M2. G2 order: B needs C's `request_short`; D's tests need the dispatch; the `open.short.*` points had no owner | The order note says who waits for whom; unit 0 wires the dispatch; C hits `after_rename` in `make_short`, D and E hit `after_activate` |
+| M3. v1 tests that R6, the short first segment and the new error shape break had no owner | Unit 0 fixes the `ObserverPanicked` patterns; A lists the size pins; E gets a last step with the files; `TestEnv::short_segment: None` is defined |
+| M4. Changing `Witness::check` breaks the qualification tool, which includes the file by path | `check` keeps its signature; `check_open` is new (G2 unit F); new methods only in G3 unit D; both run the workspace clippy |
+| M5. Test accessors and `PosClass` without an owner | `Preparer::pending_fills` and `testing::pending_main_fills` (G2 unit 0), `testing::cached_main_handles` (G3 unit 0); `PosClass` is v1's, named in G1 unit 0; the observer test uses `read` and `wait_durable` |
+| M6. Unit D's settings were never given to unit A; the v1 git dependency | A table of settings with defaults in G4 unit A; the redundant report line is gone; `bench/open-v1` outside the workspace, by path on a git worktree at the v1 merge commit, open mode only |
+| M7. Probe and scan came from different builds | Both from the `open-stats` binary, chosen by `BIN`; the guest gets that same build |
+| Owner-question table | Q6, Q11, Q12, Q4, Q1, Q7 name their units; a row for the cold-cache guest cell |
+| QEMU scope; `run-all.sh`; scripts run twice | The cold-cache cell is owner-optional (`GUEST_COLD_OPEN=0`); `run-all.sh` has a step and is the one guest command |
+| Exposure for `Withdrawn` | A line and `withdrawn_frame_starts_exposure` in G2 unit B |
+| `SegMeta::activated_at` after a reopen | A's writer sets it, B's recovery reads it from the header; `trim_older_than_after_reopen_uses_the_header_times` and a teeth row |
+| Sync waiters get `Closed` | No change needed: v1's exit guard already wakes `Synced`. The plan now says so and adds a guard test and a teeth row; `state.rs` stays out of A's files |
+| `frame_len` as `const fn`; `Recovered::clean_close`; private helpers `clean_open` needs | All three in G2 unit 0: `const fn`; `was_clean()`, with the field removed by D; `start_reading` and `reap_leftovers` made `pub(crate)` |
+| Teeth | G1's two classification rows are marked as guards; G5's three rows name new deterministic tests; G2 has a row for "reuse an old spare" with `crash_open_short_segment_is_a_new_file` |
+| Paths; raw data; the reviewer line | `crates/durable-log/scripts/` everywhere; a copy step into `docs/results/phase2-data/bench/`; "most capable model", no model name |
+| Estimates | G2 test +150 for the v1 tests; G4 "Other" 940 to 1,500 |
+
+One correction to the review's text, checked by search: `Error::ObserverPanicked` is used three times outside
+`src/`, all in `tests/write_path.rs`; the benchmark and the qualification tool do not name it.
