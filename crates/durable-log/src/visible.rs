@@ -9,8 +9,9 @@ use crate::journal::{Inner, Journal};
 use crate::position::Position;
 
 impl Journal {
-    /// The last visible position: the newest record a read would reach, or `None` while the journal holds none.
-    /// Reads no file.
+    /// The last visible position, or `None` in an empty journal. Reads no file. It is the position of the last frame
+    /// that took one, so it can name a gap (an expired or reaped record); [`Journal::latest`] returns a record.
+    /// After a reopen it is the last surviving position.
     pub fn visible(&self) -> Option<Position> {
         self.inner.shared.visible.borrow().last
     }

@@ -1244,7 +1244,8 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
     trim unlinks it; after release the batch returns segment 1's records.
   - `no_cached_handle_outlives_a_trim`: `testing::cached_main_handles` (unit 0) holds no id at or below the floor
     after the trim, also when a read raced it.
-  - Gate 1 rows: `at_or_after_in_trimmed_range_starts_at_first_kept`; the trimmed row of
+  - Gate 1 rows: `at_or_after_in_trimmed_range_starts_at_first_kept`; it also guards gate 1's clamp of an `AtOrAfter`
+    target to the first kept segment (`read.rs`), which no gate 1 test can reach (gate 1 review); the trimmed row of
     `made_up_position_is_classified`; trims in `at_or_after_equals_filtered_full_read`.
 - [ ] FAIL, implement, PASS after A is merged. Commit `Reads and positions below the trim floor`.
 
@@ -1286,6 +1287,7 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 | Set the close flag only when the mark was written | `trim_frame_after_a_markless_close_does_not_hang_close` |
 | Drop `synced.wake()` from the sync thread's exit (a guard on v1 code) | `synced_waiter_is_released_when_the_sync_thread_exits` |
 | Leave `activated_at` at 0 in recovery | `trim_older_than_after_reopen_uses_the_header_times` |
+| Drop the `AtOrAfter` clamp to the first kept segment | `at_or_after_in_trimmed_range_starts_at_first_kept` |
 
 Long-run: the gate 2 commands (`crash_sim` with 20,000 seeds, with and without `DLOG_REAPABLE=1`; `crash_process`),
 now with trims in the workload.
