@@ -268,9 +268,9 @@ pub(crate) struct Shared {
     pub drained: AtomicBool,
     /// Close step 3: the sync thread's final pass is done. Set by the sync thread, then it sends `Wake`. Also set
     /// when the sync thread exits for any other reason (failure or panic), so the writer never waits for it.
+    pub sync_done: AtomicBool,
     /// Monotonic nanos of the last `Checkpoint` the writer wrote; 0 = none yet (R13).
     pub last_checkpoint_at: AtomicU64,
-    pub sync_done: AtomicBool,
     pub counters: Counters,
 }
 
