@@ -79,7 +79,9 @@ impl Journal {
     /// [`Journal::follow`]. It works also after the journal failed or closed: records already visible stay readable.
     ///
     /// Errors: `UnknownPosition` for a position this journal never issued; `PositionLost` for one lost in a crash;
-    /// `Corrupt` when the read meets damaged data (never a short or empty result instead); `Io`.
+    /// `Corrupt` when the read meets damaged data (never a short or empty result instead); `Io`. `Start::AtOrAfter`
+    /// gives neither position error: it starts at the first record at or after its position, and a position beyond
+    /// the end gives an empty batch whose `next` is the same start.
     pub fn read(&self, start: Start, limits: Limits) -> Result<Batch> {
         read_batch(&self.inner, &start, &limits)
     }
@@ -200,7 +202,11 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
             check_position(inner, *p)?;
             Some(p.seq() + 1)
         }
-        Start::AtOrAfter(_) => todo!("gate 1 unit A"),
+        // Never an error (spec 10). A generation above the table may appear after a later crash open: nothing yet.
+        Start::AtOrAfter(p) => match inner.generations.at_or_after_target(*p) {
+            Some(target) => Some(target),
+            None => return Ok(empty),
+        },
     };
     let Some(last) = visible.last else {
         return Ok(empty);
@@ -210,7 +216,11 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
     let Some(first) = segments.first() else {
         return Ok(empty);
     };
-    let target = target.unwrap_or(first.first_seq);
+    let target = match (start, target) {
+        // A target below the first segment starts at the first record kept.
+        (Start::AtOrAfter(_), Some(target)) => target.max(first.first_seq),
+        (_, target) => target.unwrap_or(first.first_seq),
+    };
     if target > last.seq() {
         return Ok(empty);
     }
