@@ -135,9 +135,17 @@ fn open(seed: u64) -> Fx {
 /// Opens a new journal; `arm` runs on the test env first. Waits until the first spares are ready and every clock
 /// thread is parked, so tests start from a quiet journal.
 fn open_armed(seed: u64, arm: impl FnOnce(&TestEnv)) -> Fx {
+    open_full(seed, options(), arm)
+}
+
+fn open_with(seed: u64, options: Options) -> Fx {
+    open_full(seed, options, |_| {})
+}
+
+fn open_full(seed: u64, options: Options, arm: impl FnOnce(&TestEnv)) -> Fx {
     let (env, sim, clock) = TestEnv::sim(seed);
     arm(&env);
-    let journal = Journal::open_with(DIR, options(), &env).expect("open");
+    let journal = Journal::open_with(DIR, options, &env).expect("open");
     let t0 = clock.wall_nanos();
     let fx = Fx { env, sim, clock, rt: rt(), journal: Some(journal), t0 };
     fx.quiet();
@@ -576,6 +584,86 @@ fn idle_journal_stops_checkpointing_after_reaping() {
     assert_eq!(fx.cache_frames().len(), frames, "an idle journal with nothing to reap wrote frames");
     assert_eq!(fx.sim.op_count(SimOp::SyncData), syncs, "an idle journal with nothing to reap synced");
     fx.close();
+}
+
+/// Options for the idle clock checkpoint tests: a TTL long enough that nothing is reaped or rolled in the test,
+/// `reap_interval` and `clock_checkpoint_interval` as given.
+fn checkpoint_options(reap_interval: Duration, clock: Option<Duration>) -> Options {
+    let mut o = options();
+    o.reap_ttl = Some(Duration::from_secs(3600));
+    o.reap_interval = reap_interval;
+    o.clock_checkpoint_interval = clock;
+    o
+}
+
+fn checkpoints(frames: &[ScannedFrame]) -> usize {
+    frames.iter().filter(|f| f.kind == ScannedKind::Checkpoint).count()
+}
+
+/// Opens with `options`, writes one reapable record with a barrier (its `Checkpoint` is the last reading), then
+/// moves the clock 120 s in one-second steps. Returns the `Checkpoint` frames written during those 120 s.
+fn idle_checkpoints(seed: u64, options: Options) -> usize {
+    let fx = open_with(seed, options);
+    fx.reap_durable(bytes(1, 64));
+    wait_for("everything synced", || all_synced(fx.j()));
+    fx.wait_sleepers(IDLE_SLEEPERS);
+    let before = checkpoints(&fx.cache_frames());
+    fx.seconds(120);
+    // A kicked thread stops counting as a sleeper at once, and the last frame is written before it parks again.
+    fx.wait_sleepers(IDLE_SLEEPERS);
+    let n = checkpoints(&fx.cache_frames()) - before;
+    assert!(fx.reap_files().contains(&1), "segment 1 was reaped during the test");
+    fx.close();
+    n
+}
+
+/// R13: while a reap segment is unreaped, an idle journal writes one `Checkpoint` per `clock_checkpoint_interval`,
+/// whatever `reap_interval` is.
+#[test]
+fn idle_clock_checkpoint_follows_its_interval() {
+    let thirty = Duration::from_secs(30);
+    assert_eq!(idle_checkpoints(41, checkpoint_options(thirty, Some(Duration::from_secs(10)))), 12);
+    assert_eq!(idle_checkpoints(42, checkpoint_options(thirty, Some(Duration::from_secs(60)))), 2);
+}
+
+/// R13: a `Checkpoint` written for another reason (here a barrier) counts. Written 5 s before the idle reading is
+/// due, it moves the next idle `Checkpoint` to `clock_checkpoint_interval` after it.
+#[test]
+fn recent_checkpoint_suppresses_the_idle_one() {
+    let c = Duration::from_secs(10);
+    let fx = open_with(43, checkpoint_options(Duration::from_secs(30), Some(c)));
+    fx.reap_durable(bytes(1, 64));
+    wait_for("everything synced", || all_synced(fx.j()));
+    let count = || {
+        fx.wait_sleepers(IDLE_SLEEPERS);
+        checkpoints(&fx.cache_frames())
+    };
+    let start = count();
+    fx.seconds(5);
+    assert_eq!(count(), start, "an idle Checkpoint before its interval");
+    fx.block(fx.j().append_durable(bytes(2, 64), Class::Durable)).expect("append_durable");
+    assert_eq!(count(), start + 1, "the barrier's Checkpoint");
+    // The idle reading was due 10 s after open; the barrier's reading moved it to 15 s.
+    fx.seconds(9);
+    assert_eq!(count(), start + 1, "an idle Checkpoint though one was written 9 s ago");
+    fx.seconds(1);
+    assert_eq!(count(), start + 2, "no idle Checkpoint 10 s after the last one");
+    fx.close();
+}
+
+/// R13: `clock_checkpoint_interval` is at least 1 s; unset, it is `reap_interval`.
+#[test]
+fn clock_checkpoint_interval_is_validated() {
+    let (env, _, _) = TestEnv::sim(44);
+    let mut o = options();
+    o.clock_checkpoint_interval = Some(Duration::from_millis(500));
+    let r = Journal::open_with(DIR, o, &env);
+    assert!(matches!(r, Err(Error::InvalidOptions(_))), "{:?}", r.err());
+    assert!(!env.storage.exists(Path::new(DIR)).unwrap(), "a refused open created the directory");
+    // Unset, the idle reading follows `reap_interval`: 10 s gives 12 in 120 s, as an explicit 10 s does.
+    let ten = Duration::from_secs(10);
+    assert_eq!(idle_checkpoints(45, checkpoint_options(ten, None)), 12);
+    assert_eq!(idle_checkpoints(46, checkpoint_options(ten, Some(ten))), 12);
 }
 
 /// A reader that opened a reap segment before the reaper unlinked it never leaves that handle in the cache (spec

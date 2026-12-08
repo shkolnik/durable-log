@@ -75,7 +75,6 @@ pub(crate) struct Book {
     pub unsynced_bytes: u64,
     /// Monotonic time of the oldest record write that no certifying capture has covered (spec 6.4, R16). Set by
     /// the writer when empty; taken by a capture that leads to a certify.
-    #[expect(dead_code, reason = "gate 1 unit D uses it")]
     pub oldest_uncertified: Option<Duration>,
 }
 
@@ -270,7 +269,6 @@ pub(crate) struct Shared {
     /// Close step 3: the sync thread's final pass is done. Set by the sync thread, then it sends `Wake`. Also set
     /// when the sync thread exits for any other reason (failure or panic), so the writer never waits for it.
     /// Monotonic nanos of the last `Checkpoint` the writer wrote; 0 = none yet (R13).
-    #[expect(dead_code, reason = "gate 1 unit D uses it")]
     pub last_checkpoint_at: AtomicU64,
     pub sync_done: AtomicBool,
     pub counters: Counters,
