@@ -31,6 +31,8 @@ pub enum Error {
     Corrupt(Box<CorruptDetail>),
     /// The files use a format version or frame kind this build does not know.
     UnsupportedFormat { path: PathBuf, detail: String },
+    /// The journal directory is on a network or host-shared filesystem and `Options::allow_network_fs` is not set.
+    UnsupportedFilesystem { path: PathBuf, fs_type: String },
     /// An option is out of range.
     InvalidOptions(String),
     /// Bytes or text that do not decode as a position.
@@ -88,10 +90,30 @@ impl std::fmt::Display for Error {
             Error::UnsupportedFormat { path, detail } => {
                 write!(f, "unsupported format in {}: {detail}", path.display())
             }
+            Error::UnsupportedFilesystem { path, fs_type } => {
+                write!(f, "{} is on a {fs_type} filesystem, which is refused without allow_network_fs", path.display())
+            }
             Error::InvalidOptions(msg) => write!(f, "invalid options: {msg}"),
             Error::InvalidPosition(msg) => write!(f, "invalid position: {msg}"),
             Error::Io { path, source } => write!(f, "I/O error on {}: {source}", path.display()),
         }
+    }
+}
+
+impl Error {
+    /// True for [`Error::Closed`].
+    pub fn is_closed(&self) -> bool {
+        todo!()
+    }
+
+    /// True for [`Error::Failed`].
+    pub fn is_failed(&self) -> bool {
+        todo!()
+    }
+
+    /// True for [`Error::NoSpace`].
+    pub fn is_no_space(&self) -> bool {
+        todo!()
     }
 }
 

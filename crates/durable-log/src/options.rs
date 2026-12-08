@@ -39,6 +39,12 @@ pub struct Options {
     pub open_files: usize,
     /// Segments whose sparse read index stays in memory (about 8 KiB each). Default 16; 0 keeps none.
     pub index_cache_segments: usize,
+    /// Open on a network or host-shared filesystem (NFS, SMB, 9p, virtiofs, FUSE and others), which `open` refuses
+    /// by default. No durability guarantee holds there. Default false.
+    pub allow_network_fs: bool,
+    /// How often an idle journal with unreaped records writes its clock reading to disk. Default none: uses
+    /// `reap_interval`; at least 1 s.
+    pub clock_checkpoint_interval: Option<Duration>,
 }
 
 impl Default for Options {
@@ -57,6 +63,8 @@ impl Default for Options {
             spare_segments: 1,
             open_files: 32,
             index_cache_segments: 16,
+            allow_network_fs: false,
+            clock_checkpoint_interval: None,
         }
     }
 }
@@ -95,7 +103,17 @@ impl Options {
         check(self.spare_segments >= 1, "spare_segments must be at least 1")?;
         check(self.open_files >= 4, "open_files must be at least 4")?;
         check(self.reap_interval >= Duration::from_secs(1), "reap_interval must be at least 1 s")?;
+        check(
+            self.clock_checkpoint_interval.is_none_or(|c| c >= Duration::from_secs(1)),
+            "clock_checkpoint_interval must be at least 1 s",
+        )?;
         Ok(())
+    }
+
+    /// `clock_checkpoint_interval`, or `reap_interval` when it is not set.
+    #[expect(dead_code, reason = "gate 1 unit D uses it")]
+    pub(crate) fn effective_clock_checkpoint_interval(&self) -> Duration {
+        self.clock_checkpoint_interval.unwrap_or(self.reap_interval)
     }
 
     /// `reap_roll`, or `reap_ttl / 16` clamped to 10 s ..= 10 min. `None` when no TTL is set.

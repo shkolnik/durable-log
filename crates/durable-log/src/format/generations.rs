@@ -109,6 +109,14 @@ impl Generations {
         Ok(())
     }
 
+    /// The seq `Start::AtOrAfter(p)` starts at (spec 10), before the trim floor and the visible end apply. `None`
+    /// when p's generation is above every entry.
+    #[expect(dead_code, reason = "gate 1 unit A uses it")]
+    pub(crate) fn at_or_after_target(&self, p: Position) -> Option<u64> {
+        let _ = p;
+        todo!("gate 1 unit A")
+    }
+
     /// Unknown: no entry for the generation, seq below its first seq, or (last entry) seq at or above
     /// `current_next_seq`. Lost: a next entry exists and seq is at or above its first seq; `ended_at` is
     /// `(g, next.first_seq - 1)`, or `None` when that is below g's first seq. Otherwise Survived.

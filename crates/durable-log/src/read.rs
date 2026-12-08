@@ -6,7 +6,6 @@
 //! look like corruption, and a record on file but not yet visible is never returned.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::{CorruptDetail, Error, Result};
@@ -25,6 +24,7 @@ use crate::storage::{OpenMode, StorageFile};
 
 /// Where a read starts.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum Start {
     /// The oldest record in the journal.
     Beginning,
@@ -32,6 +32,9 @@ pub enum Start {
     At(Position),
     /// The records after this position.
     After(Position),
+    /// The first record at or after this position in journal order; a position that was lost, trimmed or never
+    /// issued is not an error (spec 10).
+    AtOrAfter(Position),
 }
 
 /// Caps on one batch. A batch holds at least one record when any is visible past its start, even if that record
@@ -197,6 +200,7 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
             check_position(inner, *p)?;
             Some(p.seq() + 1)
         }
+        Start::AtOrAfter(_) => todo!("gate 1 unit A"),
     };
     let Some(last) = visible.last else {
         return Ok(empty);
@@ -263,14 +267,7 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
 
 /// `UnknownPosition` or `PositionLost` for a position that was never issued or did not survive (spec 11).
 fn check_position(inner: &Inner, position: Position) -> Result<()> {
-    let visible_next = match inner.shared.visible.borrow().last {
-        Some(last) if last.generation() == inner.generation => last.seq() + 1,
-        _ => inner.generations.entries.last().map_or(1, |e| e.first_seq),
-    };
-    // A position an observer holds is issued even before it is visible.
-    let offered = inner.shared.offered.load(Ordering::SeqCst);
-    let next_seq = if offered > 0 { visible_next.max(offered + 1) } else { visible_next };
-    match inner.generations.classify(position, next_seq) {
+    match crate::visible::classify_position(inner, position) {
         PosClass::Survived => Ok(()),
         PosClass::Unknown => Err(Error::UnknownPosition(position)),
         PosClass::Lost { ended_at } => Err(Error::PositionLost { position, generation_ended_at: ended_at }),

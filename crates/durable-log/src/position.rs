@@ -29,6 +29,17 @@ impl Position {
         Position { generation, seq }
     }
 
+    /// The position with this generation and sequence number. Every pair is accepted; whether the journal issued
+    /// it is checked where the position is used.
+    pub const fn from_parts(generation: u64, seq: u64) -> Position {
+        Position { generation: Generation(generation), seq }
+    }
+
+    /// The `(generation, seq)` pair; [`Position::from_parts`] turns it back into this position.
+    pub const fn parts(&self) -> (u64, u64) {
+        (self.generation.0, self.seq)
+    }
+
     /// The generation the record was appended in.
     pub fn generation(&self) -> Generation {
         self.generation

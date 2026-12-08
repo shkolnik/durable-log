@@ -15,6 +15,7 @@ use crate::format::frame::{
 use crate::format::generations::{GenEntry, Generations};
 use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
 use crate::format::names::{GENERATIONS, LOCK, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
+use crate::fsclass::FsClass;
 use crate::journal::{Inner, Journal, ThreadExits};
 use crate::options::Options;
 use crate::position::{Generation, Position};
@@ -37,6 +38,8 @@ pub(crate) const GENERATIONS_TMP: &str = "generations.tmp";
 pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Journal> {
     options.validate()?;
     let storage = &*env.storage;
+    // Spec 8.1: the filesystem is checked before the directory or `LOCK` is created.
+    let fs = crate::fsclass::check(storage, dir, options.allow_network_fs)?;
     if storage.exists(dir).map_err(io_err(dir))? {
         if !storage.is_dir(dir).map_err(io_err(dir))? {
             let source = io::Error::new(io::ErrorKind::NotADirectory, "the journal path is not a directory");
@@ -67,10 +70,10 @@ pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Jou
     };
     let names = storage.list(dir).map_err(io_err(dir))?;
     if names.iter().any(|n| n == GENERATIONS) {
-        return open_existing(dir, options, env, lock);
+        return open_existing(dir, options, env, lock, fs);
     }
     clear_unfinished_create(&env, dir, &names)?;
-    create_new(dir, options, env, lock)
+    create_new(dir, options, env, lock, fs)
 }
 
 /// Without `generations`, a journal directory holds only `LOCK`, `generations.tmp`, `main/` and `reap/`.
@@ -170,7 +173,13 @@ fn random_salt(env: &Env) -> u64 {
 }
 
 /// Creates the journal in a locked `dir` holding nothing else (spec 5.5, 5.6), then starts generation 1.
-fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>) -> Result<Journal> {
+fn create_new(
+    dir: &Path,
+    options: Options,
+    env: Env,
+    lock_guard: Box<dyn LockGuard>,
+    fs: (Option<String>, FsClass),
+) -> Result<Journal> {
     let storage = &*env.storage;
     for sub in [MAIN_DIR, REAP_DIR] {
         let d = dir.join(sub);
@@ -202,11 +211,17 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
         reap_next_id: 1,
         reap_activated: BTreeMap::new(),
     };
-    start_generation(dir, options, env, lock_guard, start)
+    start_generation(dir, options, env, lock_guard, start, fs)
 }
 
 /// Recovers the journal in a locked `dir` (spec 8, steps 2-7), then starts the next generation (step 9).
-fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>) -> Result<Journal> {
+fn open_existing(
+    dir: &Path,
+    options: Options,
+    env: Env,
+    lock_guard: Box<dyn LockGuard>,
+    fs: (Option<String>, FsClass),
+) -> Result<Journal> {
     let storage = &*env.storage;
     let rec = recover(&env, dir, Mode::Repair)?;
     let clock_start = start_reading(&env, &options, &rec);
@@ -228,7 +243,7 @@ fn open_existing(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn Loc
         reap_next_id: rec.reap_next_id,
         reap_activated: rec.reap_activated,
     };
-    start_generation(dir, options, env, lock_guard, start)
+    start_generation(dir, options, env, lock_guard, start, fs)
 }
 
 /// Where journal time restarts (spec 9). `R` is the newest clock reading recovery found: in the valid prefix's
@@ -291,11 +306,11 @@ fn start_generation(
     env: Env,
     lock_guard: Box<dyn LockGuard>,
     st: Start,
+    (fs_type, fs_class): (Option<String>, FsClass),
 ) -> Result<Journal> {
     let storage = &*env.storage;
     let main_dir = dir.join(MAIN_DIR);
     let salt = st.generations.salt;
-    let fs_type = storage.fs_type(dir);
     let reap_dir = dir.join(REAP_DIR);
     let reap_book = reap_book(&st);
     let next_reap_id = reap_book.next_id;
@@ -490,6 +505,7 @@ fn start_generation(
             env,
             dir: dir.to_path_buf(),
             fs_type,
+            fs_class,
             exits,
             read,
         }),
