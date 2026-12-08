@@ -2,16 +2,17 @@
 
 Status: revision 5, 2026-12-08. Revision 4 is built and merged as v1 (`docs/results/phase1-durable-log.md`). It had
 three adversarial reviews, a builder check and a plan review (section 19). Revision 5 changes it after feedback from
-the first consumer and the owner decisions of 2026-12-08. Revision 5 is design only: it is not reviewed yet and none of
-it is built. Inputs: `CLAUDE.md`, `docs/requirements.md`, `docs/results/phase0-write-speed.md`,
-`docs/results/phase1-durable-log.md`, the v1 source, and a reading of the source of `seglog` / tephra, `wal-db` and
-fjall's journal (section 18).
+the first consumer and the owner decisions of 2026-12-08. Revision 5 is design only: it had one independent review,
+whose fixes are in this text (section 19), and none of it is built. Inputs: `CLAUDE.md`, `docs/requirements.md`,
+`docs/results/phase0-write-speed.md`, `docs/results/phase1-durable-log.md`, the v1 source, and a reading of
+the source of `seglog` / tephra, `wal-db` and fjall's journal (section 18).
 
 ## Revision 5 changes
 
 Where the text says "v1", it means the crate as merged (revision 4). "Proposal (owner may correct)" marks a choice
 this revision makes that the owner has not decided. Everything in this table is inferred from the design until it is
-built and run; section 21 lists what the next results must measure.
+built and run; section 21 lists what the next results must measure. An independent review of this revision found two
+blockers and four major findings; the fixes are in place and listed in section 19 ("Revision 5, review round 1").
 
 | # | Change | Sections | Status |
 |---|---|---|---|
@@ -19,9 +20,9 @@ built and run; section 21 lists what the next results must measure.
 | R2 | `Position::from_parts` and `parts`; `encode`, `Display` and `FromStr` stated as stable public formats. | 11 | New API; touches D2 (section 23) |
 | R3 | `Journal::visible()` and `Journal::visible_after(seen)`. | 10, 13 | New API |
 | R4 | The tokio minimum becomes the lowest version that builds and passes, checked by a CI job on the pinned stable toolchain. | 13, 16 | Method decided here |
-| R5 | A clean open writes no zeros: one small write and one `fdatasync`. The close mark and a new open mark make it safe. | 5.2, 8, 12 | Follows D9 |
+| R5 | A clean open fills no segment with zeros: one small write (the open mark and at most 4 KiB of padding) and one `fdatasync`. The close mark and a new open mark make it safe. | 5.2, 8, 12 | Follows D9 |
 | R6 | A new generation only at create and after an unclean stop; a clean open continues generation and seq. | 4.2, 5.5, 8, 11 | Proposal (owner may correct) |
-| R7 | A crash open writes at most 1 MiB of zeros: it seals the old segment at the valid end and continues in a new short segment. | 5.2, 8, 10 | Recommended; own review gate (section 23) |
+| R7 | A crash open writes at most 1 MiB of zeros: it seals the old segment at the valid end and continues in a new short segment. | 5.2, 8, 10 | Optional; the last review gate, built only after measuring (section 23) |
 | R8 | `Options::prefill` (`Background`, `OnOpen`, `Explicit`), `Journal::prepare()`, spare state in `Info`; a new journal starts in a short segment. | 6.3, 13 | Follows D9 |
 | R9 | An observer panic burns its position with a `Withdrawn` frame; the seq is never given to another record. | 5.2, 6.2, 6.4, 10 | Proposal (owner may correct) |
 | R10 | Retention: `trim_before(Position)` and `trim_older_than(Duration)` drop whole old main segments behind a durable `Trimmed` marker; `Error::Trimmed`. | 5.2, 8, 10, 13, 14 | Proposal (owner may correct) |
@@ -215,8 +216,14 @@ Rules:
   parses those bytes as frames: not recovery, not a read, not the scan of step 5.
 - Each main segment keeps room at its end for one `Checkpoint`, one `Reaped` and one `Trimmed` frame that only
   internal frames may use (192 bytes; v1 kept 136 for the first two), so the journal can still certify, reap and
-  trim when the segment is full and no spare can be made. A segment that v1 filled to its own limit has no room for
-  the `Trimmed` frame; a trim then waits for the next segment or reports `NoSpace` (section 10).
+  trim when the segment is full and no spare can be made. From the upgrade on, the writer keeps 192 bytes free in
+  every segment, whatever its header version. One segment per journal can have less: the one that was active at the
+  upgrade, if v1 had already filled it to v1's limit. Its 136 bytes hold a revision 2 `Checkpoint` (96 bytes) but
+  not a `Reaped` (48) as well, and no `Trimmed`. The rule there: an internal frame that does not fit goes into the
+  next segment when a spare is ready (after that segment's opening frame; no record needs to move). With no spare
+  (a full disk), a `Checkpoint` is skipped and counted, as v1 does when it has no room; a `Reaped` waits for the
+  reaper's next pass; a trim returns `NoSpace`; a close leaves no mark, and the next open is a crash open. Each of
+  these is the safe direction, and the condition ends at the first rollover after the upgrade.
 - Lengths are checked before any allocation: against `max_record` and against the bytes left in the segment.
 - A frame never spans segments. `max_record <= segment_size / 2` (default 16 MiB, requirement 7). When the current
   segment cannot hold the next frame, the writer moves to the next segment; the rest of the old one stays zero. A
@@ -478,11 +485,15 @@ qualified ones.
   (section 10). A barrier on a position that was never issued returns `UnknownPosition` at once (section 11).
 - Sync timing (D8, R16). The sync thread measures every pass with the injectable monotonic clock and adds to
   counters that `Info` reports (section 13). Pass time runs from the capture of step 1 to the end of the last
-  `fdatasync` of step 2. Exposure is measured per certifying pass: the writer notes the time of the first write
-  after a capture (the oldest write the next pass will cover), and the pass that covers it takes the time from
-  that note to its publish of `durable`. The maximum exposure is the longest time any record was visible but not
-  durable: the power-loss window as it really was. The cost is one clock read per pass and one per first write
-  after a capture, under a lock the writer already holds.
+  `fdatasync` of step 2. Exposure is measured per certifying pass. The writer keeps one note: the time of the
+  oldest record write that no certifying capture has covered yet. It sets the note when it writes a record frame
+  and the note is empty. Only a capture that leads to a certify takes the note and empties it; that pass adds the
+  time from the note to its publish of `durable`. A pass that only runs `fdatasync` for an internal frame (the
+  kick of section 5.4) makes no capture and leaves the note alone, and so does a write of an internal frame.
+  Otherwise such a pass would restart the measurement and the window would be reported too short. The maximum
+  exposure is the longest time any record was visible but not durable: the power-loss window as it really was. The
+  cost is one clock read per certifying pass and one per first record write after it, under a lock the writer
+  already holds.
 - With the size trigger, a power loss takes at most about one `fdatasync` duration of appends plus
   `sync_trigger_bytes` on a healthy disk; on a disk whose single fsync takes seconds, more (best effort, D3). There
   is no cap that makes appends wait: the owner chose a trigger, as log systems commonly pair a size trigger with a
@@ -522,8 +533,8 @@ What an open writes depends on how the last run ended (R5, R7, D9):
 | Open | Writes | Syncs |
 |---|---|---|
 | New journal | the `generations` file; one short segment (1 MiB of zeros); a `GenerationStart` | about 4 `fdatasync`, 3 directory fsyncs |
-| Clean open (the last run closed cleanly) | the close mark again and an open mark (two small frames) | 1 `fdatasync`, 2 directory fsyncs with nothing pending |
-| Crash open | the table; the rewrite of step 7 (bounded by the data unsynced at the crash); at most 1 MiB of zeros; a `GenerationStart` | 4 to 6 `fdatasync`, 3 to 5 directory fsyncs |
+| Clean open (the last run closed cleanly) | one range: the internal frames since the last record (the close mark is the last), an open mark, and zeros up to 4 KiB after the close mark | 1 `fdatasync`, 2 directory fsyncs with nothing pending |
+| Crash open | the table; the rewrite of step 7 (bounded by the data unsynced at the crash); at most 1 MiB of zeros with R7, up to one segment without it; a `GenerationStart` | 4 to 6 `fdatasync`, 3 to 5 directory fsyncs |
 | Any, with `Prefill::OnOpen` | also the spares: `spare_segments x segment_size` of zeros, and the reap spare | one `fdatasync` per 8 MiB |
 
 v1 wrote zeros over the rest of the active segment at every open, up to one whole segment, and dropped and remade
@@ -559,8 +570,13 @@ Steps 1 to 5 read and decide. They change nothing on disk. Then the open is eith
    Seals: when the opening frame of segment `n + 1` is a valid `GenerationStart` with `SEALS`, segment `n` is
    sealed at the offset X the frame names. The frame must name segment `n`, and X must be on an 8-byte boundary
    inside it; anything else is `Corrupt`.
-4. Walk frames forward from the start of the segment holding that certified position, through the later activated
-   segments (the inspector starts at the lowest segment above the trim floor). Frame lengths are bounded by the
+4. Walk frames forward, through the later activated segments. Where the walk starts: at the start of the segment
+   holding that certified position; if that file is missing, at the lowest segment that exists above it (R10). A
+   trim can remove that segment legally: the opening frame of the last activated segment carries the certified
+   state from before its rollover, which usually lies in the segment before, and a trim may drop every segment
+   below the active one once the certified prefix ends in it. The same holds after stepping back in step 3. Step 5c
+   checks that a durable trim explains the gap. The walk takes its first seq from the header of the segment it
+   starts in, as v1 does. (The inspector starts at the lowest segment that exists.) Frame lengths are bounded by the
    bytes left in the segment, not by the current `max_record` (the option may have shrunk since). A frame continues
    the valid prefix only if its CRC is valid, its generation equals the current one (a `GenerationStart` raises it,
    and must be strictly higher; one that opens a segment must also be at least the generation in that segment's
@@ -578,29 +594,40 @@ Steps 1 to 5 read and decide. They change nothing on disk. Then the open is eith
      an open made it, and the walk enters it only through a valid `GenerationStart` as its first frame. Without
      one (a crash inside that open) the walk ends in the old segment.
    The walk notes whether the last frame it accepted is the close mark.
-5. Where the walk stops is the end of the valid prefix, E. Then, after the whole walk:
-   - If E is below the certified position, it is `Corrupt { segment, offset, position, detail }`.
-   - Otherwise scan the remaining bytes of E's segment and of every later segment, whatever its header says, at every
-     8-byte boundary, for a valid `Checkpoint` or `GenerationStart` (salted CRC) naming a position above E. If one
-     exists, records below its certified position were lost: `Corrupt`. A clean open reads only a probe of this
-     range (below). The scan never reads a sealed tail: E's segment is never a sealed one.
-   - Each `ReapRef` at or below the certified position must point into a reap segment that exists with a valid,
+5. Where the walk stops is the end of the valid prefix, E. Then, after the whole walk, in this order:
+   - a. If E is below the certified position, it is `Corrupt { segment, offset, position, detail }`.
+   - b. Each `ReapRef` at or below the certified position must point into a reap segment that exists with a valid,
      activated header (with `expires-at` at or above the `ReapRef`'s expiry) and a body frame whose position
-     matches, or into one covered by the final `reaped_through`. Otherwise `Corrupt`. Above the certified position,
-     a failed check (including a reap header that still reads as spare) ends the valid prefix there.
-   - Main segments with an id at or below the final `trimmed_through` may be missing, or still there (a crash
-     between the `Trimmed` marker and the unlink). Above it, missing ids, damaged headers, spare headers between
-     activated segments, and non-zero bytes that are not frames are `Corrupt` at or below the certified position;
-     above it they end the prefix. If no remaining segment has a valid opening frame and segment 1 is missing,
-     nothing proves a trim: `Corrupt`.
-   Nothing is changed before this step completes. Inspect mode stops here.
+     matches, or into one covered by `reaped_through`. Otherwise `Corrupt`. Above the certified position, a failed
+     check (including a reap header that still reads as spare) ends the valid prefix there: E moves down to that
+     frame. The walk keeps the values it raised per frame, and the final certified position, `reaped_through`,
+     `trimmed_through` and clock reading are those of the frames at or below the final E. A `Trimmed` frame above
+     such a cut counts for nothing. That loses no trim: every sync pass, a kick-only one included, syncs reap
+     segments before main segments, so a synced `Trimmed` frame has the body of every earlier `ReapRef` on disk and
+     no cut can lie in front of it; a `Trimmed` frame that was not synced has unlinked nothing (section 10).
+   - c. Missing main segments. With K the final `trimmed_through`: a main segment id may be missing only at or
+     below K. If the walk started above the segment step 3 named, every id from that segment to the one below the
+     walk start must be at or below K; otherwise a segment was lost and it is `Corrupt`. Segments at or below K
+     that still exist are trim leftovers (a crash between the marker and the unlink). They are unlinked lowest id
+     first, so they form one run that ends at K; a walk that started inside that run read intact data and is
+     valid. Above K: missing ids, damaged headers, spare headers between activated segments, and non-zero bytes
+     that are not frames are `Corrupt` at or below the certified position; above it they end the prefix. If no
+     remaining segment has a valid opening frame and segment 1 is missing, nothing proves a trim: `Corrupt`.
+   - d. The tail check. Conditions a to d of "Clean or crash" below use only what the walk has read. If they hold,
+     read the clean probe (condition e). If the probe is all zero, the state is clean and the tail check is done.
+     In every other case run the full scan: the remaining bytes of E's segment and of every later segment,
+     whatever its header says, at every 8-byte boundary, for a valid `Checkpoint` or `GenerationStart` (salted
+     CRC) naming a position above E. If one exists, records below its certified position were lost: `Corrupt`.
+     The scan never reads a sealed tail: E's segment is never a sealed one.
+   Nothing is changed before this step completes. Inspect mode stops here; it always runs the full scan.
 
 **Clean or crash.** The state is clean only if all of these hold. Otherwise it is a crash state. Calling a clean
 state a crash is always safe (it costs a crash open and a generation); the conditions exist so that a crash is never
 called clean.
 
 - a. The last frame the walk accepted is the close mark, and E is its end.
-- b. The mark certifies the last position of the walk.
+- b. The mark certifies the last position of the walk, and its certified end offset lies in E's segment (a rollover
+  is caused by a record, so this holds after every clean close; the open does not rely on that).
 - c. E's segment is the last activated one, and every main segment after it has a valid spare header with this
   journal's salt.
 - d. The `generations` table has no torn last entry, and its last generation is the walk's generation.
@@ -608,14 +635,21 @@ called clean.
 
 ### Clean open (R5, R6)
 
-- C6. Delete temporary files and trim leftovers. Keep the spares that are usable: consecutive ids after E's
-  segment, the size the options ask for, at most `spare_segments` (and one reap spare of the right size when a TTL
-  is set). Unlink the others. Fsync a directory if anything in it was removed.
-- C7. Rewrite in place the bytes from the certified end offset to E (the close mark; nothing else lies there after
-  a clean close) and write the open mark at E: a `Checkpoint` with seq 2, the close mark's state and a fresh clock
-  reading. One `fdatasync` of the segment covers both. Then fsync `main/` and `reap/`. If the open mark does not
-  fit the segment's data area, this open is a crash open instead.
-- C8. Reap segments: step 8 below, except that a kept spare stays.
+- C6. Delete temporary files. Keep the spares that are usable: consecutive ids after E's segment, the size the
+  options ask for, at most `spare_segments` (and one reap spare of the right size when a TTL is set). Unlink the
+  others. Fsync a directory if anything in it was removed. Trim leftovers stay until C8.
+- C7. One write in place, from the certified end offset to `min(E + OPEN_PAD, end of the segment)`, and one
+  `fdatasync` of the segment. The write holds three things. First, the bytes from the certified end offset to E
+  as the walk read them. The certified end offset is the end of the last record, so this range holds every
+  internal frame written since: `Checkpoint`, `Reaped` and `Trimmed` frames, and the close mark as the last. It
+  is small after a busy run and grows by one `Checkpoint` per `clock_checkpoint_interval` while a journal with
+  unreaped records sits idle. Second, the open mark at E: a `Checkpoint` with seq 2, the close mark's state and a
+  fresh clock reading. Third, zeros after the open mark up to `E + OPEN_PAD`. `OPEN_PAD` is 4 KiB; a compile-time
+  check holds it at or above the longest frame an open writes (case 1 below says why). Then fsync `main/` and
+  `reap/`. If the open mark does not fit the segment's data area, this open is a crash open instead.
+- C8. Leftovers, after C7's sync and never before it. Unlink the main segments at or below `trimmed_through` that
+  still exist, lowest id first, and fsync `main/` (the reason is in step 8). Then the reap segments: step 8 below,
+  except that a kept spare stays.
 - C9. Start the threads with the generation and the next seq of the run that closed. No table entry, no
   `GenerationStart`. `durable` is the last position. Journal time starts at `max(system clock, R)` (section 9).
   The preparer gets the kept spares as ready.
@@ -628,8 +662,8 @@ clean open does not read the tail to decide. It rests on an invariant and on the
 - **Tail invariant.** While a journal is open, every byte of the active main segment above the writer's frontier,
   and every byte of a ready spare after its header, is zero on stable storage. It is established by an `fdatasync`
   that returned success before the bytes could be used: the preparer's, for a spare and for a short segment; the
-  crash open's, when it zeroes a short tail. It is kept because the writer writes only at its frontier, forward,
-  and moves on only into a spare.
+  crash open's, when it zeroes a short tail; the clean open's, for the pad after its open mark. It is kept because
+  the writer writes only at its frontier, forward, and moves on only into a spare.
 - **The close mark is the last write of its run** (section 12). So at a clean close the frontier is E, and the
   bytes above E are zero on disk.
 - **The open mark is the first write of the next run, synced before anything else can be written.** From then on
@@ -638,10 +672,24 @@ clean open does not read the tail to decide. It rests on an invariant and on the
 
 The cases:
 
-1. A failed zeroing sync, then a power loss (the M1 case). Only a crash open zeroes. If its sync fails, `open`
-   returns the error and no run starts, so no close mark is ever written after it. The next open finds a crash
-   state again, in the cache or, after a power loss, on disk, and repairs it again. A close mark exists only in a
-   run whose open succeeded, which means its zeros were synced (or it needed none).
+1. A failed zeroing sync (the M1 case). Only a crash open zeroes a tail. If the sync of its zeros fails, `open`
+   returns the error and no run starts; the cache then shows zeros that are not on disk. The next open in the same
+   boot meets one of two states:
+   - The prefix does not end with a close mark. It is a crash state again, and the open zeroes and syncs again.
+   - The prefix ends with a close mark (review round 1, M1). With zeros in the cache, conditions a to e hold, and
+     the open is a clean one, on top of bytes that are not zero on disk. A lemma bounds them: *the bytes on disk
+     after a close mark that still ends the prefix are zero, except for the pieces of at most one frame that an
+     unfinished open wrote at E.* Proof: when the mark was written, the tail invariant held, so everything above E
+     was zero on disk. After a close only an open writes, and an open writes one frame at E before anything else
+     can write: an open mark (96 bytes), a `GenerationStart` (136 bytes), or the `GenerationStart` of a v1 build
+     (120 bytes). If that frame reached the disk whole, the mark no longer ends the prefix. If it is torn, its
+     pieces lie below `E + 136`. A later open that zeroes them and fails to sync leaves exactly those pieces. C7
+     covers them: its one write puts the open mark and then zeros up to `E + OPEN_PAD` over that range, and its
+     `fdatasync` must succeed before the open returns. So after C7 nothing stale is left above the frontier, and
+     the tail invariant holds on disk again. Without the pad, up to 40 bytes of a torn `GenerationStart` would stay
+     above a 96-byte open mark: never a whole frame, so no record could be lost, but the invariant would be false.
+   A close mark is written only by a run whose open succeeded, which means the bytes above its frontier were zero
+   on disk when it started.
 2. A close mark above stale bytes. Stale bytes above a mark need a run that wrote above the mark's offset. A run
    before the mark's own run cannot have left any: a crash open between them zeroed or sealed its tail, or that run
    closed cleanly below the mark. A run after it wrote and synced its open mark first, so the mark is no longer
@@ -672,9 +720,9 @@ section 23 lists the choice.
 
 6. Repair. Rewrite the whole `generations` table in place and `fdatasync` it (after a failed sync the table's
    pages may be clean in the cache but missing on disk; the table is small). Unlink every main segment after E's,
-   spares included, highest id first, and the trim leftovers; delete temporary files; fsync `main/` and `reap/`.
-   A spare's header says nothing about its body after a crash, so no spare survives a crash open. Then look at the
-   tail of E's segment, `T = size - E`:
+   spares included, highest id first; delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
+   until step 8. A spare's header says nothing about its body after a crash, so no spare survives a crash open.
+   Then look at the tail of E's segment, `T = size - E`:
    - `T <= SHORT_SEGMENT`: write zeros over every byte after E, whatever the page cache shows, and `fdatasync`
      (the M1 rule, unchanged).
    - `T > SHORT_SEGMENT`: leave the tail as it is. Step 9 seals the segment at E.
@@ -687,25 +735,31 @@ section 23 lists the choice.
    sync them. After a failed `fdatasync` (section 7), the pages may be clean in the cache but missing on disk, and
    only a rewrite makes them dirty again. Without this step the new generation would certify on top of data that
    is not on disk. The rewrite is bounded by the unsynced data at the crash.
-8. Reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker
-   and the unlink, or the unlink was not durable), and those whose header was never activated (no accepted
-   `ReapRef` can name one: step 5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a
-   stale body is a secret to delete), and those whose header does not parse and that no `ReapRef` in the valid
-   prefix names; fsync `reap/`. A header that does not parse is deleted when no walked `ReapRef` names its id and
-   either its id is at or above the `next_reap_id` of the checkpoint the walk starts from (the id was not
-   allocated when that checkpoint was written, so no `ReapRef` before the walk can name it), or a walk of the main
-   segments before the walk start, from the first segment above the trim floor with the rules of step 4, reads
-   every `ReapRef` there and none names it. Deleting it then loses nothing: no record that is left has its body
-   there (a `ReapRef` in a trimmed segment is gone with its segment). That walk reads the older history once, only
-   for such a header, so its cost is paid rarely. If it cannot reach the walk start (damage or a gap in that
-   history), nothing can be ruled out. Any other damaged header, and any header with another journal's salt, is
-   `Corrupt`. This covers every torn activation, a dedicated segment activated after a higher id (section 9)
-   included: a crash cuts an activation only while the `ReapRef`s to it are above the certified position, and the
-   checks of step 5 end the prefix before the first of them. Bit rot in the header of a reap segment that no
-   record in the valid prefix references reads the same way and is deleted too; it held no body anyone can read,
-   so nothing is lost (the inspector reports it). No reap segment is resumed: the writer activates a new one for
-   the next reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1,
-   highest id named by any walked ReapRef + 1)`, counted before any deletion, `.tmp` files included.
+8. Leftovers, after step 7 and never before it. First the trim leftovers: unlink the main segments at or below
+   `trimmed_through` that still exist, lowest id first, and fsync `main/`. The order matters (review round 1, B1). The
+   `Trimmed` frame that names them may have been accepted from the page cache alone: a kill came after the frame was
+   written and before its sync, so the trim itself had unlinked nothing. Step 7 is what puts that frame on disk. An
+   unlink before step 7, made durable by a directory fsync, followed by a power loss, would leave the files gone and
+   no marker: every later open `Corrupt`. v1 orders reap cleanup after the recovery sync for the same reason. Then the
+   reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker and
+   the unlink, or the unlink was not durable), and those whose header was never activated (no accepted `ReapRef` can
+   name one: step 5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a stale body is a
+   secret to delete), and those whose header does not parse and that no `ReapRef` in the valid prefix names; fsync
+   `reap/`. A header that does not parse is deleted when no walked `ReapRef` names its id and either its id is at or
+   above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when that checkpoint was
+   written, so no `ReapRef` before the walk can name it), or a walk of the main segments before the walk start, from
+   segment K + 1 (K is the final `trimmed_through`; the leftovers are gone by now and are never read) with the rules
+   of step 4, reads every `ReapRef` there and none names it. Deleting it then loses nothing: no record that is left
+   has its body there (a `ReapRef` in a trimmed segment is gone with its segment). That walk reads the older history
+   once, only for such a header, so its cost is paid rarely. If it cannot reach the walk start (damage or a gap in
+   that history), nothing can be ruled out. Any other damaged header, and any header with another journal's salt, is
+   `Corrupt`. This covers every torn activation, a dedicated segment activated after a higher id (section 9) included:
+   a crash cuts an activation only while the `ReapRef`s to it are above the certified position, and the checks of step
+   5 end the prefix before the first of them. Bit rot in the header of a reap segment that no record in the valid
+   prefix references reads the same way and is deleted too; it held no body anyone can read, so nothing is lost (the
+   inspector reports it). No reap segment is resumed: the writer activates a new one for the next reapable append. The
+   next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id named by any walked
+   ReapRef + 1)`, counted before any deletion, `.tmp` files included.
 9. Start the new generation: append the table entry and fsync it (section 5.5). Then place the
    `GenerationStart`, which certifies everything up to E, and `fdatasync` it:
    - a. The tail was zeroed and the frame fits the data area of E's segment: write it at E, flags 0. The writer
@@ -734,7 +788,8 @@ How the seal answers the earlier findings (R7):
   starts over.
 - **A crash after it** leaves a sealed segment and a short one. The next open's E lies in the short segment, whose
   tail is at most 1 MiB: step 6 zeroes it in place and case a continues there. A crash loop therefore adds one
-  table entry and at most 1 MiB of writes per attempt, and no new file.
+  table entry and at most 1 MiB of writes per attempt. It adds a new 1 MiB file only when the short segment has no
+  room left for the frame (case b).
 - **A torn frame at the end of a predecessor** (gate 3 re-review): a crash during a rollover can leave the last
   frame of segment `n` torn while `n + 1` holds records. The walk ends in `n`; `n + 1` is unlinked; `n` is sealed
   or, with a short tail, zeroed. As in v1, minus the large zero write.
@@ -747,10 +802,16 @@ How the seal answers the earlier findings (R7):
   (section 10). They are `Record` payloads that were never certified, and `ReapRef`s, which hold no body. v1
   overwrote them with zeros. Reapable bodies are not affected: they live in reap segments and are deleted on
   schedule. The inspector reports the size of a sealed tail.
-- **Risk.** This changes the rule that bit three reviews (zero tails). The recommendation is to build it as its own
-  review gate, after the clean open, with the seeded bugs of section 16 and the long crash runs. If that gate
-  finds a blocker, the fallback is case c for every crash open (zero the whole tail, as v1): the format does not
-  change, since a `GenerationStart` without `SEALS` is what v1 wrote.
+- **What sealing strands.** The sealed tail takes disk space until its segment is trimmed: up to one segment per
+  crash. The worst case is a crash inside a rollover, after the new segment got its activation and opening frame
+  and before its first record: E lies at the start of a full-size segment, and the crash open seals a segment that
+  is almost empty. Also, the preparer fills a full-size spare right after a sealing open. Sealing therefore moves
+  the large zero write off the open path; it does not remove it.
+- **Risk.** This changes the rule that bit three reviews (zero tails). It is the last review gate, on its own, with
+  the seeded bugs of section 16 and the long crash runs, and it is built only if the measured cost of a zeroing
+  crash open justifies it (section 23, question 3). Until then, and if that gate finds a blocker, every crash open
+  takes case c (zero the whole tail, as v1): the format does not change, since a `GenerationStart` without `SEALS`
+  is what v1 wrote. The flags field and the short first segment of R8 stay either way.
 
 Corruption in older history, below the segments recovery read, is found when a read reaches it: the read returns
 `Corrupt`, never a short or empty result (requirement 14). The inspector scans everything that is left.
@@ -759,9 +820,12 @@ Open on a full disk: steps 1 to 8 and a clean open need no new space. A crash op
 and one frame in E's segment, or it falls back as case c says. Without that room, open fails with `NoSpace`; the
 inspector still reads the journal.
 
-Failure points added (feature `fault-injection`): `open.clean.before_mark`, `open.clean.after_mark`,
-`open.clean.after_sync`, `open.short.after_rename`, `open.short.after_activate`, `open.seal.after_frame`,
-`open.seal.after_sync`. The v1 points at each recovery step stay.
+Failure points added (feature `fault-injection`). Open: `open.clean.before_mark`, `open.clean.after_mark`,
+`open.clean.after_sync`, `open.trim_leftovers.before_unlink`, `open.trim_leftovers.before_dir_sync`,
+`open.short.after_rename`, `open.short.after_activate`, `open.seal.after_frame`, `open.seal.after_sync`. Trim
+(section 10): `trim.before_frame`, `trim.after_frame` (written, not synced), `trim.after_sync`,
+`trim.after_catalog`, `trim.between_unlinks`, `trim.before_dir_sync`, `trim.after_dir_sync`. Close (section 12):
+`close.before_mark`, `close.after_mark`. The v1 points at each recovery step stay.
 
 ## 9. Reapable records
 
@@ -916,7 +980,8 @@ it gets with the one it stored.
 How `p = (g, s)` maps to a place to start. Surviving positions have distinct, dense seqs, so the read needs one
 target seq. The generations table gives each generation `i` its first seq `f(i)`; its surviving seqs run from
 `f(i)` to just below `f(next generation)`, or to the visible end for the current generation. First seqs never
-decrease from one generation to the next.
+decrease from one generation to the next. A position that was offered to an observer and is not written yet lies
+above the visible end; `AtOrAfter` treats it like any position there and waits for it.
 
 | Where `p` falls | Target | Same as |
 |---|---|---|
@@ -954,12 +1019,23 @@ What is dropped: whole main segments, always the oldest ones, never part of a se
 all of these hold:
 - every segment below `k` goes too (the kept history has no hole);
 - `k` is not the active segment, and `k` is below the segment that holds the end of the certified prefix, so
-  nothing that is not yet certified durable is ever dropped, and recovery's walk never needs a dropped segment;
+  nothing that is not yet certified durable is ever dropped. This does not keep the segment where recovery would
+  start its walk: the active segment's opening frame names the certified state from before its rollover, usually
+  in the segment before, and that segment may go. Section 8, steps 4 and 5c say where the walk starts then and how
+  the gap is checked (review round 1, B2). The other choice, never to drop the walk-start segment, would keep one
+  more segment than needed until the next rollover and would still need a rule for the step-back path;
 - for `trim_before(p)`: every position in `k` is below `p`. That is so when the first position of segment `k + 1`
   (its header's generation and first seq) is at or below `p`;
 - for `trim_older_than(age)`: every record in `k` is older than `age`. That is so when segment `k + 1` was
   activated more than `age` ago in journal time (its header's `activated-at`): every record in `k` was appended
   before that.
+Which `p` `trim_before` takes. It uses `p` by its order only, as `AtOrAfter` does, so a stored position still
+works after the journal lost or dropped it: a lost position, one in a generation that is not in the table, one
+below its generation's first seq, and one that is already trimmed (nothing to drop) are all accepted. One kind is
+refused with `UnknownPosition`, and nothing is trimmed: a position at or above the next seq to be issued in the
+current generation, or in a generation above the table. Such a position was never issued; it is far more likely a
+consumer bug than a wish, and a trim cannot be undone. To drop all that can be dropped, pass `visible()`.
+
 A call that can drop nothing returns a report with `segments_removed = 0`. The grain is one segment: a record is
 kept for at least the age asked for and for at most that plus the time its segment and the next took to fill.
 The active segment is never dropped, so a journal that writes little into large segments keeps its data for a long
@@ -968,21 +1044,35 @@ an open choice.
 
 Order of a trim through segment `K` (the pattern of the reaper's `Reaped` frame, section 9):
 1. Ask the writer for a `Trimmed { through: K }` frame through the priority slot (section 6.1) and wait until
-   that frame's offset is synced. The writer clamps `K` below its active segment and the certified segment. From
-   then on every `Checkpoint` and `GenerationStart` carries `trimmed_through = K`, so the fact survives when the
-   `Trimmed` frame itself is trimmed later, or lies before the segments recovery walks.
+   that frame's offset is synced. The writer clamps `K` below its active segment and the certified segment. The
+   pass that syncs the frame syncs every reap segment written since its last sync first, then the main segment;
+   that order now also binds a pass woken only by a kick (section 8, step 5b needs it). From then on every
+   `Checkpoint` and `GenerationStart` carries `trimmed_through = K`, so the fact survives when the `Trimmed` frame
+   itself is trimmed later, or lies before the segments recovery walks.
 2. Raise the trim floor in memory and publish a catalog without the segments: new reads treat them as gone.
 3. Unlink the files, lowest id first, fsync `main/`, evict their cached handles.
 If the writer has no room for the frame (a full segment that v1 filled, and no spare), the call returns `NoSpace`.
 On a full disk the reserved room (section 5.2) lets one trim through, so trimming can free space. A journal that is
-failed or closing returns `Failed` or `Closed`: a trim needs a durable marker first. Calls are serialized. Any I/O
-error in steps 1 to 3 fails the journal (section 7).
+failed or closing returns `Failed` or `Closed`: a trim needs a durable marker first. Any I/O error in steps 1 to 3
+fails the journal (section 7).
+
+Calls are serialized by a trim gate that a call holds from before step 1 to the end of step 3. `close` passes
+through the same gate before it releases `LOCK` (section 12). A trim that already has its marker synced finishes
+its unlinks and the directory fsync first, a bounded amount of work, so no unlink of this process can run after
+another process has taken the lock. A trim that has not written its marker when the journal starts closing gets
+`Closed` from the writer and unlinks nothing. A trim holds a `Journal` handle for the whole call, so the drop path
+of section 12 cannot start under it.
 
 Crash points:
-- Before the `Trimmed` frame is synced: a kill keeps the frame in the cache and recovery acts on it (it is in the
-  valid prefix); a power loss may drop it, and then nothing was trimmed. No file was unlinked yet either way.
+- Before the `Trimmed` frame is synced: no file was unlinked. After a kill the frame is in the cache and the next
+  open accepts it as part of the valid prefix. That open first makes the frame durable (step 7, or C7 in a clean
+  open) and only then unlinks (step 8, C8). A power loss at any point before that sync may drop the frame, and
+  then nothing was trimmed and every file is still there.
 - After the sync, before or during the unlinks, or before the directory fsync: some or all files are still there.
-  The next open reads `trimmed_through` (steps 3 to 5 of section 8) and unlinks what is left at or below it.
+  The next open reads `trimmed_through` (steps 3 to 5 of section 8) and unlinks what is left at or below it, again
+  after its own sync.
+- A `Trimmed` frame behind a cut: a power loss can keep an unsynced `Trimmed` frame and drop the body of a
+  `ReapRef` in front of it. Recovery ends the prefix at that `ReapRef` and the frame counts for nothing (step 5b).
 - Trimmed or lost? A main segment may be missing only at or below `trimmed_through`. A missing segment above it
   is `Corrupt`, as in v1. The marker is durable before the first unlink, so a missing file never comes before its
   marker.
@@ -995,6 +1085,9 @@ Readers and stored positions:
 - `Start::Beginning` starts at the first kept record.
 - `Start::At(p)` with `p` below `first_kept` returns `Error::Trimmed { first_kept }`. So does `Start::After(p)`,
   unless `p` is the position just below `first_kept`: then nothing between them is missing and the read goes on.
+  "Below" and "just below" compare seqs: surviving positions have dense seqs across generations, so a surviving
+  `p` is below the floor when its seq is below `first_kept`'s seq, and just below it when its seq is that seq
+  minus 1, also when a generation boundary lies between the two.
   A position that was never issued is still `UnknownPosition`, and a lost one `PositionLost`: the table check
   comes first and the table keeps every generation. v1 could not reach its "below the first segment" branch (a
   note left open at gate 4); with trimming that branch is the `Trimmed` case.
@@ -1011,8 +1104,9 @@ body any more, since reads reach a body only through its `ReapRef`. `reaped_thro
 A trim unlinks files; it does not overwrite them. Sealed tails and short segments go with their segments; a seal
 that names a trimmed segment has nothing left to act on and is ignored.
 
-Inspect: reports `trimmed_through`, `first_kept` and any trim leftovers (state `trimmed`, not a problem), and walks
-from the lowest segment above the floor.
+Inspect: walks from the lowest segment that exists, applies the gap rule of section 8, step 5c, and reports
+`trimmed_through`, `first_kept` and the segments at or below the final floor as trim leftovers (state `trimmed`,
+not a problem).
 
 ## 11. Position type (D2)
 
@@ -1052,13 +1146,18 @@ impl Position {
   - The optional `serde` feature writes the `Display` form to human-readable formats and the 17 bytes to binary
     ones.
 - A position, wherever it came from, is checked when it is used. Reads (`At`, `After`) and `wait_durable` classify
-  it against the generations table and the visible end, in memory:
+  it against the generations table and the next seq to be issued, in memory. The next seq to be issued is one past
+  the visible end or one past the highest position offered to an observer, whichever is higher, as in v1: a
+  position counts as issued from the moment the observer is called with it, so a barrier or a read that the
+  observer starts on its own position is never answered `UnknownPosition`. With R9 that position stays issued when
+  the observer panics.
   - the generation is not in the table, or the seq is below that generation's first seq, or it is in the current
     generation at or above the next seq to be issued: `UnknownPosition`. A barrier on a made-up future position
     returns at once; it never waits for a record that may take that seq later;
   - it is in an earlier generation at or above the next generation's first seq: `PositionLost { position,
     generation_ended_at }`;
-  - it survived but lies below the trim floor: `Trimmed { first_kept }` for reads; a barrier returns `Ok`;
+  - it survived but its seq is below the seq of `first_kept`: `Trimmed { first_kept }` for reads (section 10 has
+    the one exception for `After`); a barrier returns `Ok`;
   - otherwise it names a position that was really issued (survivors are dense), so a made-up value in that range
     is the same as a stored one. It may be a gap (expired, reaped, withdrawn): reads skip it, a barrier waits for
     its frame.
@@ -1073,11 +1172,24 @@ impl Position {
 3. The sync thread runs a final sync; that sync's `Checkpoint` is written by the writer and synced by the sync
    thread (the writer never fsyncs), so everything is certified on disk (unless there is no room, section 5.4). It
    is written even with nothing new to certify, and carries the close mark (5.2, 9). The first error, if any, is
-   `close`'s result. The close mark is the last write of the run to any main segment: the reaper and any trim have
-   stopped or been refused before the final pass (they see `Closing`), and the writer exits after it. The clean
-   open of section 8 depends on this, and a test holds it. A journal that failed writes no close mark.
+   `close`'s result. A journal that failed writes no close mark.
 4. Threads stop and are joined; followers' `next_batch` returns end-of-journal; nothing waits for readers.
-5. Release `LOCK`.
+5. Pass the trim gate (section 10), so that no trim of this process is still unlinking. Then release `LOCK`.
+
+The close mark must be the last write of its run to any main segment; the clean open of section 8 depends on it.
+v1 does not guarantee that, and revision 5 adds the mechanism (review round 1, M2). In v1 the reaper looks at the
+lifecycle only at the top of its loop, the writer serves a waiting `Reaped` request after the `Checkpoint` in the
+same call, and it waits for the request slots to be empty before it exits. A `Reaped` frame can therefore land
+after the mark. The new rule lives in the writer, the only thread that writes main segments:
+- In the call that writes the close mark, the writer serves the waiting internal requests (`Reaped`, `Trimmed`)
+  first and writes the mark last.
+- When it has written the mark it sets a flag. From then on it answers every internal request with `Closed` and
+  writes nothing; the reaper and a trim take that answer as "stop" and unlink nothing. The slots are answered, not
+  left waiting, so the writer's exit never hangs on them.
+- A failure point `close.before_mark` holds the writer between the final sync and the mark, and `close.after_mark`
+  holds it after the mark. The race test starts a reaper pass and a trim at each.
+If the rule is ever broken, the error is in the safe direction: a frame after the mark makes the next open a crash
+open with a new generation, and nothing is lost.
 
 Dropping the last `Journal` handle without `close` does not block: it sets `Closing`, and the writer drains the queue,
 syncs and exits on its own. Followers hold a weak reference, so they never keep the journal alive. A caller still
@@ -1109,7 +1221,9 @@ impl Journal {
     pub fn info(&self) -> Info;
     pub async fn close(self) -> Result<()>;
 }
+#[non_exhaustive]                                                                  // new in 0.2
 pub enum Start { Beginning, At(Position), After(Position), AtOrAfter(Position) }   // R1
+#[non_exhaustive]
 pub enum Prefill { Background, OnOpen, Explicit }                                  // R8
 pub fn inspect(dir: impl AsRef<Path>) -> Result<InspectReport>;               // read-only, never repairs
 ```
@@ -1122,11 +1236,11 @@ any executor; the crate starts no runtime. Blocking methods document that tokio 
 
 | Field | Meaning |
 |---|---|
-| `generation` | The current generation. |
+| `generation` | The current generation. v1: "the generation this open started"; after a clean open it is now the generation of an earlier open. |
 | `opened_clean` | Whether this open was a clean open (section 8). |
 | `fs_type`, `fs_class` | The filesystem type name, and its class: `Qualified` (ext4, XFS, overlay), `CopyOnWrite` (btrfs, ZFS, bcachefs), `Network` (the list of section 8), `MemoryOnly` (tmpfs, ramfs), `Unknown`. |
 | `appends`, `skipped_checkpoints` | As in v1. |
-| `syncs`, `sync_time_total`, `sync_time_max` | Sync passes that synced a file, and their duration: from the capture of step 1 (section 6.4) to the end of the last `fdatasync` of the pass (D8). |
+| `syncs`, `sync_time_total`, `sync_time_max` | Sync passes that synced a file (v1 counted every completed pass under this name), and their duration: from the capture of step 1 (section 6.4) to the end of the last `fdatasync` of the pass (D8). |
 | `certifies`, `exposure_total`, `exposure_max` | Certifying passes, and for each the time from the first write that the previous pass did not capture to the publish of `durable`: how long the oldest record of the pass was visible but not durable (R16). |
 | `main_spares_ready`, `reap_spare_ready` | Spares ready now (R8). |
 | `spare_waits`, `spare_wait_time` | Times the writer waited for a spare, and for how long in total. |
@@ -1137,6 +1251,24 @@ Errors: `Locked`, `Closed`, `Failed(cause)` (sticky), `NoSpace`, `TooLarge`, `No
 `Trimmed { first_kept }` (R10), `UnsupportedFilesystem { path, fs_type }` (R12), `Corrupt { .. }`,
 `UnsupportedFormat { .. }`, `InvalidOptions`, `InvalidPosition`, `Io`. Helpers (R14): `Error::is_closed()`,
 `is_failed()` and `is_no_space()`, each a one-line match, for callers that only branch on the kind.
+
+Breaking in 0.2. The crate version goes from 0.1 to 0.2 with this revision; a consumer has to look at each of
+these. `Error`, `Info` and `Options` were already `#[non_exhaustive]` in v1, so new variants and fields there break
+nothing. `TrimReport` and `Prefill` are `#[non_exhaustive]` from the start.
+- `Start` gains `AtOrAfter`. v1's `Start` is not `#[non_exhaustive]`, so an exhaustive `match` on it stops
+  compiling. It becomes `#[non_exhaustive]` now, so that this is the last time.
+- `Error::ObserverPanicked` changes from a unit variant to `ObserverPanicked { position }`: code that builds or
+  matches the unit form stops compiling.
+- An observer panic now consumes its position (R9). v1 gave the same seq to the next record.
+- `Info::generation` and `Info::syncs` keep their names and change meaning (table above).
+- The generation no longer changes at every open (R6). A consumer that read a generation change as "the process
+  restarted" must read it as "there was an unclean stop".
+- A read or barrier on a position below the first segment that is left returns `Trimmed` (R10), where v1 had an
+  `UnknownPosition` branch it could not reach.
+- `open` refuses network filesystems unless `Options::allow_network_fs` is set (R12). An open that worked on such
+  a mount with v1 now fails.
+- On disk: a journal that this revision has opened cannot be opened by a v1 build (R17). A new journal starts in a
+  1 MiB segment (R8), and each segment keeps 192 bytes in reserve where v1 kept 136.
 
 Options with defaults: `sync_interval` 100 ms, `sync_trigger_bytes` 10 MiB, `segment_size` 32 MiB,
 `reap_segment_size` 1 MiB, `max_record` 16 MiB, `queue_bytes` 32 MiB, `max_batch_bytes` 1 MiB, `reap_ttl` none,
@@ -1160,8 +1292,14 @@ CRC-32C implementation; `serde` optional. File locking, positional I/O and `fdat
 The tokio minimum (R4). v1 asked for `1.54`, the release it was built with; nothing it calls is that new (inferred).
 A consumer then has to move its whole build to that tokio, and a consumer that builds with `-D warnings` gets every
 deprecation the newer tokio adds as an error in its own code. The rule: the requirement in `Cargo.toml` is the
-lowest 1.x release with which the crate builds without warnings on the pinned toolchain, passes the whole test
-suite (default features, no default features, fault injection) and has no open RustSec advisory. The crate uses
+lowest 1.x release with which the crate builds without warnings on the pinned toolchain and passes the whole test
+suite (default features, no default features, fault injection). Advisories: an open RustSec advisory raises the
+floor only if it affects an API this crate calls; then the floor is the lowest patched release. An advisory in a
+part of tokio the crate does not use does not raise it. The two rules can pull apart: tokio has an advisory in its
+broadcast channel whose fixes start well above 1.27 (suspected from memory, to be checked against the advisory
+database when the floor is set), and the crate uses no broadcast channel. "Builds and passes" wins there, because
+the requirement is a lower bound, not a pin: the consumer's lock file picks the version, and the consumer's own
+audit runs on that lock file. The README says so, and section 23 lists the choice. The crate uses
 `sync::{Semaphore, watch, oneshot}` and, under `tokio-rt`, `task::spawn_blocking`; the newest of these calls is
 `watch::Receiver::wait_for`, so the floor is expected near 1.27 (inferred from the tokio changelog; the job below
 decides). How it is found and kept: a script walks the 1.x minors downward with `cargo update -p tokio --precise
@@ -1280,6 +1418,9 @@ files.
 - `at_or_after_equals_filtered_full_read`: seeded histories with crashes, reaps, withdrawals and trims; for many
   `p`, valid and made up, the result equals a read from `Beginning` filtered by `position >= p`.
 - Seeded bugs: map by seq alone; clamp a position beyond the end to the end; return `PositionLost` for a lost `p`.
+- Gates: the rows that need a `Withdrawn` frame or a trim (`at_or_after_in_gap_skips_forward` for a withdrawn
+  position, `at_or_after_in_trimmed_range_starts_at_first_kept`, and the withdrawals and trims of
+  `at_or_after_equals_filtered_full_read`) are written with R9 and R10, in their gates (section 17).
 
 **R2, positions.**
 - `from_parts_round_trips`, `encode_layout_is_pinned` and `text_form_is_pinned` (golden bytes and strings, so a
@@ -1287,7 +1428,10 @@ files.
 - `made_up_position_is_classified`: unknown generation, seq below a generation's first, a lost range, a trimmed
   range and a surviving range each give the result section 11 states.
 - `barrier_on_future_position_returns_unknown_at_once`: with the writer held, so nothing can make it true later.
-- Seeded bug: classify by the table only, without the visible end (the barrier then waits).
+- `position_offered_to_an_observer_counts_as_issued`: inside the observer, a barrier and a read on its own
+  position are not `UnknownPosition`; after the observer panics the position classifies as issued (R9).
+- Seeded bugs: classify by the table only, without the next seq to be issued (the barrier then waits); use the
+  visible end without the offered position.
 
 **R3, `visible`.**
 - `visible_tracks_appends`, `visible_is_none_when_empty`, `visible_after_reopen_is_last_surviving`.
@@ -1297,11 +1441,20 @@ files.
 - Seeded bug: check the lifecycle before the last look at the watch (a position published at close is missed).
 
 **R5 and R6, clean open and generations.**
-- `clean_reopen_writes_two_frames_and_no_zeros`: the storage model counts the bytes and calls of the open: one
-  rewrite of the mark, one open mark, one `fdatasync` on a main segment, no create, no unlink.
+- `clean_reopen_writes_one_small_range`: the storage model counts the bytes and calls of the open: one write
+  from the certified end offset to `E + OPEN_PAD`, one `fdatasync` on a main segment, the two directory fsyncs,
+  no create, no unlink. After a close right after a record the write is the close mark, the open mark and the
+  pad: 96 bytes below E and 4 KiB from E.
+- `clean_reopen_rewrites_every_internal_frame_after_the_last_record`: a `Reaped`, a `Trimmed` and idle
+  `Checkpoint` frames lie between the last record and the close mark; the final sync fails; the reopen in the
+  same boot writes the whole range and a power loss then keeps all of it.
 - `clean_reopen_keeps_generation_seq_and_spare`; `clean_restart_loop_adds_no_table_entry`.
 - `nothing_is_written_after_the_close_mark`: after `close`, the mark is the last non-zero byte of the segment, in
-  the cache and on the disk model, also when a reaper pass and a trim race the close.
+  the cache and on the disk model. The race is made with hold points, not timing: with the writer held at
+  `close.before_mark`, and again at `close.after_mark`, a reaper pass and a trim are started. Before the mark
+  their frames land in front of it; after it both get `Closed` and unlink nothing; the writer exits.
+- `close_waits_for_a_trim_in_progress`: a trim is held at `trim.between_unlinks`; `close` stays pending and `LOCK`
+  stays held; after release the trim finishes, then `close` returns and a second open gets the lock.
 - `tail_is_zero_on_disk_whenever_open_returns`: after every successful open in the crash drivers, the disk model
   (not the cache) is zero above the frontier and in every spare. This is the tail invariant, checked directly.
 - `open_mark_is_synced_before_any_append`: a failure point after the open returns proves the mark is in the disk
@@ -1313,8 +1466,13 @@ files.
   the next open is clean or a crash open, never wrong, and the witness holds.
 - `failed_close_mark_sync_then_clean_open_rewrites_it`: the mark's sync fails; the reopen in the same boot syncs
   it; a power loss then keeps it.
-- `failed_zero_sync_never_leads_to_a_clean_state`: the M1 sequence (torn tail, zeroing sync fails, reopen, close,
-  reopen, power loss) ends with a journal that opens and holds every barrier record.
+- `failed_zero_sync_never_leads_to_a_clean_state`: the M1 sequence (torn tail after ordinary frames, zeroing sync
+  fails, reopen, close, reopen, power loss) ends with a journal that opens and holds every barrier record.
+- `failed_zero_sync_after_a_close_mark_leaves_no_stale_byte`: clean close; an open leaves one torn frame after
+  the mark on disk (three variants: a torn open mark, a torn `GenerationStart`, a torn v1 `GenerationStart` from
+  a fixture); the crash open's zeroing sync fails; the reopen in the same boot is a clean open; then the disk
+  model is zero above the frontier (`tail_is_zero_on_disk_whenever_open_returns`), and a power loss followed by
+  another open loses nothing. The torn variants keep the second sector of the frame and drop the first, too.
 - `nonzero_probe_makes_it_a_crash_state`, `activated_later_segment_makes_it_a_crash_state`,
   `torn_table_entry_makes_it_a_crash_state`, `open_mark_without_room_makes_it_a_crash_open`.
 - `generation_changes_exactly_at_unclean_stops`: a seeded sequence of clean closes, kills, drops without close,
@@ -1324,8 +1482,10 @@ files.
   clean close and reopen steps between crashes; the witness rule "no `Position` names two records" now also spans
   clean restarts within one generation.
 - Seeded bugs: skip the open mark; write it without syncing; treat any `Checkpoint` as the close mark; skip the
-  probe; keep a spare at a crash open; continue the generation at a crash open; write a frame after the close mark;
-  skip the mark rewrite; skip the directory fsyncs of C7.
+  probe; keep a spare at a crash open; continue the generation at a crash open; write a frame after the close mark
+  (serve a `Reaped` request after the mark, as v1 does); skip the mark rewrite; rewrite only the mark and not the
+  internal frames before it; skip the pad after the open mark; release `LOCK` before the trim gate; skip the
+  directory fsyncs of C7.
 
 **R7, sealing.**
 - `crash_open_with_long_tail_writes_at_most_one_short_segment`: byte count from the storage model.
@@ -1355,8 +1515,10 @@ files.
 - `prepare_is_idempotent`, `prepare_reports_nospace`, `prepare_on_closed_or_failed_journal_errors`.
 - `info_reports_spares_and_wait_time`: the wait time equals the test clock advance while the fill was held.
 - `new_journal_starts_in_a_short_segment`, `new_journal_disk_use_matches_the_stated_formula`.
-- Seeded bugs: `Explicit` never fills on demand (an append hangs; the test's bounded wait catches it); `OnOpen`
-  returns before the rename; `prepare` returns before the directory fsync.
+- Seeded bugs: `Explicit` never fills on demand; `OnOpen` returns before the rename; `prepare` returns before the
+  directory fsync. The first is caught without a timer: the test holds the writer at the point where it needs a
+  spare (`writer.before_spare_wait`) and asserts that the preparer has a fill request pending. With the bug the
+  assertion fails at once; nothing waits for a hang.
 
 **R9, `Withdrawn`.**
 - `observer_panic_burns_the_position`: the next append gets the next seq; the error carries the burned position.
@@ -1377,6 +1539,25 @@ files.
 - `trimmed_frame_is_synced_before_the_first_unlink` (failure point between them, then a power loss: files that
   were unlinked had a durable marker).
 - `crash_between_marker_and_unlink_is_finished_at_open`; `power_loss_before_marker_sync_trims_nothing`.
+- `kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call` (review round 1, B1): a trim is killed at
+  `trim.after_frame`; the next open, once as a crash open and once as a clean open (the kill comes after a close
+  whose final sync failed), is cut by a power loss at each of its storage calls; every later open succeeds, and
+  each segment is either still there or covered by a `Trimmed` frame on the disk model. Never `Corrupt`.
+- `reopen_after_trim_through_segment_below_active` (B2): segments 1 to 5, active 5, certified in 5; trim through
+  4; then a clean close and reopen, a kill and reopen, and a power loss and reopen. All open, with `first_kept`
+  in segment 5. The same with the step-back path: a rollover torn at the opening frame of segment 6 after a trim
+  through 4.
+- `walk_start_gap_must_be_covered_by_the_floor`: the walk-start segment is removed by hand without a marker, and
+  with a marker that names a lower segment: `Corrupt` both times. `walk_may_start_in_a_trim_leftover`: the trim is
+  cut after its first unlink; the open walks from the leftover and then removes it.
+- `trimmed_frame_behind_a_reapref_cut_counts_for_nothing`: a power loss keeps an unsynced `Trimmed` frame and
+  drops the reap body of a `ReapRef` in front of it; the open keeps every segment and reports the old floor.
+- `kick_only_pass_syncs_reap_segments_first`: the order of `fdatasync` calls on the storage model.
+- `trim_cut_at_every_failure_point`: each `trim.*` point, as a kill and as a power loss, then two opens.
+- `trim_before_takes_a_lost_position_by_order`, `trim_before_an_already_trimmed_position_drops_nothing`,
+  `trim_before_a_future_position_is_unknown_and_trims_nothing`.
+- `after_last_position_of_a_generation_just_below_the_floor_continues`: the floor is the first position of the
+  next generation; `After(p)` with `p` one seq below it reads on, and with `p` two below it is `Trimmed`.
 - `missing_segment_above_the_floor_is_corrupt`; `missing_segment_below_the_floor_is_fine`;
   `no_valid_opening_frame_and_no_segment_one_is_corrupt`.
 - `trim_floor_survives_rollovers_and_reopens`: the `Trimmed` frame itself is trimmed later; the floor comes from
@@ -1391,9 +1572,12 @@ files.
 - `concurrent_trims_are_serialized`; `inspect_reports_the_floor_and_leftovers`.
 - The crash drivers gain trims; the witness allows a barrier record to be absent only below a floor that a
   completed or cut trim call could have set.
-- Seeded bugs: unlink before the marker is synced; leave `trimmed_through` out of `Checkpoint`; trim the
-  certified segment; accept a missing segment above the floor; report one below it as `Corrupt`; cache a handle
-  below the floor.
+- Seeded bugs: unlink before the marker is synced; unlink trim leftovers in step 6 or in C6, before the open's
+  own sync; fail when the walk-start segment is missing; accept a walk-start gap that the floor does not cover;
+  count a `Trimmed` frame above a cut; sync the main segment before the reap segments in a kick-only pass; accept
+  a future position in `trim_before`; compare the floor by `Position` order instead of seq; leave
+  `trimmed_through` out of `Checkpoint`; trim the certified segment; accept a missing segment above the floor;
+  report one below it as `Corrupt`; cache a handle below the floor.
 
 **R12, R13, R14, R16.**
 - `network_filesystem_is_refused_before_anything_is_created` (the directory does not exist afterwards);
@@ -1412,21 +1596,35 @@ files.
 **Format revision 2.** `v1_fixture_opens_and_reads` (a journal written by the v1 tag, kept as a test fixture:
 clean, crashed, with reap segments); `revision_2_sizes_are_pinned`; `unknown_flag_is_unsupported_format`;
 `v1_decoder_table_rejects_revision_2` (the v1 kind and size table, kept in the test, rejects every new frame).
+`v1_full_segment_after_upgrade_defers_internal_frames`: a fixture whose active segment v1 filled to its limit;
+with a spare the `Reaped` and `Trimmed` frames land in the next segment; without one the `Checkpoint` is counted
+as skipped, the reaper retries, the trim is `NoSpace`, and a close leaves no mark, so the next open is a crash
+open. Seeded bug: write the frame across the end of the data area.
 
 ### 16.2 Revision 5: qualification and CI
 
+- **Power-loss replay of the new paths (owner decision 7: the guest runs only what needs a real filesystem to
+  fail).** Revision 5 changes what an open writes and adds a path that unlinks history, and both must hold on a
+  real filesystem's write order. Two more `dm-log-writes` workloads, on ext4 and on XFS, each replayed to every
+  flush point, then opened and checked against the witness, as the v1 replay does:
+  - appends with barriers, a trim, clean close, clean open, more appends with barriers, kill. This covers the close
+    mark, the open mark and its pad, the kept spare, and the marker-before-unlink order of a trim;
+  - appends, kill, a crash open, more appends with barriers, kill. With R7 built, the first kill leaves a long
+    tail so the open seals; without R7 the same workload covers the zeroing crash open.
+  Nothing else is added to the guest for ext4, XFS and overlayfs: the simulated disk covers the rest.
 - **btrfs (R11).** In the QEMU guest, which boots the host's kernel: the build script checks that
   `/lib/modules/$(uname -r)/kernel/fs/btrfs` exists (it does on the current build host) and adds the module, its
   dependencies and `mkfs.btrfs` to the initramfs; if the module is missing, the results say so plainly and the cell
-  is skipped. Two cells: btrfs as made by `mkfs.btrfs` (copy-on-write on), and the same with `chattr +C` on the
-  empty journal directory. In each: the real-storage tests, `crash_process` plain and reapable, the
-  `dm-log-writes` replay to every flush point, the whole-VM kills, and the latency probe of `xfs-loop.sh` (append
-  p99 with a pre-filled segment against a growing file, to see whether the pre-fill helps). One more probe on a
-  small, nearly full btrfs with copy-on-write on: an overwrite of pre-filled zeros that returns `ENOSPC` must fail
-  the journal and reopen cleanly. A snapshot taken mid-run in the `+C` cell shows the one-time copy after it.
-- **Overlayfs write speed (R12).** The benchmark binary runs in the guest on overlayfs (upper layer on ext4) and on
-  the ext4 below it, quiet, and under the fsync load if the load script runs in the guest. The table is labeled
-  "guest numbers": they compare overlayfs with ext4 in the same guest, not with the host tables.
+  is skipped. Qualification is two things only (cut down in review round 1, M3). First, the v1 `dm-log-writes`
+  replay and the first workload above, on btrfs as `mkfs.btrfs` makes it (copy-on-write on) and with `chattr +C`
+  on the empty journal directory. Second, one probe on a small, nearly full btrfs with copy-on-write on: an
+  overwrite of pre-filled zeros that returns `ENOSPC` must fail the journal, and the journal must reopen. The
+  real-storage tests, `crash_process`, the whole-VM kills and the snapshot probe are not run on btrfs.
+- **Guest speed numbers (R11, R12): a benchmark, not qualification.** The benchmark binary runs in the guest on
+  overlayfs (upper layer on ext4) and on the ext4 below it, quiet, and under the fsync load if the load script
+  runs in the guest. One more pair on btrfs, with and without `+C`: append p99 into a pre-filled segment against
+  a growing file, which is the number behind the advice of section 20.3. The tables are labeled "guest numbers":
+  they compare filesystems in the same guest, not with the host tables. No pass or fail hangs on them.
 - **Network filesystems.** Not qualified, and no guest cell: open refuses them.
 - **CI.** One new job, `minimal tokio`, on the pinned stable toolchain (section 13). The guest cells stay out of
   CI, as in v1.
@@ -1443,14 +1641,21 @@ qualification and benchmark. v1 tracked production and test line counts against 
 (1,800-2,600 production, 2,800-4,200 test) and came out about three times larger
 (`docs/results/phase1-durable-log.md`).
 
-Revision 5, suggested review gates (an implementation plan comes after this revision is reviewed). Units inside a
-gate can be built in parallel:
+Revision 5, suggested review gates (an implementation plan comes after this revision is reviewed; regrouped in
+review round 1). Units inside a gate can be built in parallel:
 
-1. **API and options, no format change:** R1, R2, R3, R12 (the refusal), R13, R14, R16, R4 (the CI job).
-2. **Format revision 2 and the clean open:** R17, R9, R5 with R6, R8 (short segments, prefill modes).
-3. **Retention:** R10.
-4. **Sealing:** R7, alone, with the long crash runs. It can be dropped without touching gates 1 to 3.
-5. **Qualification, benchmark, documentation, results:** R11, the overlayfs numbers of R12, R15, section 21.
+1. **API and options, no format change:** R2, R3, R12 (the refusal), R13, R14, R16, R4 (the CI job), the
+   `#[non_exhaustive]` changes, and R1 with the tests that need no new frame.
+2. **Format revision 2 and the clean open:** R17, R9, R5 with R6, R8 (short segments, prefill modes), the close
+   mark rule of section 12. The R1 test on a withdrawn position comes here, with R9.
+3. **Retention, reviewed as a recovery change:** R10. Its review covers what a recovery gate covers: the walk
+   start and the gap rule, the order of unlinks against the open's sync, steps 5b, 5c and 8, the trim gate at
+   close, and the crash drivers with trims. The R1 tests on trimmed ranges come here.
+4. **Qualification, benchmark, documentation, results** for gates 1 to 3: the replay workloads, R11, the guest
+   speed numbers, R15, section 21. The open-time cells of section 21 measure what a zeroing crash open costs.
+5. **Sealing, last and droppable:** R7, alone, with the long crash runs and its own replay workload. It is built
+   only if the owner asks for it after gate 4's numbers (section 23, question 3). Leaving it out touches nothing
+   in gates 1 to 4: a crash open then zeroes the whole tail, as v1 does.
 
 ## 18. Prior art
 
@@ -1661,6 +1866,35 @@ changes" at the top. Findings of earlier reviews that this revision leans on or 
 | Phase 1 open decision 4: every open writes up to one segment of zeros. | Removed (8); D9. |
 | Phase 1 open decision 9: sync timing in `Info`. | Added (13); D8. |
 
+**Revision 5, review round 1 (2026-12-08).** An independent review of the revision as first written: two blockers,
+four major findings, minor findings and nits. All are fixed in the text; nothing was declined. The first two would
+have made a journal unopenable; both were in retention (R10), which is why section 17 now reviews R10 as a recovery
+change.
+
+| Finding | Fix |
+|---|---|
+| B1. A crash open unlinked trim leftovers in step 6, before step 7 had made the `Trimmed` frame durable. Kill after the frame, reopen, power loss before step 7: the segments are gone and no marker is left; every later open is `Corrupt`. | Trim leftovers are unlinked in step 8, after the recovery sync, and in C8, after C7's sync (8, 10). Test `kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call`; seeded bug "unlink in step 6 or C6". |
+| B2. Recovery's walk starts in the segment named by the active segment's opening frame, usually the one before, and a trim could drop it: `Corrupt` at the next open, also on the step-back path. | The walk starts at the lowest segment that exists at or above that one; step 5c accepts the gap only when the final `trimmed_through` covers it. The same rule for the inspector and for the step 8 pre-walk (8, 10, 14). Test `reopen_after_trim_through_segment_below_active`. |
+| M1. Clean-open case 1 had a hole: a torn frame after a close mark, a crash open whose zeroing sync fails, then a clean open in the same boot left up to 40 stale bytes above the open mark. No loss, but the tail invariant was false. | C7 writes zeros up to `E + OPEN_PAD` (4 KiB) in the same write and sync. Case 1 states the lemma "at most one unfinished frame after a close mark" with its proof (8). Test `failed_zero_sync_after_a_close_mark_leaves_no_stale_byte`. |
+| M2. "The close mark is the last write" was stated as v1 behavior. It is not: a `Reaped` frame can follow the mark. | Section 12 states the new writer rule (internal requests before the mark, `Closed` after it) and the hold points `close.before_mark` and `close.after_mark`. |
+| M3. Qualification missed the power-loss replay of the new paths and spent the guest on btrfs probes. | 16.2: two replay workloads on ext4 and XFS (trim, close, clean open, crash; crash open). btrfs is cut to the replay and the `ENOSPC` probe. The overlayfs and btrfs speed numbers stay as a benchmark. |
+| M4. Breaking changes were not listed. | Section 13, "Breaking in 0.2". `Start` becomes `#[non_exhaustive]`. |
+| Minor: a segment v1 filled has 136 reserved bytes, too few for a revision 2 `Checkpoint` and a `Reaped`. | 5.2: the frame that does not fit goes to the next segment, or is deferred in the safe direction. Test `v1_full_segment_after_upgrade_defers_internal_frames`. |
+| Minor: C7 said only the close mark lies between the certified end offset and E. | C7 names what lies there (every internal frame since the last record) and what it costs; the test is renamed and counts one range (8, 16.1). |
+| Minor: classification said "visible end"; v1 counts positions offered to observers as issued. | Section 11 says "next seq to be issued" and defines it; test `position_offered_to_an_observer_counts_as_issued`. |
+| Minor: exposure was undercounted, because any capture cleared the note. | 6.4: only a certifying capture takes the note. |
+| Minor: a trim on another clone could still unlink after `close` released `LOCK`. | A trim gate that `close` passes before it releases the lock (10, 12). |
+| Minor: `trim_before` with a lost or unknown position; "just below `first_kept`" across generations; a `Trimmed` frame behind a `ReapRef` cut. | Section 10 and step 5b define each; a future position is refused (section 23, question 5). |
+| Minor: no trim failure points. | Named in section 8, with close and leftover points. |
+| Minor: step 5 needed the clean decision that came after it. | Step 5 is ordered a to d; the tail check comes last and picks the probe or the full scan. |
+| Minor: "no open RustSec advisory" can conflict with a floor near 1.27. | 13: "builds and passes" wins unless the advisory affects an API the crate calls (section 23, question 14). |
+| Minor: the gate order put R1's tests before R9 and R10. | Section 17 is regrouped. |
+| Nit: "no new file" in a crash loop. | Corrected: a new short segment when the frame does not fit (8). |
+| Nit: a rollover torn at activation makes sealing strand an empty segment. | Stated under "What sealing strands" (8) and in question 3. |
+| Nit: the R8 seeded-bug test waited on a timer. | It asserts on the preparer's pending request at a hold point (16.1). |
+| Question 3: the reviewer prefers to decide on sealing after measuring. | R7 is the last, droppable gate; question 3 gives both views. |
+| Estimate: the reviewer expects about 2,200 production lines. | Section 22 is redone: about 2,100. |
+
 ## 20. Documentation to add (R15, R14)
 
 The README (which is also the rustdoc front page) and the `Options` docs get the two sections below when revision 5
@@ -1683,8 +1917,8 @@ cannot tell why from the public docs. The text here is the content, not the fina
 | Disk, new journal | 1 MiB + `spare_segments x segment_size` (+ `reap_segment_size` with a TTL): 33-34 MiB at the defaults | The short segment at the first open; the spares in the background after it (or in `open` with `Prefill::OnOpen`, or in `prepare()` with `Explicit`) |
 | Disk, steady state | `(1 + spare_segments) x segment_size` beyond the records kept, plus reap segments in use | From the first rollover on |
 | Write volume | Every byte is written twice: zeros, then data | The zeros in the background (or where the consumer chose); the data at append |
-| Open time, clean | Two small frames and one sync | Every open after a clean `close` |
-| Open time, after a crash | The data that was unsynced at the crash, and at most 1 MiB of zeros | Only the first open after an unclean stop |
+| Open time, clean | One write of a few KiB and one sync | Every open after a clean `close` |
+| Open time, after a crash | The data that was unsynced at the crash, and zeros: at most 1 MiB if sealing (R7) is built, up to one segment if not | Only the first open after an unclean stop |
 | Rollover | Nothing on the append path when a spare is ready; a wait of one fill when it is not | When a segment is full; `Info::spare_waits` counts the waits |
 
 - On a copy-on-write filesystem the pre-fill does not help (section 20.3).
@@ -1715,7 +1949,7 @@ Worked examples (sizes from the formulas above; times are inferred until section
 | `spare_segments`, `prefill` | 1, `Background` | 2, `Background`; or `OnOpen` to pay the fill before taking traffic |
 | Disk, new journal | 5 MiB (6 with a TTL) | 65 MiB (66 with a TTL) |
 | Disk beyond history, steady | 8 MiB | 96 MiB |
-| Clean open | two small frames, one sync | the same |
+| Clean open | a few KiB, one sync | the same |
 | Rollover | every 4 MiB of appends: hours or days at this rate; the fill is 4 MiB in the background | every 32 MiB; a burst of up to 64 MiB never waits |
 | Retention grain | 4 MiB of history | 32 MiB of history |
 
@@ -1744,7 +1978,10 @@ Worked examples (sizes from the formulas above; times are inferred until section
 - The generation as a signal: the same generation after a restart means nothing was lost.
 - `Start::AtOrAfter` as the cursor to use for "continue from here" when loss does not need to be noticed.
 - Prefill modes, `prepare()`, and the `Info` fields.
-- The upgrade note: v1 builds cannot open a journal that revision 5 has opened.
+- The upgrade note: v1 builds cannot open a journal that revision 5 has opened; and the "Breaking in 0.2" list of
+  section 13 as a changelog entry.
+- The tokio requirement is a lower bound, chosen by what builds and passes; the consumer's lock file and audit
+  decide the version in use.
 
 ## 21. Measurements for the next results
 
@@ -1756,8 +1993,9 @@ are not this project's measurements and are not copied into the results as such.
    (from the storage counters), and closes. Cells: new journal; clean open; crash open after a process kill with
    unsynced appends; crash open with a long tail (sealing) and with a short tail (zeroing). Each at the default
    `segment_size` (32 MiB) and at a small one (4 MiB), quiet and under CPU + fsync load, 3 runs per cell, and each
-   again with `Prefill::OnOpen`. For comparison: the v1 tag in the same cells. If sealing (R7) is not built, the
-   crash cells show the cost of zeroing instead and feed that decision.
+   again with `Prefill::OnOpen`. For comparison: the v1 tag in the same cells. Sealing (R7) is the last gate, so
+   the first results have no sealing cell: their crash cells show what a zeroing crash open costs, and how long
+   the preparer's fill takes after it, and the owner decides on R7 with those numbers.
 2. **The clean probe against a full scan** (section 23, question 2): clean-open time with a cold page cache at both
    segment sizes, with the probe and with a scan of the whole tail and spare.
 3. **Sync timing and exposure** from `Info` (D8): sync passes per second, mean and maximum pass time, mean and
@@ -1773,8 +2011,8 @@ are not this project's measurements and are not copied into the results as such.
 6. **Idle writes:** writes and syncs per hour of an idle journal with unreaped records at
    `clock_checkpoint_interval` 30 s and 5 min (counts from the test clock run, plus one real-time spot check).
 7. **Guest numbers, labeled as such:** overlayfs against ext4 in the same guest (append p99, barrier p50 / p99);
-   btrfs with copy-on-write on and with `+C`: the pre-filled against the growing file, the crash and replay
-   results, the `ENOSPC` probe, the snapshot probe.
+   btrfs with copy-on-write on and with `+C`: the pre-filled against the growing file. Guest qualification: the
+   replay workloads of section 16.2 on ext4, XFS and btrfs, and the btrfs `ENOSPC` probe.
 8. **The tokio floor:** the version found, and the CI job's result on it.
 9. **Disk use** of a new journal and after the first rollover, at both segment sizes, against the formulas.
 10. **Size:** production and test lines against section 22, and the teeth rows per gate.
@@ -1782,32 +2020,37 @@ are not this project's measurements and are not copied into the results as such.
 ## 22. Size estimate
 
 Non-blank lines, comments included, counted as v1 counts them. v1's own estimate was low by about three times, so
-these are made from v1's measured density (for example: recovery 1,025 lines, the reaper 150) and still carry
-about 40% either way. "Other" is shell, CI and documentation.
+these are made from v1's measured density (for example: recovery 1,025 lines, the reaper 150). Redone in review
+round 1: the first table said about 1,675 production lines; the reviewer expected about 2,200. The fixes added
+work (the walk start and gap rule, the pad, the close rule, the trim gate, the upgrade rule for the reserve), and
+the first numbers for R5, R8, R10 and R17 were low against v1's density. The numbers still carry about 30% either
+way, and v1's history says the error is more likely upward. "Other" is shell, CI and documentation.
 
 | # | Item | Production | Test | Other |
 |---|---|---|---|---|
-| R1 | `AtOrAfter` | 70 | 220 | |
-| R2 | `from_parts`, `parts`, format promises | 25 | 70 | |
+| R1 | `AtOrAfter` | 90 | 260 | |
+| R2 | `from_parts`, `parts`, format promises, issued-position rule | 30 | 90 | |
 | R3 | `visible`, `visible_after` | 40 | 100 | |
 | R4 | tokio floor | 0 | 0 | 60 |
-| R5 | Clean open, open mark, kept spares | 170 | 450 | |
+| R5 | Clean open, open mark and pad, kept spares, close-mark rule in the writer | 260 | 620 | |
 | R6 | Generation continues after a clean close | 70 | 250 | |
-| R7 | Seal, short segment at a crash open, fallback | 320 | 750 | |
-| R8 | Prefill modes, `prepare`, short first segment, `Info` | 190 | 380 | |
-| R9 | `Withdrawn` | 90 | 260 | |
-| R10 | Retention | 400 | 850 | |
-| R11 | btrfs: filesystem class, guest cells | 20 | 20 | 280 |
-| R12 | Network refusal; overlayfs benchmark in the guest | 70 | 120 | 150 |
+| R7 | Seal, short segment at a crash open, fallback | 380 | 800 | 60 |
+| R8 | Prefill modes, `prepare`, short first segment, `Info` | 220 | 400 | |
+| R9 | `Withdrawn` | 110 | 280 | |
+| R10 | Retention: trim, marker, walk start and gap rule, leftovers, trim gate, readers, inspector | 560 | 1,150 | |
+| R11 | btrfs: filesystem class, guest replay and probe | 20 | 20 | 150 |
+| R12 | Network refusal; guest speed benchmark | 70 | 120 | 150 |
 | R13 | Clock checkpoint interval | 50 | 160 | |
 | R14 | Error helpers, close example | 20 | 30 | |
-| R15 | Documentation | 0 | 0 | 200 |
-| R16 | Sync timing and exposure | 60 | 130 | 40 |
-| R17 | Format revision 2 (sizes, flags, v1 fixtures) | 80 | 200 | |
+| R15 | Documentation, breaking-changes list | 0 | 0 | 230 |
+| R16 | Sync timing and exposure | 70 | 140 | 40 |
+| R17 | Format revision 2 (sizes, flags, v1 fixtures, reserve after an upgrade) | 130 | 280 | |
+| | Replay workloads for the new paths (16.2) | 0 | 0 | 120 |
 | | Open-time benchmark mode (section 21) | 0 | 0 | 250 |
-| | **Total** | **about 1,675** | **about 3,990** | **about 980** |
+| | **Total** | **about 2,120** | **about 4,700** | **about 1,060** |
 
-For scale: v1 is 7,597 production and 10,037 test lines. Without R7 the totals are about 1,355 and 3,240.
+For scale: v1 is 7,597 production and 10,037 test lines. Without R7 (gates 1 to 4) the totals are about 1,740
+production, 3,900 test and 1,000 other.
 
 ## 23. Open questions for the owner
 
@@ -1825,15 +2068,21 @@ Each has options and a lean. D7 and D11 are the owner's own deferrals and are li
      `(1 + spare_segments) x segment_size` per open, cheap when cached, slow on a cold slow disk.
    - Lean: a, and measure both (section 21, item 2) before the build fixes it.
 3. **Open cost after a crash (R7).**
-   - a. Seal and continue in a new short segment (proposed design): no open writes more than 1 MiB of zeros.
+   - a. Seal and continue in a new short segment (the design of section 8): no open writes more than 1 MiB of
+     zeros.
    - b. Keep zeroing after a crash only: a crash open costs up to one segment, as every v1 open does; clean opens
      are already cheap with R5. No change to the zero-tail rules.
-   - c. Build a after measuring b.
-   - Lean: a, as its own review gate after the clean open, with b as the fallback if that gate finds a blocker.
-     Reasons for: D9 (the consumer, not the journal, chooses when a fill is paid), requirement 13 (reopen quickly
-     after an unclean stop), and the design trusts no byte from before the crash. Reasons against: it touches the
-     rule that three reviews had to correct; lost frames stay on disk in the sealed tail until trimmed; about 320
-     production and 750 test lines for a case that is rare in normal use.
+   - c. Build a only after measuring b.
+   - Two views. The author's first lean was a, as its own gate right after the clean open: D9 (the consumer, not
+     the journal, chooses when a fill is paid), requirement 13 (reopen quickly after an unclean stop), and the
+     design trusts no byte from before the crash. The reviewer prefers c: R5 already removes the common cost, so
+     what is left is one zero write per unclean stop; sealing strands up to a segment of disk per crash until it
+     is trimmed, a whole empty segment when the crash falls inside a rollover; the preparer fills a full-size
+     spare right after a sealing open anyway, so the write moves off the open path and does not go away; and it
+     touches the rule that three reviews had to correct, for about 380 production and 800 test lines.
+   - Lean now: c. The reviewer's points hold, and the plan already allows it at no cost: R7 is the last gate and
+     can be dropped (section 17). The first results measure the zeroing crash open at both segment sizes (section
+     21, item 1). If the owner wants a now, the order of gates does not change; only gate 5 is no longer optional.
 4. **A barrier on a withdrawn position (R9).**
    - a. `Ok` once the `Withdrawn` frame is synced (proposed): a barrier certifies the prefix, gaps included; no
      state to keep; the same answer before and after a restart.
@@ -1848,6 +2097,10 @@ Each has options and a lean. D7 and D11 are the owner's own deferrals and are li
      enough to trim. Each forced rollover costs one segment of zeros.
    - Lean: a now. c is the likely next step for a consumer with a strict age limit and little data; small
      segments cover it until then.
+   - A detail open to correction: `trim_before` refuses a position that was never issued (`UnknownPosition`)
+     and takes a lost or already trimmed one by its order (section 10). The other choice is to take every
+     position by its order, as `AtOrAfter` does; a made-up high value would then drop all history but the last
+     segments.
 6. **`Position::from_parts` against D2** ("Let the typing system do the work for you").
    - a. Add it (proposed). Two numbers in, two numbers out; still no single-number form and no arithmetic.
    - b. Only promise the encodings; consumers cut the 17 bytes themselves.
@@ -1886,8 +2139,16 @@ Each has options and a lean. D7 and D11 are the owner's own deferrals and are li
 13. **No way back to v1 (R17).** A journal that revision 5 has opened cannot be opened by a v1 build
     (`UnsupportedFormat`). With one consumer still at the prototype stage and a git dependency (D10), the lean is
     to accept this and say it in the README.
-14. **The load target reading (D7).** Deferred by the owner: "Defer - let's revisit with numbers on the next
+14. **The tokio floor against advisories (R4).** The lowest tokio that builds and passes is expected near 1.27;
+    tokio has an advisory in a part the crate does not use, fixed only in later releases (suspected, to be
+    checked).
+    - a. "Builds and passes" sets the floor; an advisory raises it only if it affects an API the crate calls
+      (proposed). The consumer's lock file and audit pick the real version.
+    - b. The floor is the lowest release with no open advisory at all. Simpler to defend; it brings back part of
+      the problem R4 solves, since the floor then moves with every tokio advisory.
+    - Lean: a.
+15. **The load target reading (D7).** Deferred by the owner: "Defer - let's revisit with numbers on the next
     build." Section 21, item 4 reports both readings.
-15. **The calls open to correction (D11).** Deferred by the owner: "Discuss after next round of revisions."
+16. **The calls open to correction (D11).** Deferred by the owner: "Discuss after next round of revisions."
     Section 15 lists each call and what this revision does to it; questions 1, 4, 8, 9 and 11 above are the ones
     this revision reopens.
