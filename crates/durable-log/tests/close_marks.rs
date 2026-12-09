@@ -307,7 +307,8 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
 
     // No spare: spare 2's fill fails on a full disk. A barrier's `Checkpoint` takes the reserve's `Checkpoint` part,
     // so the mark needs a short segment (unit C's `request_short`).
-    let fx = open_armed(5, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
+    // R8: the open takes no spare from the preparer, so its first fill is spare 2.
+    let fx = open_armed(5, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
     held(&fx.env, "preparer.after_fill");
     fx.sim.fail_next(SimOp::SyncData, "00000000000000000002.seg.tmp", std::io::ErrorKind::StorageFull);
     fx.env.failpoints.release("preparer.after_fill");
@@ -316,6 +317,8 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
     let tail = fx.frames().last().unwrap().clone();
     assert_eq!((tail.segment, tail.offset, tail.kind), (1, MIB - RESERVED_TAIL, ScannedKind::Checkpoint));
     assert!(!fx.sim.exists(&seg_path(2)).unwrap(), "spare 2 was made");
+    // R8: the new journal's segment 1 was a short segment too; count the close's alone.
+    let shorts = fx.env.failpoints.hits("open.short.after_rename");
     fx.env.failpoints.set("open.short.after_rename", FailAction::Hold, 0);
     let mut fx = fx;
     let j = fx.journal.take().unwrap();
@@ -326,7 +329,7 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
     fx.block(closing).unwrap().expect("close");
     let threads = fx.env.threads.clone();
     bounded(move || threads.wait_all_exited());
-    assert_eq!(fx.env.failpoints.hits("open.short.after_rename"), 1);
+    assert_eq!(fx.env.failpoints.hits("open.short.after_rename"), shorts + 1);
     let frames = fx.frames();
     let seg2: Vec<(u64, ScannedKind, u64)> =
         frames.iter().filter(|f| f.segment == 2).map(|f| (f.offset, f.kind, f.seq)).collect();
@@ -338,7 +341,8 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
 /// Spec 5.2: a disk too full for a short segment leaves the close without its mark; `close` still returns `Ok`.
 #[test]
 fn close_on_a_full_disk_without_room_leaves_no_mark() {
-    let fx = open_armed(6, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
+    // R8: the open takes no spare from the preparer, so its first fill is spare 2.
+    let fx = open_armed(6, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
     held(&fx.env, "preparer.after_fill");
     fx.sim.fail_while(SimOp::Rename, "main/", std::io::ErrorKind::StorageFull);
     fx.env.failpoints.release("preparer.after_fill");
@@ -365,4 +369,65 @@ fn failed_journal_close_leaves_no_mark() {
     assert!(matches!(fx.close(), Err(Error::Failed(_))));
     let frames = scan_main(&*sim, dir()).unwrap();
     assert!(frames.iter().all(|f| !is_mark(f)), "a failed journal wrote a close mark");
+}
+
+/// The temporary files in the main directory.
+fn main_tmp_files(sim: &SimStorage) -> Vec<String> {
+    sim.list(&dir().join("main")).unwrap().into_iter().filter(|n| n.ends_with(".tmp")).collect()
+}
+
+/// A power loss, then an open: `(opened_clean, generation)`. The open removes every temporary file.
+fn power_loss_and_reopen(sim: &Arc<SimStorage>, env: &TestEnv, seed: u64) -> (bool, u64) {
+    sim.power_loss(seed);
+    let env = env.after_crash(sim);
+    let journal = Journal::open_with(DIR, small_segments(), &env).expect("reopen");
+    let info = journal.info();
+    // The new run's preparer makes its own spare under the same temporary name: wait until it is renamed.
+    wait_for("a ready spare", || journal.info().main_spares_ready >= 1);
+    assert!(main_tmp_files(sim).is_empty(), "the open left {:?}", main_tmp_files(sim));
+    let rt = rt();
+    rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("hung") }).expect("close");
+    let threads = env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    (info.opened_clean, info.generation.get())
+}
+
+/// Spec 12, gate 2 decision: a preparer that fails after the writer committed to the close mark does not fail the
+/// journal, because every record is certified by then. `close` returns `Ok`; the next open is clean, keeps the
+/// generation and removes the preparer's temporary file.
+#[test]
+fn preparer_failure_after_the_mark_does_not_fail_the_close() {
+    let mut fx = open_armed(40, small_segments(), |env| env.failpoints.set("preparer.after_sync", FailAction::Hold, 0));
+    held(&fx.env, "preparer.after_sync");
+    fx.append(vec![1; 100]);
+    // Spare 2's rename fails when the preparer goes on.
+    fx.sim.fail_next(SimOp::Rename, "main/", std::io::ErrorKind::Other);
+    let j = fx.journal.take().unwrap();
+    let closing = fx.rt.spawn(async move { j.close().await });
+    let sim = fx.sim.clone();
+    wait_for("the close mark on disk", || scan_main(&*sim.disk_snapshot(), dir()).unwrap().iter().any(is_mark));
+    fx.env.failpoints.release("preparer.after_sync");
+    fx.block(closing).unwrap().expect("a preparer failure after the mark fails the close");
+    let threads = fx.env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    assert_eq!(main_tmp_files(&fx.sim).len(), 1, "the failed spare's temporary file stays until the next open");
+    assert_mark_is_last(&fx.sim.disk_snapshot(), "disk");
+    assert_eq!(power_loss_and_reopen(&fx.sim, &fx.env, 40), (true, 1));
+}
+
+/// Spec 12: a preparer failure before the close mark stays the journal's failure. `close` returns it, no mark is
+/// written, and the next open is a crash open with a new generation.
+#[test]
+fn preparer_failure_before_the_mark_fails_the_close() {
+    let fx = open_armed(41, small_segments(), |env| env.failpoints.set("preparer.after_sync", FailAction::Hold, 0));
+    held(&fx.env, "preparer.after_sync");
+    fx.append(vec![1; 100]);
+    fx.sim.fail_next(SimOp::Rename, "main/", std::io::ErrorKind::Other);
+    fx.env.failpoints.release("preparer.after_sync");
+    wait_for("the journal to fail", || fx.block(fx.j().append(vec![2; 8], Class::Durable)).is_err());
+    let (sim, env) = (fx.sim.clone(), fx.env.clone());
+    let closed = fx.close();
+    assert!(matches!(&closed, Err(Error::Failed(c)) if c.what.contains("rename")), "{closed:?}");
+    assert!(scan_main(&*sim, dir()).unwrap().iter().all(|f| !is_mark(f)), "a failed journal wrote a close mark");
+    assert_eq!(power_loss_and_reopen(&sim, &env, 41), (false, 2));
 }

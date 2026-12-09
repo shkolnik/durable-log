@@ -396,10 +396,11 @@ pub(crate) fn reap_book(base: &CheckpointState, reap_next_id: u64, reap_activate
     }
 }
 
-/// Fails the journal: what the preparers call on an error they cannot handle.
+/// Fails the journal: what the preparers call on an error they cannot handle. After the writer committed to the
+/// close mark it does not (spec 12).
 fn fail_journal(shared: &Arc<Shared>) -> Arc<dyn Fn(FailCause) + Send + Sync> {
     let shared = shared.clone();
-    Arc::new(move |cause| shared.fail(cause))
+    Arc::new(move |cause| shared.fail_helper(cause))
 }
 
 /// Starts the main preparer at `next_id`, with `ready` served first. On an error from here on, dropping the
@@ -658,7 +659,7 @@ pub(crate) fn start_threads(
         let clock_interval = options.effective_clock_checkpoint_interval();
         let opts = ReaperOpts { interval: options.reap_interval, clock_interval, reap_dir };
         let (shared2, env2, writer2, read2) = (shared.clone(), env.clone(), writer.clone(), read.clone());
-        let spawned = spawn("durable-log-reaper", &env, &shared, &exits, Some(writer.clone()), move || {
+        let spawned = spawn(REAPER_THREAD, &env, &shared, &exits, Some(writer.clone()), move || {
             run_reaper(shared2, env2, opts, writer2, read2)
         });
         if let Err(e) = spawned {
@@ -691,6 +692,8 @@ pub(crate) fn start_threads(
     })
 }
 
+const REAPER_THREAD: &str = "durable-log-reaper";
+
 /// Starts a journal thread through `Env::spawn`, which counts it before it starts and drops its `ThreadGuard` (and
 /// so calls `thread_done`) after this wrapper returns. The wrapper runs `body` under
 /// `catch_unwind`, fails the journal on a panic or on a return while the journal is still open, wakes the writer
@@ -705,9 +708,13 @@ fn spawn(
 ) -> io::Result<()> {
     let (shared, exits) = (shared.clone(), exits.clone());
     let label = name.to_string();
+    // The reaper writes no main segment: after the writer committed to the close mark, its panic does not fail the
+    // journal either (spec 12).
+    let helper = name == REAPER_THREAD;
     env.spawn(name, move || {
         if catch_unwind(AssertUnwindSafe(body)).is_err() {
-            shared.fail(FailCause { what: format!("{label} thread panicked"), path: None, source: None });
+            let cause = FailCause { what: format!("{label} thread panicked"), path: None, source: None };
+            if helper { shared.fail_helper(cause) } else { shared.fail(cause) }
         } else if matches!(*lock(&shared.lifecycle), Lifecycle::Open) {
             shared.fail(FailCause { what: format!("{label} thread exited unexpectedly"), path: None, source: None });
         }

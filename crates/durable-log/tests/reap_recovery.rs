@@ -521,10 +521,11 @@ fn reaped_through_survives_long_idle_history() {
             fx.append(bytes(10 + i, 64 * KIB), Class::Durable);
         }
     }
-    fx.close();
+    // R6: kills, not closes, so each reopen is a crash open that writes a `GenerationStart`.
+    fx.kill();
     for _ in 0..3 {
         fx.reopen();
-        fx.close();
+        fx.kill();
     }
     let frames = fx.cache_frames();
     // Recovery's walk starts at the segment the last segment's opening `Checkpoint` certifies into: past the

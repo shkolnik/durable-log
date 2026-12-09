@@ -165,12 +165,12 @@ impl Reaper {
 
     fn fail_io(&self, what: &str, source: std::io::Error) -> Step {
         let path = Some(self.opts.reap_dir.clone());
-        self.shared.fail(FailCause { what: what.into(), path, source: Some(source) });
+        self.shared.fail_helper(FailCause { what: what.into(), path, source: Some(source) });
         Step::Exit
     }
 
     fn fail(&self, what: &str, detail: String) -> Step {
-        self.shared.fail(FailCause { what: format!("{what}: {detail}"), path: None, source: None });
+        self.shared.fail_helper(FailCause { what: format!("{what}: {detail}"), path: None, source: None });
         Step::Exit
     }
 }
