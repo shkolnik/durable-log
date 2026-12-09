@@ -1280,7 +1280,7 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 
 | Seeded bug | Test that must fail |
 |---|---|
-| Unlink before the marker is synced | `trimmed_frame_is_synced_before_the_first_unlink` |
+| Unlink before the marker is synced | `trimmed_frame_is_synced_before_the_first_unlink` (and, since the gate 4 review split it out, `power_loss_after_the_first_unlink_keeps_the_marker`) |
 | Unlink trim leftovers in step 6 or C6 | `kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call` (its clean variant catches C6), `hand_kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call` |
 | Fail when the walk-start segment is missing | `reopen_after_trim_through_segment_below_active` |
 | Accept a walk-start gap the floor does not cover | `walk_start_gap_must_be_covered_by_the_floor` |
@@ -1547,6 +1547,29 @@ cp -r target/bench-results/p2-open target/bench-results/p2-open-counts target/be
 - [ ] Run the commands; load processes are stopped by the scripts by exact PID; load files are deleted.
 - [ ] Write the results; replace the README's "inferred" marks where a number was measured.
 - [ ] Commit `Phase 2 results`.
+
+### Gate 4 teeth
+
+Rows from unit B's checker teeth and the gate 4 review's fixes. The replay rows run `qualify/replay-v02.sh` in the
+guest (`teeth.txt`); the others are host tests.
+
+| Seeded bug | Test that must fail |
+|---|---|
+| Skip the open mark's sync (`write_open_mark`) | `replay-v02.sh` with reapable records (generation rule) |
+| Unlink before the marker is synced (the `wait_covers` call before the unlinks removed) | `trimmed_frame_is_synced_before_the_first_unlink` and `power_loss_after_the_first_unlink_keeps_the_marker` (the replay passes: write order only) |
+| Create: no journal directory sync before the `generations` rename | `create_cut_by_power_loss_with_lost_mkdirs_reopens`, `create_after_killed_create_syncs_existing_dirs` |
+| Create: that sync only when a mkdir ran | `create_after_killed_create_syncs_existing_dirs` |
+| Checker: count a `TRIM` line whether or not the point reaches its mark | `checker_rejects_segments_gone_before_the_trim_mark` (`dlog-qualify` unit test) |
+| Checker: ignore `TRIM` and `TRIMMED` lines | `checker_accepts_a_completed_trim` (`dlog-qualify` unit test) |
+| Checker: read an unparseable `--upto-mark` as mark 0 | `upto_mark_parses_only_known_marks` (`dlog-qualify` unit test) |
+
+The trim tests hold every sync pass with a failure point until the trim is seen waiting for its frame's sync
+(`testing::synced_offset_waiters`), so no thread timing decides whether the bug shows. Before the review they did
+not, and one teeth run passed the power-loss loop with the bug.
+
+Run in the review (measured): every row above fails as named; the two trim tests fail at the same assertion in 6 of
+6 runs with the bug, and pass 200 of 200 runs without it. The results (section 7.3) count 8 rows: one per bug and
+failing test, the create sync removal once; the replay's pass on the trim bug is a miss, not a row.
 
 ### Gate 4 review and acceptance
 
