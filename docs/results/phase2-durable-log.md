@@ -3,7 +3,8 @@
 Date: 2026-12-09. Status: gate 4 of the v0.2 plan. Gates 1 to 3 are merged; gate 4's units A, B and C are merged,
 with the create-order fix found by the btrfs run (`9d6e173`). Every benchmark and guest run below used commit `0137b9f`.
 The gate 4 review ran; its fixes change tests, tools, scripts and text, and no crate code outside the
-`fault-injection` feature, so no number was re-run. The independent re-run of the load cell has not run yet. Gate 5 (sealing, R7) is not built.
+`fault-injection` feature, so no number was re-run for them. The independent verifier re-ran the load cell, one
+open-time cell and one replay at `061834a` (section 4). Gate 5 (sealing, R7) is not built.
 
 "Measured" means a run that was executed and seen. "Inferred" means it follows from the design, the code or other
 numbers, but no run shows it directly. Host numbers come from one machine, on ext4, with the cells of Phase 0:
@@ -21,7 +22,8 @@ item. Spec references are to `docs/superpowers/specs/2026-12-05-durable-log-desi
 - New journal: 17.9 ms quiet, 348 ms under load, 1 MiB written (v1: 52.9 ms, 1,120 ms, 33-40 MiB written).
 - Crash open still zeroes the active segment: 64.6 ms quiet, 816 ms loaded, 32-35 MiB written; v1: about the same (Q3).
 - Power-loss window, from `Info`: mean 35 ms, max 72 ms quiet; mean 160 ms, max 419 ms loaded (Phase 0: 0.4-0.7 s).
-- Loaded latency: plain p99 8.1 ms (no-sync control 3.4 ms); all appends with 1 in 50 barriers p99 131 ms (D7).
+- Loaded latency: plain p99 8.1 ms, re-run 2.9 ms (no-sync control 3.4, 5.5 ms); all appends with 1 in 50
+  barriers p99 131 ms, re-run 337 ms (D7). Plain stays under 100 ms; barriers do not.
 - Barriers: p50 2.9 ms, p99 5.0 ms quiet; p50 131 ms, p99 324 ms loaded. Quiet plain p99 0.30 ms, as the control.
 - Zero fill 290 MiB/s quiet, 27 MiB/s loaded (32 MiB). Background: no spare waits, except at the first rollover.
 - Idle journal with unreaped records: 120 `Checkpoint` writes and syncs per hour at `C` = 30 s, 12 at `C` = 5 min.
@@ -249,13 +251,44 @@ What else the numbers say:
   goes on (inferred, as in Phase 1).
 - Quiet: plain p99 0.30 ms, the control's; barrier p50 2.92 ms, p99 5.03 ms.
 
-**Independent re-run: pending, added by the verifier.** The plan's command is below. Its output goes to
-`docs/results/phase2-data/bench/p2-latency-rerun/`; no number from it is in this file yet.
+**Independent re-run (measured, by the verifier, from a clean clone at `061834a`).** Data:
+`docs/results/phase2-data/bench/p2-latency-rerun/`. Command:
 
 ```sh
 CELLS=cpu-fsync MODES=bursty STORES="durable-log-crate durable-log-nosync" \
   bench/run-phase0.sh target/bench-results/p2-latency-rerun 30 3
 ```
+
+Median of 3 runs [min-max], ms:
+
+| Reading | First run | Re-run |
+|---|---|---|
+| crate, plain p99 | 8.13 [7.61-9.71] | 2.93 [1.88-20.2] |
+| crate, barrier p50 | 131 [113-136] | 337 [247-478] |
+| crate, barrier p99 | 324 [308-380] | 675 [637-1,433] |
+| crate, all appends p99 | 131 [113-136] | 337 [247-515] |
+| crate, appends/s | 549 | 344 [240-393] |
+| no-sync control, p99 | 3.39 [2.17-5.70] | 5.46 [4.73-17.8] |
+| no-sync control, p99.9 | 51.0 | 95.1 |
+| plain p99 / control p99 | 2.86x | 0.40x |
+| all appends p99 / control p99 | 40x | 45x |
+| sync pass mean / max | 76.1 / 278 | 183 / 501 |
+| exposure mean / max | 160 / 419 | 389 / 782 |
+
+- What holds: the ranking and the order of magnitude. Plain appends stay under 100 ms; all appends and barriers
+  stay over it, at about 40-45x the control.
+- What differs: the fsync load was heavier in the re-run (a sync pass took 2.4x longer, the control's p99.9 was
+  1.9x higher), so barrier and all-appends times are about 2x the first run's.
+- What does not reproduce: plain p99 at about 3x the control. The re-run gives 0.40x with a wide spread. The plain
+  ratio is within run-to-run noise under this load; only "well under 100 ms" is a stable reading (measured, two runs).
+- One re-run rep had a spare wait of 1,397 ms (`spare_waits` = 1). It set that rep's plain max to 1,398 ms and its
+  barrier p99 to 1,433 ms. The first run had none. See section 5.1.
+
+The verifier also re-ran one open-time cell (quiet, 32 MiB, background, 3 runs, three times, once with v1 beside it).
+Bytes written and disk use matched exactly. Times were 1.5-3x slower than the first run that day, with no dirty
+writeback before the runs; the ranking held in the same session: a new open about 2.6x faster than v1's, a crash
+open about v1's. A replay of `replay-v02.sh` (ext4, seed 1) checked 150 and 159 flush points, 0 failed, the same
+counts as the committed run.
 
 ## 5. Fill rate and spare waits (item 5); idle writes (item 6)
 
@@ -305,6 +338,10 @@ What this shows:
   1.7 s after a crash open, 32 MiB; inferred). `Prefill::OnOpen` or `prepare()` before the first append avoids it.
 - `Explicit` without `prepare()` makes every rollover wait for one fill, as documented. With `prepare()` no append
   waited.
+- In the independent re-run of the load cell (section 4), one of three runs had one background spare wait of
+  1,397 ms. The first run of the same cell had none. Under heavy fsync load a 32 MiB fill takes about 1.2 s
+  (27 MiB/s), so a burst that fills the active segment and its spare in less time waits once (measured once; cause
+  inferred). It is rare at this workload but not zero.
 
 ### 5.2 Idle writes
 
@@ -487,7 +524,8 @@ I/O error on /j/main: entity not found").
 
 ## 8. Gaps and caveats
 
-- The independent re-run of the load cell (section 4) is pending; the verifier adds it.
+- The load cell was run twice (section 4). The plain-append ratio to the control did not reproduce (2.86x, then
+  0.40x): under this load it is noise; the 100 ms readings held.
 - The sealing cell (R7) was not run: gate 5 is not built. A sealing crash open's time is inferred only.
 - A journal whose create was cut by a v1 build, or by a 0.2 build before `9d6e173`, between the `generations` rename
   and the final directory sync can, after a power loss, hold `generations` without `main/` or `reap/`. Every open
@@ -549,7 +587,8 @@ Open:
    target as plain appends (the control has no barriers, so only that is like for like); or count barriers in, which
    no design with real fsyncs meets at this barrier rate under this load. Note the ratio: the control was faster this
    time (3.39 against 11.7 ms in Phase 1) while the crate's plain p99 also fell (13.1 to 8.13 ms). The independent
-   re-run is pending. Lean: plain appends.
+   re-run under heavier load gave plain p99 2.93 ms (0.40x the control), all appends p99 337 ms, barrier p99 675 ms:
+   the ratio is noise, the readings against 100 ms held. Lean: plain appends.
 3. **Q2: how a clean open checks the tail.** a, a 1 MiB probe after the close mark (built); b, scan the whole tail
    and the spares. Measured: probe 8.7 ms, scan 50.9 ms at 32 MiB on the host with a warm cache; guest numbers with a
    cold cache 12.4 against 96.8 ms; at 4 MiB the two are close (8.9 / 12.2; cold 11.9 / 20.6). The probe's limit:
