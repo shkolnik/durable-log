@@ -690,6 +690,72 @@ fn create_cut_by_power_loss_with_lost_mkdirs_reopens() {
     assert!(finished, "the run never got past the crash points");
 }
 
+/// A new-journal open cut by a kill at each storage call, then a second open cut by a kill at each of its calls,
+/// then a power loss that keeps each un-fsynced mkdir on its own (`UnlinkLoss::AnySubsetAndMkdirs`). Only the
+/// first kills that leave empty `main/` and `reap/` and no `generations` or `generations.tmp` are run on: there the
+/// second open is a create with nothing to clean up, which finds the directories and skips the mkdirs. Its directory
+/// sync before the `generations` rename must still run, or the rename can survive without the directories. The next
+/// open must succeed.
+#[test]
+fn create_after_killed_create_syncs_existing_dirs() {
+    const SEEDS: u64 = 8;
+    let options = small_segments();
+    // Opens a new journal in a fresh simulator with a kill at op `n`. Returns whether the open finished.
+    let first = |n: u64| {
+        let (env, sim, _clock) = TestEnv::sim(n);
+        sim.crash_at_op(n, Crash::Kill);
+        let finished = Journal::open_with(DIR, options.clone(), &env).is_ok();
+        let threads = env.threads.clone();
+        bounded(move || threads.wait_all_exited());
+        sim.crash_at_op(u64::MAX, Crash::Kill);
+        (env, sim, finished)
+    };
+    let mut first_finished = false;
+    let mut cases = 0;
+    for n in 1..1000u64 {
+        let (_, sim, finished) = first(n);
+        if finished {
+            first_finished = true;
+            break;
+        }
+        // Empty `main/` and `reap/` and no `generations` or `generations.tmp`: the next open is a create with nothing
+        // to clean up, so no cleanup sync makes the directories durable for it.
+        let empty = |sub: &str| sim.list(&dir().join(sub)).is_ok_and(|names| names.is_empty());
+        let names = sim.list(dir()).unwrap_or_default();
+        let leftover = names.iter().any(|name| name == "generations" || name == "generations.tmp");
+        if !empty("main") || !empty("reap") || leftover {
+            continue;
+        }
+        cases += 1;
+        let mut second_finished = false;
+        for m in 1..1000u64 {
+            for seed in 0..SEEDS {
+                let (env, sim, _) = first(n);
+                let env = env.after_crash(&sim);
+                sim.crash_at_op(m, Crash::Kill);
+                second_finished = Journal::open_with(DIR, options.clone(), &env).is_ok();
+                let threads = env.threads.clone();
+                bounded(move || threads.wait_all_exited());
+                sim.crash_at_op(u64::MAX, Crash::Kill);
+                sim.power_loss_with((n * 1000 + m) * SEEDS + seed, UnlinkLoss::AnySubsetAndMkdirs);
+                let env = env.after_crash(&sim);
+                let journal = Journal::open_with(DIR, options.clone(), &env).unwrap_or_else(|e| {
+                    panic!("first create killed at op {n}, second at op {m}, seed {seed}: reopen: {e}")
+                });
+                drop(journal);
+                let threads = env.threads.clone();
+                bounded(move || threads.wait_all_exited());
+            }
+            if second_finished {
+                break;
+            }
+        }
+        assert!(second_finished, "op {n}: the second open never got past the crash points");
+    }
+    assert!(first_finished, "the first open never got past the crash points");
+    assert!(cases > 0, "no first kill left the directories without generations");
+}
+
 /// Writes `bytes` to a new file at `path` in the simulated cache and on disk.
 fn put_file(sim: &SimStorage, path: &Path, bytes: &[u8]) {
     let f = sim.open(path, durable_log::OpenMode::CreateNew).unwrap();
