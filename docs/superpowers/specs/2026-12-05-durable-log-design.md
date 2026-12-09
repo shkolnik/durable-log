@@ -233,9 +233,11 @@ Rules:
   says where it goes. Only a disk too full for a 1 MiB segment leaves a close without its mark.
   From the upgrade on, the writer keeps 192 bytes free in every segment, whatever its header version. One segment
   per journal can have less: the one that was active at the upgrade, if v1 had already filled it to v1's limit.
-  Its 136 bytes hold a revision 2 `Checkpoint` (96 bytes) but not a `Reaped` (48) as well, and no `Trimmed`. The
-  order above covers it: the frame that does not fit goes into the next segment, or there is no room, which is
-  the safe direction every time. The condition ends at the first rollover after the upgrade.
+  Its 136 bytes would hold a revision 2 `Checkpoint` (96 bytes) but not a `Reaped` (48) as well, and no
+  `Trimmed`. The writer does not use them: when the frames of the active segment already end past `size - 192`, it
+  treats every part of the reserve as used, so an internal frame that does not fit the data area goes into the next
+  segment, or there is no room (a `Checkpoint` is then skipped, not written into the 136 bytes). That is the safe
+  direction every time. The condition ends at the first rollover after the upgrade.
 - Lengths are checked before any allocation: against `max_record` and against the bytes left in the segment.
 - A frame never spans segments. `max_record <= segment_size / 2` (default 16 MiB, requirement 7). When the current
   segment cannot hold the next frame, the writer moves to the next segment; the rest of the old one stays zero. A
@@ -312,8 +314,9 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
   dead run had handed to observers or returned from `append` may not have reached the OS buffers, and the new run
   would issue them again. Why a clean close does not: `close` drains every accepted append and certifies it, so
   every position the run issued is on disk as a `Record`, a `ReapRef` or a `Withdrawn` frame, and the next seq is
-  free. A run that failed, or was dropped without a finished `close`, leaves no close mark, so it ends its
-  generation. One more case does: a `close` on a disk so full that the mark has no room in the segment and no
+  free. A run that failed leaves no close mark, so it ends its generation. A run dropped without `close` drains
+  and writes the close mark on its own (section 12), so the next open is clean in the same generation; only a
+  drop cut short by a process exit before the mark leaves none and ends the generation. One more case does: a `close` on a disk so full that the mark has no room in the segment and no
   short segment can be made for it (section 5.2). That close is complete and loses nothing, but the next open
   cannot tell it from a crash, so it is counted as an unclean stop.
 - Sequence numbers continue from the last surviving position + 1. If the crash lost positions `seq 101..105` of
