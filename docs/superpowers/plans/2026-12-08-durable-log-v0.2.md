@@ -1746,3 +1746,23 @@ Draft 3 (2026-12-08): fixes for the focused re-review of draft 2. Its verdict: n
 | Minor 4. `bench/open-v1` leftovers | `CARGO_TARGET_DIR=target/open-v1`; `git worktree prune` at the start |
 | Minor 5. `#[non_exhaustive]` comment | Says it bites integration tests and the bench |
 | Nits | Gate 5 order is the same in the table, the order line and both unit headers (C with D, after A and B); Q10 names unit 0; the v1 binary writes JSON by hand |
+
+### Gate 1 (2026-12-08)
+
+Built as planned: unit 0, then A to E in parallel worktrees, merged `--no-ff`. All gate checks passed; all 13 teeth
+rows failed as named; a two-generation journal written by the gate branch inspects clean with v1 (`e1162a0`).
+Tokio floor measured at 1.28.0 (1.27.0 does not build: `watch::Receiver::wait_for`); no advisory touches the parts
+the crate uses. Lines against v1: production +330 (plan 370), test +1,545 (plan 820), other +150 (plan 60).
+
+Departures the review accepted: the reaper wakes every `C` with nothing to reap (it writes nothing); `certifies`
+counts publishes that moved `durable`; `checkpoint_wanted` is read at the start of a pass; a v1 test moved its kill
+time to keep testing the bump; `RealStorage::fs_type` makes a relative path absolute (a missing relative directory
+opened as `Unknown` and skipped the refusal); the `minimal tokio` script starts from the workspace lock.
+
+| Review finding (Fable; no blocker, no major) | Fix |
+|---|---|
+| Minor 1. `visible()` doc says "record a read would reach" | Reworded to spec 10; points to `latest()` |
+| Minor 2. `checkpoint_wanted` read at pass start can cost one extra `Checkpoint` | Accepted: at most one per `C`, inside L; clearing it after the write could drop a later request |
+| Minor 3. The `AtOrAfter` clamp to the first kept segment has no guard | Gate 3 unit C's test guards it; teeth row added |
+| Minor 4. `tokio-floor.sh` resolved every other dependency fresh | The copy starts from the workspace lock |
+| Nits 5 to 9 | Mount-order case documented; the rest accepted as they are |
