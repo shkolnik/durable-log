@@ -286,7 +286,7 @@ replay_cell() {
     "$WORK/rp-replay.img,cache=unsafe" "$WORK/rp-cow.img,cache=unsafe" || rc=$?
   rm -f "$WORK/rp-data.img" "$WORK/rp-log.img" "$WORK/rp-replay.img" "$WORK/rp-cow.img" "$WORK/run-replay.sh"
   tr -d '\r' < "$log" > "$log.txt"
-  points=$(grep -c '^POINT ' "$log.txt" || true)
+  points=$(grep -cE '^POINT (ok|FAIL) ' "$log.txt" || true)
   failed=$(grep -c '^POINT FAIL' "$log.txt" || true)
   generation=$(grep '^POINT FAIL' "$log.txt" | grep -c 'generation rule' || true)
   {
