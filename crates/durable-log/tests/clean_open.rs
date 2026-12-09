@@ -981,6 +981,30 @@ fn torn_table_entry_makes_it_a_crash_state() {
     fx.close().unwrap();
 }
 
+/// Condition b: a close mark that does not certify the last position of the walk. Built by hand: a record where the
+/// close mark was, then the same close mark after it, so the mark still ends the prefix (a) but certifies the record
+/// before. The inspector names b, and the open is a crash open.
+#[test]
+fn mark_that_does_not_certify_the_last_record_is_a_crash_state() {
+    let mut fx = create(24, opts(MIB));
+    fx.appends(3);
+    fx.close().unwrap();
+    assert_eq!(fx.reason(), None, "clean before the forgery");
+    let (seg, at) = fx.close_mark();
+    let mark = fx.frames().pop().expect("the close mark");
+    let salt = fx.salt();
+    let mut forged = main_frame(salt, 1, mark.generation, 4, b"after the mark's position");
+    forged.extend(main_frame(salt, 3, mark.generation, 1, &mark.payload));
+    fx.forge(&seg_path(seg), at, &forged);
+    assert_eq!(fx.close_mark(), (seg, at + forged.len() as u64 - MARK), "the mark still ends the prefix");
+    assert!(fx.reason().is_some_and(|r| r.starts_with("b:")), "{:?}", fx.reason());
+    fx.reopen(opts(MIB)).unwrap();
+    assert!(!fx.info().opened_clean);
+    assert_eq!(fx.generation(), 2);
+    fx.close().unwrap();
+    fx.assert_acked("after the crash open");
+}
+
 /// Dropping the last handle without `close`, then a process exit before the mark: a crash open. Waits for unit B
 /// (`close.before_mark`).
 #[test]
