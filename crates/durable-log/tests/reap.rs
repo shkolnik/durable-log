@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -75,6 +77,11 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let _ = tx.send(f());
     });
     rx.recv_timeout(HANG).expect("hung")
+}
+
+/// Polls `f` once with a waker that does nothing: `Pending` shows it ran up to a wait and waits there.
+fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// `(reap id, offset, len, expiry)` of a `ReapRef` frame.
@@ -725,15 +732,16 @@ fn expires_at_enforced_on_append() {
 fn large_body_gets_dedicated_segment() {
     let fx = open(9);
     fx.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
-    let j = fx.j().clone();
-    let large = fx.rt.spawn(async move { j.append(bytes(1, LARGE), Class::Reapable).await });
+    // Polled once: the append is admitted and queued for the writer, and it waits for its reply.
+    let mut large = Box::pin(fx.j().append(bytes(1, LARGE), Class::Reapable));
+    assert!(poll_once(large.as_mut()).is_pending(), "the large append returned before its segment was filled");
     fx.env.failpoints.wait_until_held("preparer.after_fill");
     // Other appends do not wait for the dedicated segment's fill.
     let small = fx.reap(bytes(2, 64));
     let durable = fx.append(bytes(3, 64), Class::Durable);
-    assert!(!large.is_finished());
+    assert!(poll_once(large.as_mut()).is_pending(), "the large append returned before its segment was filled");
     fx.env.failpoints.release("preparer.after_fill");
-    let p = fx.block(large).unwrap().expect("the large append");
+    let p = fx.block(large).expect("the large append");
     assert!(p > durable);
     let got = fx.read_all();
     let got: Vec<_> = got.iter().map(|r| (r.position, r.class, r.bytes.len())).collect();
@@ -971,10 +979,11 @@ fn internal_frames_during_reap_wait_do_not_overfill_main() {
         |frames: &[ScannedFrame]| frames.iter().filter(|f| f.segment == 1 && f.kind == ScannedKind::Checkpoint).count();
     let before = checkpoints(&fx.cache_frames());
     // The main room check passes; the body needs reap spare 2, so the writer waits for it.
-    let j = fx.j().clone();
     let body = bytes(999, 60 * KIB);
     let expected = body.clone();
-    let task = fx.rt.spawn(async move { j.append(body, Class::Reapable).await });
+    // Polled once: the append is admitted and queued for the writer, and it waits for its reply.
+    let mut task = Box::pin(fx.j().append(body, Class::Reapable));
+    assert!(poll_once(task.as_mut()).is_pending(), "the reapable append returned before its reap spare");
     wait_for("the writer to wait for a reap spare", || fx.j().info().spare_waits == 1);
     // Clock steps make the sync and the reaper ask for `Checkpoint` frames, which the waiting writer writes into
     // main segment 1. The reap preparer is held, and the writer, waiting for its spare, parks on the clock instead.
@@ -991,9 +1000,9 @@ fn internal_frames_during_reap_wait_do_not_overfill_main() {
         fx.step_with(IDLE_SLEEPERS, SECOND);
     }
     assert_eq!(checkpoints(&fx.cache_frames()), before + 1, "a second Checkpoint frame during the wait");
-    assert!(!task.is_finished());
+    assert!(poll_once(task.as_mut()).is_pending(), "the reapable append returned before its reap spare");
     fx.env.failpoints.release("preparer.after_fill");
-    let p = fx.block(task).unwrap().expect("the reapable append");
+    let p = fx.block(task).expect("the reapable append");
     // The preparers finish their new spares and park, so no temporary file is renamed while the files are listed.
     fx.wait_sleepers(IDLE_SLEEPERS);
     let main = Path::new(DIR).join("main");
