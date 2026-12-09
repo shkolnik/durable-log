@@ -15,6 +15,7 @@ mod follow;
 mod inspect;
 mod journal;
 mod open;
+mod open_clean;
 mod preparer;
 mod read;
 mod reap;

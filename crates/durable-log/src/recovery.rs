@@ -1,4 +1,4 @@
-//! Recovery (spec 8, steps 2-8; step 1 is the caller's lock, step 9 is in `open.rs`).
+//! Recovery (spec 8, steps 2-7 and step 8's plan; step 1 is the caller's lock, steps 8 and 9 are in `open.rs`).
 //!
 //! In `Mode::Repair` nothing changes before step 6 except the table rewrite of step 2. In `Mode::Inspect` nothing
 //! changes at all, and every problem is collected instead of returned.
@@ -53,11 +53,13 @@ pub(crate) struct Recovered {
     pub reap_activated: BTreeMap<u64, i64>,
     /// The highest `activated_at` among `reap_activated`, or 0: a journal clock reading too (spec 9).
     pub reap_clock: i64,
+    /// Step 8's plan: `(id, path)` of the reap segments to unlink (covered by `reaped_through`, never activated, or
+    /// with a torn activation). Recovery only decides; `open::reap_leftovers` unlinks them after the recovery sync.
+    pub reap_delete: Vec<(u64, PathBuf)>,
     /// The valid prefix ends with the close-marked `Checkpoint` of a clean close, so its clock reading is the time
     /// the previous run stopped (spec 9). Read only through `was_clean`; gate 2 unit D replaces it with `tail`.
     clean_close: bool,
     /// Whether the previous run stopped cleanly, and if not, why (spec 8, "Clean or crash").
-    #[expect(dead_code, reason = "gate 2 unit 0b dispatches on it")]
     pub tail: TailState,
     /// `(id, size)` of the valid spares after E's segment, for a clean open to keep.
     #[expect(dead_code, reason = "gate 2 unit D uses it")]
@@ -475,8 +477,9 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         if let Err(e) = hit(&env.failpoints, "recovery.after_sync") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
-        reap_cleanup(env, &dir.join(REAP_DIR), &reap, &reap_delete)?;
     }
+    // Step 8 runs in open (`reap_leftovers`), after this sync and never before it.
+    let reap_delete = reap_delete.into_iter().map(|id| (id, reap.segs[&id].path.clone())).collect();
 
     Ok(Recovered {
         salt,
@@ -489,6 +492,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         reap_next_id,
         reap_activated,
         reap_clock,
+        reap_delete,
         clean_close: end.is_some() && walk.closed,
         tail: TailState::Crash(CrashReason::NoCloseMark),
         later_spares: Vec::new(),
@@ -690,20 +694,6 @@ fn refs_before(segs: &BTreeMap<u64, Seg>, start: u64, salt: u64, ctx: &mut Ctx) 
     let mut walk = Walk::new(salt, nothing_certified(), Some(stop));
     let end = walk.run(segs, 1, ctx)?;
     Ok((end == stop).then(|| walk.refs.iter().map(|r| r.r.reap_id).collect()))
-}
-
-/// Step 8: unlink the reap segments `delete` names (covered by `reaped_through`, never activated, or with a torn
-/// activation), then fsync `reap/`.
-fn reap_cleanup(env: &Env, reap_dir: &Path, reap: &ReapDir, delete: &[u64]) -> Result<()> {
-    let storage = &*env.storage;
-    for id in delete {
-        let path = &reap.segs[id].path;
-        storage.remove_file(path).map_err(io_err(path))?;
-    }
-    if !delete.is_empty() {
-        storage.sync_dir(reap_dir).map_err(io_err(reap_dir))?;
-    }
-    Ok(())
 }
 
 /// The state in a segment's opening frame (a `Checkpoint` or `GenerationStart`), if it is valid.
