@@ -200,11 +200,12 @@ fn checkpoint(shared: &Shared, writer: &WriterHandle, req: CheckpointReq) -> boo
     }
     match rx.recv() {
         Ok(InternalReply::Written(_)) => true,
-        // `Closed` is never sent yet; until gate 2 unit B it counts as `NoRoom`.
-        Ok(InternalReply::NoRoom | InternalReply::Unchanged | InternalReply::Closed) => {
+        Ok(InternalReply::NoRoom | InternalReply::Unchanged) => {
             shared.counters.skipped_checkpoints.fetch_add(1, Ordering::Relaxed);
             true
         }
+        // After the close mark the writer writes nothing more (spec 12); nothing was skipped.
+        Ok(InternalReply::Closed) => true,
         Err(_) => fail_msg(shared, "the writer dropped a Checkpoint request"),
     }
 }

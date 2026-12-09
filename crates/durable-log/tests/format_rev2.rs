@@ -482,8 +482,10 @@ fn walk_does_not_enter_a_segment_of_a_later_generation_without_its_start() {
     for first in ["zeros", "record", "generation start"] {
         let mut fx = Fx::create(41, small_segments());
         let a = fx.append(vec![1u8; 524_100]);
-        // E lies in the last bytes of segment 1: the next open's `GenerationStart` goes to a new segment.
-        let b = fx.append_durable(vec![2u8; 524_000]);
+        // E lies in the last bytes of segment 1: the next open's `GenerationStart` goes to a new segment. The data
+        // area keeps 128 bytes after b, so the sync's `Checkpoint` (96) still fits there; with less, the writer would
+        // roll to the spare for it (spec 5.2) and the open would find room in segment 2.
+        let b = fx.append_durable(vec![2u8; 523_896]);
         fx.kill();
         fx.env.failpoints.set("open.after_activate", FailAction::Hold, 0);
         let env = fx.env.after_crash(&fx.sim);

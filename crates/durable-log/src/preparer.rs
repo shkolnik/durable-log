@@ -780,10 +780,6 @@ impl Preparer {
     /// Asks the thread for one short segment with the next main id, ahead of queued fills (spec 5.2, 12: the close
     /// mark when there is neither room nor a ready spare). Main preparers only. The receiver gets the segment,
     /// `DiskFull`, or `Stopped`.
-    #[cfg_attr(
-        not(all(test, feature = "fault-injection")),
-        expect(dead_code, reason = "gate 2 unit B calls it at close")
-    )]
     pub fn request_short(&self) -> std::sync::mpsc::Receiver<Result<Spare, SpareError>> {
         debug_assert!(self.shared.reap.is_none(), "short segments are main segments");
         let (tx, rx) = std::sync::mpsc::channel();

@@ -882,7 +882,16 @@ fn reopen_reads_bounded() {
 
 #[test]
 fn open_on_full_disk_is_nospace() {
-    let mut fx = create(24, small_segments());
+    // No spare: spare 2's fill fails on a full disk. With one ready, the close mark would go behind its opening
+    // `Checkpoint` instead of into the reserve (spec 5.2), and the reopen would not need a new segment.
+    let (env, sim, clock) = TestEnv::sim(24);
+    env.failpoints.set("preparer.after_fill", FailAction::Hold, 1);
+    let journal = Journal::open_with(DIR, small_segments(), &env).expect("create");
+    let mut fx = Fx { seed: 24, env, sim, clock, rt: rt(), journal: Some(journal) };
+    let fp = fx.env.failpoints.clone();
+    bounded(move || fp.wait_until_held("preparer.after_fill"));
+    fx.sim.fail_next(SimOp::SyncData, "00000000000000000002.seg.tmp", std::io::ErrorKind::StorageFull);
+    fx.env.failpoints.release("preparer.after_fill");
     // Fill segment 1's data area exactly: nothing but the reserved tail is left.
     for i in 0..15u8 {
         fx.append(vec![i; 65_536 - 28]);
@@ -1056,8 +1065,9 @@ fn failed_tail_zeroing_sync_then_power_loss_opens() {
 fn generation_start_lost_after_spare_activation() {
     let mut fx = create(901, small_segments());
     let a = fx.append(vec![1u8; 524_100]);
-    // E lies in the last bytes of segment 1: the next `GenerationStart` must go to a new spare.
-    let b = fx.append_durable(vec![2u8; 524_000]);
+    // E lies in the last bytes of segment 1: the next `GenerationStart` must go to a new spare. The data area keeps
+    // 128 bytes after b, so the sync's `Checkpoint` (96) still fits there (spec 5.2).
+    let b = fx.append_durable(vec![2u8; 523_896]);
     fx.kill();
     fx.env.failpoints.set("open.after_activate", FailAction::Hold, 0);
     let env = fx.env.after_crash(&fx.sim);
@@ -1100,7 +1110,7 @@ fn generation_start_in_new_spare_crash_sweep() {
         loop {
             let mut fx = create(900, small_segments());
             let a = fx.append(vec![1u8; 524_100]);
-            let b = fx.append_durable(vec![2u8; 524_000]);
+            let b = fx.append_durable(vec![2u8; 523_896]);
             fx.kill();
             fx.sim.crash_at_op(n, if power_loss { Crash::PowerLoss(n) } else { Crash::Kill });
             let r = fx.reopen(small_segments());
