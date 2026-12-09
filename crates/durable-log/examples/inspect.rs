@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         println!("header main id {id} version {version}");
     }
     println!("certified {} last {}", show(report.certified), show(report.last));
+    println!("trimmed-through {} first-kept {}", report.trimmed_through, show(report.first_kept));
     println!(
         "frames open-marks {} close-marks {} withdrawn {} trimmed {}",
         report.open_marks, report.close_marks, report.withdrawn, report.trimmed

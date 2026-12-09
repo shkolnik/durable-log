@@ -23,7 +23,7 @@ use crate::position::{Generation, Position};
 use crate::preparer::{Ids, Preparer, Spare, SpareError, make_short};
 use crate::read::ReadState;
 use crate::reap::{ReaperOpts, run_reaper};
-use crate::recovery::{Mode, Recovered, TailState, recover};
+use crate::recovery::{Mode, Recovered, TailState, recover, unlink_trim_leftovers};
 use crate::state::{
     Catalog, DirtyFile, FrameAt, Lifecycle, ReapBook, SegMeta, Shared, SyncOpts, Visible, WriterHandle,
 };
@@ -271,6 +271,9 @@ fn crash_open(
     fs: FsInfo,
     rec: Recovered,
 ) -> Result<Journal> {
+    // Step 8, after recovery's step 7 sync and never before it: that sync is what makes durable a `Trimmed` frame
+    // the walk accepted from the page cache alone (review round 1, B1). Trim leftovers first, then the reap side.
+    unlink_trim_leftovers(&env, &dir.join(MAIN_DIR), &rec.trim_leftovers)?;
     reap_leftovers(&env, dir, &rec, None)?;
     let clock_start = start_reading(&env, &options, &rec);
     // Spec 5.5: higher than any generation in the table or on disk; the table entry is synced first.
@@ -372,7 +375,7 @@ pub(crate) struct Boot {
     pub active: Spare,
     /// The writer's frontier in `active`: the end of the last frame the open wrote, synced.
     pub end_offset: u64,
-    /// The writer's certified state.
+    /// The writer's certified state. Its `trimmed_through` is the trim floor readers start from.
     pub certified: CheckpointState,
     /// A main preparer the open already started (it took a spare from it), or `None`: `start_threads` then starts
     /// one with `kept_spares` as ready, at the id after `active` and the kept spares.
@@ -501,7 +504,7 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
                 generation: st.generation,
                 first_seq: st.next_seq,
                 size: spare.size,
-                activated_at: 0,
+                activated_at: now,
             });
             (true, spare, HEADER_LEN)
         }
@@ -597,7 +600,7 @@ pub(crate) fn start_threads(
         book.visible_pos = last;
         book.visible_at = FrameAt { segment_id: active.id, end_offset: end };
     }
-    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog, trimmed_through: 0 });
+    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog, trimmed_through: certified.trimmed_through });
     shared.visible.send_replace(Visible { last, segment_id: active.id, end_offset: end });
     // Everything up to E was synced by recovery (or by the clean open), and the opening frame certifies it.
     shared.durable.send_modify(|d| d.durable = last);

@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use durable_log::{Crash, OpenMode, SimOp, SimStorage, Storage, StorageFile};
+use durable_log::{Crash, OpenMode, SimOp, SimStorage, Storage, StorageFile, UnlinkLoss};
 
 const SECTOR: usize = 512;
 
@@ -582,4 +582,44 @@ fn power_loss_can_extend_with_zeros() {
     }
     assert!(extended > 0, "no seed extended the file with zeros");
     assert!(short > 0, "no seed kept the old length");
+}
+
+/// Spec 8.5c: a power loss may keep any subset of the unlinks a directory sync did not cover, in any order.
+/// `AnySubset` gives that: over the seeds, some keep a later unlink and drop an earlier one. `Prefix`, like every
+/// other directory operation, never does.
+#[test]
+fn power_loss_any_subset_of_unlinks() {
+    const FILES: u64 = 6;
+    let name = |i: u64| format!("/j/{i:02}");
+    let state = || {
+        let sim = sim_with_dir();
+        for i in 1..=FILES {
+            sim.open(Path::new(&name(i)), OpenMode::CreateNew).unwrap().sync_data().unwrap();
+        }
+        sim.sync_dir(Path::new("/j")).unwrap();
+        // Lowest first, as a trim unlinks; no directory sync after them.
+        for i in 1..=FILES {
+            sim.remove_file(Path::new(&name(i))).unwrap();
+        }
+        sim
+    };
+    let gone =
+        |sim: &SimStorage| (1..=FILES).filter(|&i| !sim.exists(Path::new(&name(i))).unwrap()).collect::<Vec<_>>();
+    // A later unlink kept while an earlier one was lost: the files gone are not 1..=n.
+    let out_of_order = |g: &[u64]| g.iter().enumerate().any(|(k, &i)| i != k as u64 + 1);
+    let mut any_out_of_order = 0;
+    for seed in 0..seeds() {
+        let sim = state();
+        sim.power_loss_with(seed, UnlinkLoss::AnySubset);
+        let g = gone(&sim);
+        let again = state();
+        again.power_loss_with(seed, UnlinkLoss::AnySubset);
+        assert_eq!(gone(&again), g, "seed {seed}: not deterministic");
+        any_out_of_order += usize::from(out_of_order(&g));
+
+        let sim = state();
+        sim.power_loss_with(seed, UnlinkLoss::Prefix);
+        assert!(!out_of_order(&gone(&sim)), "seed {seed}: Prefix kept {:?}", gone(&sim));
+    }
+    assert!(any_out_of_order > 0, "no seed kept a later unlink and dropped an earlier one");
 }

@@ -35,6 +35,13 @@ pub struct InspectReport {
     pub withdrawn: u64,
     /// `Trimmed` frames in the valid prefix.
     pub trimmed: u64,
+    /// The trim floor (R10): main segments with an id at or below it were dropped on purpose. 0 if nothing was
+    /// trimmed. Leftovers at or below it (a crash came between the marker and the unlink) have the state
+    /// `"trimmed"`; the next open removes them.
+    pub trimmed_through: u64,
+    /// The lowest position that can still be read: the first position of the lowest kept segment. `None` if
+    /// nothing was trimmed.
+    pub first_kept: Option<Position>,
     /// How the last run stopped, as the next open would decide (spec 8, "Clean or crash"): `"clean"` (the next
     /// open continues the generation) or `"crash"` (it starts a new one).
     pub state: &'static str,
@@ -50,6 +57,7 @@ pub struct SegmentReport {
     pub kind: &'static str,
     pub id: u64,
     /// `"activated"`, `"beyond-prefix"` (activated, after the end of the valid prefix), `"spare"` or `"damaged"`;
+    /// for a main segment also `"trimmed"` (a trim leftover at or below `trimmed_through`; the next open deletes it);
     /// for a reap segment also `"reaped"` (a `Reaped` frame covers it; the next open deletes it). Reap problems
     /// (a `ReapRef` without its body, a damaged header) are in `problems`.
     pub state: &'static str,
@@ -114,6 +122,8 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
         close_marks: rec.counts.close_marks,
         withdrawn: rec.counts.withdrawn,
         trimmed: rec.counts.trimmed,
+        trimmed_through: rec.trimmed_through,
+        first_kept: rec.catalog.first_kept(),
         state,
         crash_reason,
     })

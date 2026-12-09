@@ -254,6 +254,49 @@ pub enum TestFrame<'a> {
         len: u32,
         expiry: i64,
     },
+    /// A `Trimmed { through }` frame (48 bytes) with a zero clock reading.
+    Trimmed {
+        generation: u64,
+        through: u64,
+    },
+}
+
+/// Test state a running journal cannot make: rewrites the `Checkpoint` or `GenerationStart` frame at `offset` in
+/// main segment `segment`, through `storage`, with its `trimmed_through` set to `through` and everything else kept.
+/// Panics if no such frame is there.
+pub fn set_trimmed_through(
+    storage: &dyn Storage,
+    dir: &Path,
+    segment: u64,
+    offset: u64,
+    through: u64,
+) -> std::io::Result<()> {
+    use crate::format::frame::{MainFrame, Payload, PayloadParse, decode_payload, encode_main};
+    let salt = read_salt(storage, dir)?;
+    let path = dir.join(MAIN_DIR).join(segment_name(segment));
+    let file = storage.open(&path, OpenMode::ReadWrite)?;
+    let mut head = [0u8; FRAME_HEAD];
+    file.read_exact_at(&mut head, offset)?;
+    let HeadParse::Frame { kind, len, generation, seq, .. } = parse_head(&head, false) else {
+        panic!("no frame at {offset} of segment {segment}");
+    };
+    let mut payload = vec![0u8; len as usize];
+    file.read_exact_at(&mut payload, offset + FRAME_HEAD as u64)?;
+    assert!(check_frame(salt, &head, &payload), "a damaged frame at {offset} of segment {segment}");
+    let payload = match decode_payload(kind, &payload) {
+        PayloadParse::Ok(Payload::Checkpoint(mut s)) => {
+            s.trimmed_through = through;
+            Payload::Checkpoint(s)
+        }
+        PayloadParse::Ok(Payload::GenerationStart(mut g)) => {
+            g.state.trimmed_through = through;
+            Payload::GenerationStart(g)
+        }
+        _ => panic!("no Checkpoint or GenerationStart at {offset} of segment {segment}"),
+    };
+    let mut buf = Vec::new();
+    encode_main(salt, &MainFrame { generation, seq, payload }, &mut buf);
+    file.write_all_at(&buf, offset)
 }
 
 /// Test damage that a CRC cannot catch: writes `frame`, encoded with the journal's salt, at `offset` in main
@@ -276,6 +319,10 @@ pub fn overwrite_main_frame(
         TestFrame::ReapRef { generation, seq, reap_id, offset, len, expiry } => {
             let r = crate::format::frame::ReapRef { reap_id, offset, len, expiry };
             MainFrame { generation, seq, payload: Payload::ReapRef(r) }
+        }
+        TestFrame::Trimmed { generation, through } => {
+            let t = crate::format::frame::Trimmed { through, clock_reading: 0 };
+            MainFrame { generation, seq: 0, payload: Payload::Trimmed(t) }
         }
     };
     let mut buf = Vec::new();
