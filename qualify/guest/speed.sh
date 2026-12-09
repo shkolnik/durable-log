@@ -46,20 +46,26 @@ load_start() {
   sleep 5
 }
 
-# Stops each writer and its current dd by exact PID, after reading its command line; waits; deletes the files.
+# Stops each writer and its current dd by exact PID, after reading its command line; waits; deletes the files. The
+# writer is stopped first, so it cannot start a new dd between the read of its children and its kill. A child read
+# just after its fork, before it ran dd, still shows the writer's command line; it is killed too.
 load_stop() {
   killed=""
   for p in $LOAD_PIDS; do
     cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null)
     case "$cmd" in
       "sh -c while :; do dd if=/dev/zero of=$1/f"*)
+        kill -STOP "$p"
         kids=$(cat "/proc/$p/task/$p/children" 2> /dev/null)
-        kill "$p"
-        killed="$killed $p"
         for k in $kids; do
           kc=$(tr '\0' ' ' < "/proc/$k/cmdline" 2> /dev/null)
-          case "$kc" in "dd if=/dev/zero of=$1/f"*) kill "$k"; killed="$killed $k" ;; esac
+          case "$kc" in
+            "dd if=/dev/zero of=$1/f"* | "sh -c while :; do dd if=/dev/zero of=$1/f"*) kill "$k"; killed="$killed $k" ;;
+          esac
         done
+        kill "$p"
+        kill -CONT "$p"
+        killed="$killed $p"
         ;;
       *) q "load: skip $p: $cmd" ;;
     esac
