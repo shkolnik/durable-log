@@ -1818,8 +1818,8 @@ runs its changed test files 200 times under parallel load before its pull reques
 
 Built as planned: unit 0, then A (trim calls), B (recovery), C (readers) and D (drivers) in parallel worktrees,
 merged `--no-ff` (#14, `d85b00b`). All gate checks passed from a clean clone, with `crash_sim` at 20,000 seeds
-with and without reapable records. All 23 teeth rows fail as named (the table grew from 20: two rows for the new
-driver, and row 2 split in two). Lines against gate 2: production +601 (plan 620), test +3,552 (plan 1,510).
+with and without reapable records. All 23 teeth rows fail as named (21 rows, though the acceptance line said 20,
+plus two for the new driver). Lines against gate 2: production +601 (plan 620), test +3,552 (plan 1,510).
 
 Departures the review accepted: recovery takes `reaped_through` and the clock only from accepted frames, so step 3's
 frame is a lower bound; a floor at or above E's segment is `Corrupt`; a reader below the floor takes a new snapshot
