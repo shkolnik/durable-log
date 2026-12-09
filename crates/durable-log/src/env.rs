@@ -19,7 +19,6 @@ pub(crate) struct Env {
     pub threads: Arc<ThreadTracker>,
     /// The size of a short segment (spec 5.2): `SHORT_SEGMENT`, or smaller in tests. Users take
     /// `min(short_segment, options.segment_size)`.
-    #[expect(dead_code, reason = "gate 2 unit C uses it")]
     pub short_segment: u64,
 }
 
