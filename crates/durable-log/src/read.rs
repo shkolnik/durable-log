@@ -26,14 +26,21 @@ use crate::storage::{OpenMode, StorageFile};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[non_exhaustive]
 pub enum Start {
-    /// The oldest record in the journal.
+    /// The oldest record in the journal: after a trim, the first kept one.
     Beginning,
-    /// The record at this position, then the ones after it.
+    /// The record at this position, then the ones after it. An error if the position was lost, trimmed or never
+    /// issued.
     At(Position),
-    /// The records after this position.
+    /// The records after this position. An error like `At`, except that the position just below the trim floor
+    /// reads on.
     After(Position),
     /// The first record at or after this position in journal order; a position that was lost, trimmed or never
     /// issued is not an error (spec 10).
+    ///
+    /// The cursor for "continue from here" when the consumer does not need to notice loss: store the last position
+    /// handled, and resume with the position after it (`Position::from_parts(g, s + 1)`). A position beyond the end
+    /// gives an empty batch, and a follower waits there. A consumer that must notice a lost or trimmed position uses
+    /// `At` or `After`, or compares the generation of the first record it gets with the one it stored.
     AtOrAfter(Position),
 }
 
@@ -41,6 +48,7 @@ pub enum Start {
 /// alone is larger than `max_bytes`; a `max_records` of 0 counts as 1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Limits {
+    /// The number of records.
     pub max_records: usize,
     /// The sum of the records' byte lengths.
     pub max_bytes: usize,
@@ -56,17 +64,21 @@ impl Default for Limits {
 /// Records read, oldest first, and where to continue.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Batch {
+    /// The records, in position order.
     pub records: Vec<Record>,
-    /// `After` the last record the batch passed, returned or skipped (an expired or reaped reapable record); the
-    /// start itself when it passed none.
+    /// `After` the last record the batch passed, returned or skipped (an expired or reaped reapable record, or a
+    /// position an observer panic burned); the start itself when it passed none.
     pub next: Start,
 }
 
 /// One record as read.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Record {
+    /// Where the record sits in the journal.
     pub position: Position,
+    /// The class it was appended with.
     pub class: Class,
+    /// The record as appended.
     pub bytes: Vec<u8>,
     /// Whether the record was certified durable when it was read.
     pub durable: bool,
@@ -516,7 +528,7 @@ impl Walk<'_> {
                     }
                     expected += 1;
                 }
-                // Nothing writes `Trimmed` before gate 3; skipped like the other internal frames.
+                // Internal frames hold no position; a read skips them.
                 Payload::Checkpoint(_) | Payload::Reaped(_) | Payload::Trimmed(_) => {}
                 Payload::GenerationStart(start) => {
                     if generation.is_some_and(|g| frame_gen < g) || start.first_seq != expected {

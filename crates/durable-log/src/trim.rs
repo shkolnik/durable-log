@@ -47,16 +47,29 @@ impl Journal {
     ///
     /// `position` is taken by its order only, so a lost, unknown-generation or already trimmed position is accepted.
     /// A position above the next seq to be issued in the current generation, or in a generation above the table's
-    /// last, is `UnknownPosition` and nothing is trimmed. The active segment and the segment that holds the end of
-    /// the certified prefix are never dropped. Returns `NoSpace` when there is no room for the `Trimmed` marker, and
-    /// `Closed` or `Failed` as appends do.
+    /// last, is `UnknownPosition` and nothing is trimmed. The next seq itself is accepted: it drops everything that
+    /// can be dropped. The active segment and the segment that holds the end of the certified prefix are never
+    /// dropped. Returns `NoSpace` when there is no room for the `Trimmed` marker, and `Closed` or `Failed` as appends
+    /// do. An I/O error returns `Failed` with that cause. It fails the journal too, unless a `close` had already
+    /// committed: then only the trim fails, and the next open removes what is left.
+    ///
+    /// The grain is a whole segment: a call that can drop nothing returns a report with `segments_removed` 0. The
+    /// marker is synced before the first file is removed, so a crash leaves the old history or the trimmed one,
+    /// and the next open finishes the trim. Afterwards reads below the new floor return `Trimmed`, and
+    /// [`TrimReport::first_kept`] is the position to read on from with `Start::AtOrAfter`.
     pub fn trim_before(&self, position: Position) -> Result<TrimReport> {
         trim(&self.inner, Target::Before(position))
     }
 
-    /// Drops the oldest whole main segments whose every record is older than `age` in journal time (spec 10): a
+    /// Drops the oldest whole main segments whose every record is at least `age` old in journal time (spec 10): a
     /// segment goes when the segment after it was activated at least `age` ago. Blocking: tokio callers wrap it in
     /// `spawn_blocking`. The other rules and errors are those of [`Journal::trim_before`].
+    ///
+    /// A record is kept for at least `age`, and at most `age` plus the time its segment and the next took to fill.
+    /// Journal time never goes back but follows the system clock forward: a forward step of the system clock makes
+    /// every later call drop early, by the size of the step. A consumer that must not lose a record to a clock step
+    /// uses [`Journal::trim_before`]. `Duration::ZERO` drops every segment the rules allow; `Duration::MAX` drops
+    /// nothing.
     pub fn trim_older_than(&self, age: Duration) -> Result<TrimReport> {
         trim(&self.inner, Target::OlderThan(age))
     }
