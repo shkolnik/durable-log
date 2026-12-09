@@ -341,7 +341,8 @@ fn crash_between_marker_and_unlink_is_finished_at_open() {
     fx.env.failpoints.set("trim.after_sync", FailAction::Hold, 0);
     let trim = fx.trim_before_bg(first5);
     fx.held("trim.after_sync");
-    assert_eq!(fx.ids(), (1..=6).collect::<Vec<_>>(), "nothing unlinked before the kill");
+    // The preparer may hold a ready spare (segment 7) as well; it is not part of the trim.
+    assert!((1..=6).all(|id| fx.exists(id)), "nothing unlinked before the kill: {:?}", fx.ids());
     fx.kill(&["trim.after_sync"]);
     let _ = trim.join().unwrap();
     fx.reopen().unwrap();
@@ -374,10 +375,16 @@ fn power_loss_before_marker_sync_trims_nothing() {
     for seed in 0..12 {
         let (mut fx, _) = six_segments(seed, false);
         let first5 = fx.first_pos(5);
+        // The writer kicks the sync thread right after the frame (spec 5.4), so the frame is usually synced before
+        // the trim reaches `trim.after_frame`. Hold the sync thread after its capture to keep the frame unsynced.
+        fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
         fx.held("trim.after_frame");
-        fx.power_loss(seed, &["trim.after_frame"]);
+        fx.held("sync.after_capture");
+        let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
+        assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "seed {seed}: the frame is not synced");
+        fx.power_loss(seed, &["trim.after_frame", "sync.after_capture"]);
         let _ = trim.join().unwrap();
         let kept = fx.frames().iter().any(|f| f.kind == ScannedKind::Trimmed);
         fx.reopen().unwrap();
