@@ -1,8 +1,10 @@
-# Phase 0 write-speed benchmark
+# Write-speed benchmark
 
-Measures append latency and throughput for several stores under the same workload, to decide whether to build this
-crate. The brief is `CLAUDE.md` section 2; results go to `docs/results/phase0-write-speed.md`. Gate 6 adds
-`durable-log-crate`, the crate itself, for the acceptance check in spec section 16.
+Measures append latency and throughput for several stores under the same workload. Phase 0 used it to decide
+whether to build this crate (`CLAUDE.md` section 2, `docs/results/phase0-write-speed.md`). Gate 6 of v1 added
+`durable-log-crate`, the crate itself, for the acceptance check in spec section 16. Version 0.2 adds the
+measurements of spec section 21: open time, the crate's sync timing, fill rate and spare waits, and idle writes
+(see "Version 0.2 measurements" below).
 
 ## Stores
 
@@ -23,11 +25,12 @@ fsync runs on a tokio worker. `durable-log-crate` calls the crate's async API st
 crate queues the record for its own writer thread and awaits the reply, and a barrier awaits the published durable
 position; its syncs run on its own sync thread.
 
-`durable-log-crate` counts its syncs but does not time them. Its `syncs` is the change in `Info::syncs` across the
-measured window: sync passes that synced at least one file. A pass may call `fdatasync` on more than one file, and
-the count includes the short passes that sync a `Checkpoint` frame after a barrier, so expect about two passes per
-barrier on top of the timer ticks. Spare-segment syncs by the preparer are not counted. For this store the JSON has
-`sync_duration` and `exposure` with `n = 0` and both overlap fields at 0, and the report prints `-` for them.
+The bench does not time the syncs of `durable-log-crate`; the crate times them itself. Its `syncs` is the change in
+`Info::syncs` across the measured window: sync passes that synced at least one file. A pass may call `fdatasync` on
+more than one file, and the count includes the short passes that sync a `Checkpoint` frame after a barrier, so
+expect about two passes per barrier on top of the timer ticks. Spare-segment syncs by the preparer are not counted.
+For this store the JSON has `sync_duration` and `exposure` with `n = 0` and both overlap fields at 0, and the first
+report table prints `-` for them. The crate's own timing is in the run's `info` object (see below).
 `strace -f -c -e trace=fsync,fdatasync` (as in `verify-syncs.sh`) gives the kernel's count.
 
 ## Workload
@@ -67,3 +70,109 @@ Cells: `quiet`; `cpu` (`bench/load/cpu-hogs.sh`, 2 hogs per core on all cores); 
 `bench/load/fsync-load.sh` with 6 writers on the store's filesystem). Store files and load files live under
 `BENCH_DATA` (default `target/bench-data`). The load scripts stop only the PIDs they started, after checking each
 one's command line.
+
+## Version 0.2 measurements
+
+### `run`: settings of `durable-log-crate`, the throttle and the idle mode
+
+- `--segment-mib N` sets `segment_size` (default 32). Below 32 MiB, `max_record` drops to half a segment.
+- `--prefill background|on-open|explicit|explicit-prepared` sets `Options::prefill`. `explicit-prepared` is
+  `Prefill::Explicit` plus a thread of the bench that calls `Journal::prepare()` once after open and then whenever
+  `info().main_spares_ready` is 0 (checked every 10 ms), as a consumer would at a quiet moment.
+- `--rate-mib N` (mode `max` only) holds the appended payload at or below N MiB/s.
+- Mode `idle` (`--clock-checkpoint-secs N`, default: the crate's `reap_interval`): appends 100 reapable records with
+  a 24 h TTL, waits until they are durable and the spares are ready, then appends nothing for `--secs`. Its JSON has
+  `kind: "idle"`, the change in `Info::syncs`, and the `syscw` (write calls) and `wchar` changes from
+  `/proc/self/io`, also per hour.
+
+These settings are refused for other stores, so no result is mislabeled. The run JSON of `durable-log-crate` has
+`segment_mib`, `prefill`, `rate_mib`, and an `info` object read from `Journal::info()` at the start and the end of
+the measured window: `syncs`, `sync_time_total_ms`, `certifies`, `exposure_total_ms`, `spare_waits` and
+`spare_wait_ms` are changes across the window; `sync_time_max_ms` and `exposure_max_ms` are the maxima since open;
+`spare_waits_since_open` and `spare_wait_ms_since_open` include the warm-up, so they show the wait after an open into
+a short segment.
+
+`report` adds three tables to the first one. "Latency by append kind": plain, barrier and all appends as three rows,
+p50 / p99 / p99.9 / max, each p99 over the p99 of `durable-log-nosync` in the same cell, mode and rep, and whether the
+p99 is within 100 ms. The plain row is one reading of the 100 ms target and the all row the other. "Sync timing and
+spare waits": from the `info` object, passes per second, mean and maximum pass time, mean and maximum exposure,
+spare waits. And the open and idle tables below.
+
+### `open`: open time
+
+```sh
+write-speed open --state new|clean|crash-kill|crash-long-tail|crash-short-tail [--segment-mib 32] \
+  [--prefill background|on-open|explicit] [--tail-check probe|scan] --cell LABEL --rep N --dir DIR --out FILE
+write-speed open --has-open-stats   # prints yes or no; exit 0 when the build has the open-stats feature
+```
+
+It builds the state, then times one `Journal::open`. `new`: the directory does not exist. `clean`: 2,000 records of
+the workload, `close`, then the timed open. The crash states run the binary again as a child that appends without
+barriers and is killed with SIGKILL through its `Child` handle (its own PID only): `crash-kill` in the middle of a
+burst after 2,000 records; `crash-long-tail` just after the first rollover, from the first segment into a full-size
+one; `crash-short-tail` with less than 1 MiB of that full-size segment left. The rollover is seen in the journal (the
+ready spare is used, or a new segment file appears), so the states hold whether the first segment is short or not.
+
+JSON (`kind: "open"`): `open_ms`; `wchar_bytes`, the `wchar` change of the process across `open` (every thread, so a
+fill the preparer does inside `open` counts); `first_spare_ready_ms`, from the start of `open` until
+`main_spares_ready >= 1`; `prepare_ms`, one `prepare()` right after open with `--prefill explicit` (the fill rate R is
+the segment size over it); `disk_bytes_after_open`, allocated blocks of the journal once the first spare is ready;
+`disk_bytes_after_rollover` (`new` only), after appends that leave the first segment and the next spare is ready;
+`data_syncs` and `dir_syncs` (null for now, see the last section); `opened_clean` and `child_bytes` as checks.
+
+The feature `open-stats` (`cargo build --release -p write-speed --features open-stats`) turns on the crate's
+`fault-injection` feature for the storage counters and the full tail scan. Latency runs use the build without it.
+
+### The v1 comparison: `bench/open-v1`
+
+A small crate with a workspace and a lock file of its own, listed under `[workspace] exclude` in the root manifest,
+so the main lock file never holds v1. It depends on `target/v1-src/crates/durable-log`, a `git worktree` of the v1
+merge commit `e1162a0` that `run-open.sh` adds when `STORES` names `durable-log-v1` and removes on exit. Its binary
+takes the `open` flags for `new`, `clean` and `crash-kill` and writes `open_ms` and `wchar_bytes`. CI and
+`cargo deny` do not see it; `run-open.sh` runs `cargo clippy -- -D warnings` on it before the first cell. The build
+goes to `target/open-v1`.
+
+### Scripts
+
+`bench/run-open.sh OUTDIR [REPS]` runs `open` over cells x stores x segment sizes x states x prefill modes x tail
+checks. `bench/run-fill.sh OUTDIR [REPS]` runs, per cell x segment size, one `open --state new --prefill explicit`
+for the fill rate, then a `max` run per prefill mode x rate. Both use the settle step and the loads of
+`run-phase0.sh`, stop loads by PID only, delete the load files, and write `meta.txt`, one JSON per run and
+`tables.md`. Settings are environment variables, each a space-separated list:
+
+| Script | Setting | Values | Default |
+|---|---|---|---|
+| both | `CELLS` | `quiet`, `cpu`, `cpu-fsync` | `quiet` |
+| both | `SEGMENT_MIB` | whole numbers | `32` |
+| both | `BIN` | path of the `write-speed` binary all cells use | `target/release/write-speed` (built) |
+| `run-open.sh` | `STORES` | `durable-log-crate`, `durable-log-v1` | `durable-log-crate` |
+| `run-open.sh` | `STATES` | the five states of `open` | `new clean crash-kill` |
+| `run-open.sh` | `PREFILL` | `background`, `on-open` | `background` |
+| `run-open.sh` | `TAIL_CHECK` | `probe`, `scan` | `probe` |
+| `run-fill.sh` | `PREFILL` | `background`, `explicit`, `explicit-prepared` | `background` |
+| `run-fill.sh` | `RATES_MIB` | whole numbers, or `max` | `max` |
+| `run-fill.sh` | `SECS` | seconds per run | `30` |
+
+One invocation uses one binary for all its cells. `TAIL_CHECK=scan` needs `BIN` to be an `open-stats` build; the
+script asks the binary and stops if it is not. `meta.txt` says whether the binary has the sync counts. `scan` runs
+for the `clean` state only. `durable-log-v1` runs only `new`, `clean` and `crash-kill` with `background` and `probe`
+(v1 has nothing else); `meta.txt` lists what it skipped.
+
+```sh
+CELLS="quiet cpu-fsync" SEGMENT_MIB="32 4" PREFILL="background on-open" \
+  STATES="new clean crash-kill crash-long-tail crash-short-tail" STORES="durable-log-crate durable-log-v1" \
+  bench/run-open.sh target/bench-results/open 3
+CELLS="quiet cpu-fsync" SEGMENT_MIB="32 4" RATES_MIB="5 10 20 40 80 max" \
+  PREFILL="background explicit explicit-prepared" bench/run-fill.sh target/bench-results/fill 3
+```
+
+### Left for the crate-side step
+
+The bench side was written while gate 2 was still being built. These parts wait for the crate items of gate 4
+unit A, after gates 2 and 3 merge:
+
+- `testing::CountingStorage` and `StorageCounts` in the crate. Then `open_counts` in `bench/write-speed/src/open.rs`
+  fills `data_syncs` and `dir_syncs` in the `open-stats` build (they are null now).
+- `TestEnv::full_tail_scan` and its switch in `recovery.rs`. Then `scan_available` and the `Scan` arm of
+  `open_journal` in `open.rs` open through a `TestEnv` with it set (`--tail-check scan` returns an error now).
+- `tests/reap.rs`: the `idle_writes_per_hour` test.

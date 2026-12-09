@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["bench/write-speed", "crates/durable-log", "qualify/tools"]
+# Built only by bench/run-open.sh, against a v1 checkout, with a lock file of its own.
+exclude = ["bench/open-v1"]
 
 [workspace.lints.rust]
 # The crate needs no unsafe code: std provides file locking, positional I/O and fdatasync. A site that truly needs it
