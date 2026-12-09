@@ -633,6 +633,47 @@ fn idle_clock_checkpoint_follows_its_interval() {
     assert_eq!(idle_checkpoints(42, checkpoint_options(thirty, Some(Duration::from_secs(60)))), 2);
 }
 
+/// What an idle journal writes in one hour of test clock with one unreaped reap segment: `Checkpoint` frames,
+/// storage writes and data syncs. The reapable record's `ReapRef` and its barrier come first and are not counted.
+fn idle_hour(seed: u64, clock_checkpoint: Duration) -> (usize, u64, u64) {
+    const HOUR: u64 = 3600;
+    const STEP: Duration = Duration::from_secs(10);
+    let mut o = checkpoint_options(Duration::from_secs(30), Some(clock_checkpoint));
+    // Far past the hour, so segment 1 stays unreaped.
+    o.reap_ttl = Some(Duration::from_secs(4 * HOUR));
+    let fx = open_with(seed, o);
+    fx.reap_durable(bytes(1, 64));
+    wait_for("everything synced", || all_synced(fx.j()));
+    fx.wait_sleepers(IDLE_SLEEPERS);
+    let (frames, writes, syncs) =
+        (checkpoints(&fx.cache_frames()), fx.sim.op_count(SimOp::Write), fx.sim.op_count(SimOp::SyncData));
+    for _ in 0..HOUR / STEP.as_secs() {
+        fx.step(STEP);
+    }
+    // A kicked thread stops counting as a sleeper at once, and the last frame is written and synced before it parks.
+    fx.wait_sleepers(IDLE_SLEEPERS);
+    wait_for("everything synced", || all_synced(fx.j()));
+    let out = (
+        checkpoints(&fx.cache_frames()) - frames,
+        fx.sim.op_count(SimOp::Write) - writes,
+        fx.sim.op_count(SimOp::SyncData) - syncs,
+    );
+    assert!(fx.reap_files().contains(&1), "segment 1 was reaped during the hour");
+    fx.close();
+    out
+}
+
+/// Spec 21 item 6 (plan gate 4, unit A): the writes and syncs of one idle hour with one unreaped reap segment, at
+/// `clock_checkpoint_interval` 30 s and 5 min. One `Checkpoint` per interval, each its own write and its own sync.
+#[test]
+fn idle_writes_per_hour() {
+    for (seed, secs, want) in [(47, 30, 120), (48, 300, 12)] {
+        let (frames, writes, syncs) = idle_hour(seed, Duration::from_secs(secs));
+        println!("idle hour, C = {secs} s: {frames} Checkpoint frames, {writes} writes, {syncs} data syncs");
+        assert_eq!((frames, writes, syncs), (want, want as u64, want as u64), "C = {secs} s");
+    }
+}
+
 /// R13: a `Checkpoint` written for another reason (here a barrier) counts. Written 5 s before the idle reading is
 /// due, it moves the next idle `Checkpoint` to `clock_checkpoint_interval` after it.
 #[test]
