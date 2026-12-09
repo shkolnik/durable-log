@@ -339,9 +339,10 @@ What this shows:
 - `Explicit` without `prepare()` makes every rollover wait for one fill, as documented. With `prepare()` no append
   waited.
 - In the independent re-run of the load cell (section 4), one of three runs had one background spare wait of
-  1,397 ms. The first run of the same cell had none. Under heavy fsync load a 32 MiB fill takes about 1.2 s
-  (27 MiB/s), so a burst that fills the active segment and its spare in less time waits once (measured once; cause
-  inferred). It is rare at this workload but not zero.
+  1,397 ms. The first run of the same cell had none. A new journal starts in its 1 MiB short segment; at this
+  rate it fills that in a few seconds, and under heavy fsync load the first 32 MiB spare can take longer than that
+  (section 2.1: up to 1.7 s). So the wait is most likely the first rollover after open, as in the other cells that
+  waited (inferred; the JSON has the count, not the time of the wait).
 
 ### 5.2 Idle writes
 
