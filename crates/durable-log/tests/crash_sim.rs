@@ -7,7 +7,8 @@
 //! withdrawn. After every successful open the drivers check the generation rule (a crash open raises it, a clean open
 //! keeps it) and the tail invariant on the disk model (`support::tail_is_zero`). `DLOG_SEEDS` sets the number of
 //! seeds (default 300; 100 for the tests that open many times per seed); `DLOG_SEED` runs one seed. On a failure the
-//! test prints the seed, the crash call numbers it drew and the tails of the storage trace.
+//! test prints the seed, the crash call numbers it drew and the tails of the storage trace. `failed_sync_witness`
+//! also fails seeded syncs, directory syncs included, in the create, in runs and in reopens.
 //!
 //! Replay: `DLOG_SEED=<seed> DLOG_CRASH_AT=<n1>,<n2>,...` reruns the same workload and crashes at the same call
 //! numbers (the drawn numbers depend on a calibration run, so the override pins them). The writer, sync and
@@ -954,6 +955,161 @@ fn generation_changes_exactly_at_unclean_stops() {
     }
     let by_kind: Vec<String> = STOPS.iter().zip(counts).map(|(s, n)| format!("{s:?} {n}")).collect();
     println!("generation_changes_exactly_at_unclean_stops: stops: {}", by_kind.join(", "));
+}
+
+/// The syncs `failed_sync_witness` fails: the next call of the op whose path contains the text. `"/"` is the first
+/// directory sync of any kind (at a create, the parent's).
+const SYNC_FAULTS: [(SimOp, &str); 6] = [
+    (SimOp::SyncDir, "/"),
+    (SimOp::SyncDir, "/j"),
+    (SimOp::SyncDir, "/j/main"),
+    (SimOp::SyncDir, "/j/reap"),
+    (SimOp::SyncData, "/j/main/"),
+    (SimOp::SyncData, "/j/generations"),
+];
+
+/// Arms one seeded failed sync (spec 7: the pages stay clean in the cache and are not on disk) and names it.
+fn arm_failed_sync(sim: &SimStorage, rng: &mut StdRng) -> String {
+    let (op, path) = SYNC_FAULTS[rng.random_range(0..SYNC_FAULTS.len())];
+    sim.fail_next(op, path, std::io::ErrorKind::Other);
+    format!("failed {op:?} {path}")
+}
+
+/// Stops per seed in `failed_sync_witness`.
+const SYNC_STEPS: u64 = 6;
+
+/// Failed syncs, directory syncs included, mixed with kills, power losses and clean closes across many opens (gate 2
+/// review). About half the seeds cut the create of the journal with a kill or a failed sync, sometimes followed by a
+/// power loss. Then each step may arm a failed sync, runs 0 to 60 appends, and stops with a close, a close and a
+/// power loss, a kill or a power loss. About one reopen in three first runs with another failed sync armed: if it
+/// fails, it is retried; if it finishes, it is checked and killed. Every checked open holds the witness and the tail
+/// invariant; a failed journal's next open is a crash open, a close that returned `Ok` gives a clean one.
+#[test]
+fn failed_sync_witness() {
+    let rt = rt();
+    let mut tally = Tally::default();
+    let (mut cut_creates, mut failed_reopens) = (0u64, 0u64);
+    for seed in seeds(100) {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x6673_796e);
+        let (mut env, sim, clock) = TestEnv::sim(seed);
+        env.short_segment = Some(64 * KIB as u64);
+        let case = Case::new(seed, &sim, &clock);
+        let mut w = Witness::new();
+        if rng.random_bool(0.5) {
+            if rng.random_bool(0.5) {
+                sim.crash_at_op(rng.random_range(1..=40), Crash::Kill);
+            } else {
+                arm_failed_sync(&sim, &mut rng);
+            }
+            let opened = Journal::open_with(DIR, options(), &env);
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            sim.clear_faults();
+            match opened {
+                // The open finished first: nothing was appended, and a kill ends it.
+                Ok(journal) => {
+                    crash_now(&sim, Crash::Kill);
+                    stop(journal, &env);
+                }
+                Err(_) => {
+                    cut_creates += 1;
+                    let threads = env.threads.clone();
+                    bounded(move || threads.wait_all_exited());
+                }
+            }
+            if rng.random_ratio(1, 3) {
+                sim.power_loss(seed);
+            }
+            env = env.after_crash(&sim);
+        }
+        let trace = sim.trace();
+        let what = "the first checked open";
+        let (mut journal, mut env) =
+            reopen_and_check(&case, what, &env, &mut w, None, &trace, Expect::Crash, &mut tally, options());
+        let mut next = 0u64;
+        for step in 0..SYNC_STEPS {
+            let fault = rng.random_bool(0.5).then(|| arm_failed_sync(&sim, &mut rng));
+            let count = rng.random_range(0..=60);
+            let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, count);
+            next = phase.next;
+            let failed = failure_check(&journal);
+            let stop_kind = rng.random_range(0..4u32);
+            let what = format!("step {step}: {fault:?}, {count} appends, stop {stop_kind}");
+            let (mut expect, mut durable) = match stop_kind {
+                0 | 1 => {
+                    let (closed, durable) = close(&rt, journal, &env);
+                    if closed.is_ok() && durable < w.max_acked() {
+                        let msg = format!("close succeeded but durable {durable:?} is below {:?}", w.max_acked());
+                        case.fail(&what, &sim.trace(), &msg);
+                    }
+                    // A failed close: the failed sync may be the close mark's own, after the mark was written. The
+                    // mark then reads back from the cache (or a power loss keeps its sector), and the next open is
+                    // clean and rewrites it (spec 8, C7). So either kind is right.
+                    let expect = match (failed().is_some(), closed.is_ok()) {
+                        (true, true) => case.fail(&what, &sim.trace(), "close returned Ok on a failed journal"),
+                        (false, true) => Expect::Clean,
+                        (_, false) => Expect::Either,
+                    };
+                    if stop_kind == 1 {
+                        sim.power_loss(seed * 31 + step);
+                    }
+                    (expect, durable)
+                }
+                _ => {
+                    let durable = journal.durable();
+                    crash_now(&sim, if stop_kind == 2 { Crash::Kill } else { Crash::PowerLoss(seed * 31 + step) });
+                    stop(journal, &env);
+                    (Expect::Crash, durable)
+                }
+            };
+            sim.clear_faults();
+            let trace = sim.trace();
+            if rng.random_ratio(1, 3) {
+                let fault = arm_failed_sync(&sim, &mut rng);
+                env = env.after_crash(&sim);
+                let opened = Journal::open_with(DIR, options(), &env);
+                sim.clear_faults();
+                let what = format!("{what}; reopen with a {fault}");
+                match opened {
+                    Ok(j) => {
+                        // It finished: what it synced holds. Checked, then killed, so the next open is a crash open.
+                        let info = j.info();
+                        if expect == Expect::Crash && info.opened_clean {
+                            case.fail(&what, &trace, "the stop was unclean, but the open was a clean open");
+                        }
+                        case.check_tail(&what, &trace);
+                        let after = disk_scan(&sim);
+                        if let Err(msg) = w.check_open(seed, &after, durable, info.generation, info.opened_clean) {
+                            case.fail(&what, &trace, &msg);
+                        }
+                        w.settle(seed, &after);
+                        w.opened(info.generation);
+                        durable = durable.max(w.max_issued());
+                        crash_now(&sim, Crash::Kill);
+                        stop(j, &env);
+                        expect = Expect::Crash;
+                    }
+                    Err(_) => {
+                        failed_reopens += 1;
+                        // A clean open cut after its open mark leaves a crash state.
+                        if expect == Expect::Clean {
+                            expect = Expect::Either;
+                        }
+                        let threads = env.threads.clone();
+                        bounded(move || threads.wait_all_exited());
+                    }
+                }
+            }
+            (journal, env) =
+                reopen_and_check(&case, &what, &env, &mut w, durable, &trace, expect, &mut tally, options());
+        }
+        stop(journal, &env);
+    }
+    println!(
+        "failed_sync_witness: {cut_creates} creates cut, {failed_reopens} reopens failed; checked opens: {} clean, {} \
+         crash",
+        tally.clean_opens, tally.crash_opens
+    );
+    ReapTally::print("failed_sync_witness");
 }
 
 /// The tail invariant (spec 16.1). The crash drivers check it after every successful open; this test shows the
