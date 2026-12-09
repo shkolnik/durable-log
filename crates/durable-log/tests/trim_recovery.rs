@@ -758,9 +758,8 @@ fn trim_cut_at_every_failure_point() {
         "trim.before_dir_sync",
         "trim.after_dir_sync",
     ];
-    let crashes = [(None, 0), (Some(UnlinkLoss::Prefix), 0)]
-        .into_iter()
-        .chain((0..4).map(|k| (Some(UnlinkLoss::AnySubset), k)));
+    let crashes =
+        [(None, 0), (Some(UnlinkLoss::Prefix), 0)].into_iter().chain((0..4).map(|k| (Some(UnlinkLoss::AnySubset), k)));
     let crashes: Vec<(Option<UnlinkLoss>, u64)> = crashes.collect();
     for (i, point) in POINTS.into_iter().enumerate() {
         for &(power_loss, k) in &crashes {

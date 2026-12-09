@@ -414,7 +414,7 @@ impl Synced {
                 let seen = self.publishes.load(std::sync::atomic::Ordering::SeqCst);
                 self.parked_after.store(seen, std::sync::atomic::Ordering::SeqCst);
             }
-            known =self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
+            known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
             #[cfg(test)]
             self.parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }

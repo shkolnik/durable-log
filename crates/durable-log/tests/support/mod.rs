@@ -249,9 +249,7 @@ impl TrimCall {
             && match self.target {
                 TrimTarget::Before(t) => p < t,
                 TrimTarget::OlderThan(age) => match (self.at, written) {
-                    (Some(at), Some(w)) => {
-                        w <= at.saturating_sub(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX))
-                    }
+                    (Some(at), Some(w)) => w <= at.saturating_sub(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)),
                     _ => true,
                 },
             }
