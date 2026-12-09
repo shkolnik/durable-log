@@ -719,9 +719,8 @@ fn witness_at(ev: &Events, upto: Option<u64>) -> Point {
 fn check(f: &Flags) -> Result<(), String> {
     let dir = PathBuf::from(f.need("dir")?);
     let ev = read_witness(f.need("witness")?)?;
-    // Marks are named `m<number>`; an empty or other mark (none of the workload's yet) means mark 0.
     let upto = match f.get("upto-mark") {
-        Some(m) => Some(m.strip_prefix('m').and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)),
+        Some(m) => Some(upto_mark(m)?),
         None if f.has("upto-mark") => Some(0),
         None => None,
     };
@@ -786,6 +785,16 @@ fn check(f: &Flags) -> Result<(), String> {
         opens.join(", ")
     );
     Ok(())
+}
+
+/// The number of a `--upto-mark` value. The workload's marks are named `m<number>`. An empty value (no mark seen yet)
+/// and `mkfs` (the replay scripts' mark before the workload starts) mean mark 0. Any other value is an error: a
+/// point checked against the wrong mark would pass or fail for the wrong reason.
+fn upto_mark(m: &str) -> Result<u64, String> {
+    if m.is_empty() || m == "mkfs" {
+        return Ok(0);
+    }
+    m.strip_prefix('m').and_then(|n| n.parse().ok()).ok_or(format!("--upto-mark: not a mark of the workload: {m:?}"))
 }
 
 /// The generation rule for one of the checker's opens. The first opens what the workload left at the point; the
@@ -1109,6 +1118,16 @@ mod tests {
             args.extend(["--upto-mark".into(), format!("m{m}")]);
         }
         check(&Flags::parse(&args))
+    }
+
+    #[test]
+    fn upto_mark_parses_only_known_marks() {
+        assert_eq!(upto_mark("m12"), Ok(12));
+        assert_eq!(upto_mark(""), Ok(0));
+        assert_eq!(upto_mark("mkfs"), Ok(0));
+        for bad in ["m", "m1x", "12", "logw"] {
+            assert!(upto_mark(bad).is_err(), "{bad:?} was accepted");
+        }
     }
 
     #[test]
