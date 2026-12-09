@@ -353,13 +353,16 @@ Anything a committed `generations` depends on is durable before the rename of st
 unsynced namespace operations, even in one directory: without the fsync of step 1, a power loss replayed on btrfs
 kept `LOCK` and a complete `generations` but neither `main/` nor `reap/`, and every later open failed. The parent
 needs no fsync before step 3: if the journal directory's entry is lost, everything in it is lost too, which reads as
-a power loss before the create. An unfinished create (no `generations`) is cleared first: its valid spares, temp
-files and `generations.tmp` are unlinked and `main/`, `reap/` and the journal directory fsynced, all before step 1.
-If the parent cannot be opened for
-its fsync because permission is denied (write and search, no read), that one fsync is skipped: the caller owns the
-parent's entry, as with any directory it made; any other error, and any error from the fsync itself, fails the
-open (gate 2 decision, for the owner to confirm). An existing `main/` with activated segments and no `generations`
-file is `Corrupt`.
+a power loss before the create. An unfinished create (no `generations`) is cleared first, before step 1: its valid
+spares, temp files and `generations.tmp` are unlinked; if any was, `main/` and `reap/` (those that exist) and the
+journal directory are then fsynced. With nothing to unlink, nothing is fsynced there. That is harmless: step 1
+fsyncs the journal directory in any case, which makes the entries of an existing `main/` and `reap/` durable, and
+their contents did not change. An existing `main/` with activated segments and no `generations` file is
+`Corrupt`.
+
+If the parent cannot be opened for its fsync because permission is denied (write and search, no read), that one
+fsync is skipped: the caller owns the parent's entry, as with any directory it made; any other error, and any error
+from the fsync itself, fails the open (gate 2 decision, for the owner to confirm).
 
 ### 5.7 Room for later
 
