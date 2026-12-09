@@ -67,6 +67,15 @@ pub(crate) fn clean_open(
     // left in the page cache only (spec 8, case 3). Trim leftovers first, then the reap side.
     unlink_trim_leftovers(&env, &dir.join(MAIN_DIR), &rec.trim_leftovers)?;
     reap_leftovers(&env, dir, &rec, kept_reap)?;
+    // The kept reap spare goes to the reap preparer as ready, so it is used, not filled again.
+    let kept_reap_spare = match kept_reap {
+        Some(id) => {
+            let path = dir.join(REAP_DIR).join(segment_name(id));
+            let file = storage.open(&path, OpenMode::ReadWrite).map_err(io_err(&path))?;
+            Some(Spare { id, file, size: options.reap_segment_size })
+        }
+        None => None,
+    };
 
     // C9: the generation and the next seq of the run that closed. No table entry, no `GenerationStart`.
     let mut catalog = rec.catalog.main;
@@ -84,6 +93,7 @@ pub(crate) fn clean_open(
         main_preparer: None,
         opened_clean: true,
         kept_spares: placed.kept,
+        kept_reap_spare,
     };
     start_threads(dir, options, env, lock_guard, fs, boot)
 }
@@ -217,6 +227,7 @@ fn write_open_mark(
             Ok(spare) => (spare, true),
             Err(SpareError::DiskFull) => return Err(Error::NoSpace),
             // Any other error of the short segment: an I/O failure of the open, never `NoSpace`.
+            Err(SpareError::Io(path, source)) => return Err(Error::Io { path, source }),
             Err(SpareError::Stopped) => {
                 let source = io::Error::other("the short segment for the open mark could not be made");
                 return Err(Error::Io { path: main_dir.to_path_buf(), source });

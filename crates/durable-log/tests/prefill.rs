@@ -173,6 +173,31 @@ fn on_open_returns_with_spares_ready() {
     fx.close();
 }
 
+/// `OnOpen`: `open` waits for the spares, so a preparer that fails before its spare is ready fails `open` itself.
+/// An `open` that returned without waiting would return `Ok` whenever the preparer ran. The journal it opened is
+/// closed again, its threads gone and its lock released.
+#[test]
+fn on_open_waits_for_the_spares_and_reports_their_failure() {
+    let (mut env, sim, _clock) = TestEnv::sim(6);
+    env.short_segment = Some(SHORT);
+    let mut o = options(8 * MIB, Prefill::OnOpen);
+    o.reap_ttl = Some(Duration::from_secs(3600));
+    // After the rename, before the directory sync: the spare is not ready yet.
+    env.failpoints.set("preparer.after_rename", FailAction::Error(std::io::ErrorKind::PermissionDenied), 0);
+    let r = {
+        let env = env.clone();
+        bounded(move || Journal::open_with(DIR, o, &env).map(drop))
+    };
+    assert!(matches!(r, Err(Error::Failed(_))), "open returned before the spares were ready: {r:?}");
+    assert!(env.failpoints.hits("preparer.after_rename") >= 1, "the failure came from a spare's fill");
+    assert_eq!(env.threads.live(), 0, "the journal's threads exited before open returned");
+    let journal = Journal::open_with(DIR, options(MIB, Prefill::Background), &env.after_crash(&sim))
+        .expect("the lock was released");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(journal.close()).unwrap();
+    bounded(move || env.threads.wait_all_exited());
+}
+
 /// `OnOpen` on a disk without room for the spare: `open` returns `NoSpace`, and the journal it opened is closed
 /// again, its threads gone and its lock released.
 #[test]

@@ -92,10 +92,24 @@ enum Attempt {
 }
 
 /// Why `take` returned no spare.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub(crate) enum SpareError {
     DiskFull,
     Stopped,
+    /// `make_short` only: a storage call failed with another error than a full disk. The path of the call and the
+    /// error. (A preparer thread reports such an error to its `on_failure` and answers `Stopped`.)
+    Io(PathBuf, io::Error),
+}
+
+impl PartialEq for SpareError {
+    /// `Io` compares the path and the error kind.
+    fn eq(&self, other: &SpareError) -> bool {
+        match (self, other) {
+            (SpareError::DiskFull, SpareError::DiskFull) | (SpareError::Stopped, SpareError::Stopped) => true,
+            (SpareError::Io(p, e), SpareError::Io(q, f)) => p == q && e.kind() == f.kind(),
+            _ => false,
+        }
+    }
 }
 
 /// The outcome of `wait_ready`.
@@ -861,8 +875,8 @@ impl Drop for Preparer {
 ///
 /// The size is `env.short_segment` as given: a caller whose `segment_size` is smaller passes an `Env` with
 /// `short_segment` lowered to it. Failure point `open.short.after_rename` is hit after the rename and before the
-/// `sync_dir`. Any other error is `SpareError::Stopped`; the temporary or renamed file is then left for the next
-/// open's recovery, as a spare the preparer did not finish.
+/// `sync_dir`. Any other error is `SpareError::Io` with the path of the failed call; the temporary or renamed file
+/// is then left for the next open's recovery, as a spare the preparer did not finish.
 pub(crate) fn make_short(env: &Env, dir: &Path, salt: u64, id: u64) -> Result<Spare, SpareError> {
     let storage = &*env.storage;
     let mut progress = Progress::default();
@@ -882,11 +896,17 @@ pub(crate) fn make_short(env: &Env, dir: &Path, salt: u64, id: u64) -> Result<Sp
     );
     match made {
         Ok(spare) => Ok(spare),
-        Err(PrepError::Io(_, _, e)) if is_full(&e) => match clean_up(storage, dir, id, progress) {
+        Err(PrepError::Io(_, path, e)) if is_full(&e) => match clean_up(storage, dir, id, progress) {
             Ok(()) => Err(SpareError::DiskFull),
-            Err(_) => Err(SpareError::Stopped),
+            // The removal failed: that error, at the path it named.
+            Err(cause) => {
+                let source = cause.source.unwrap_or_else(|| io::Error::other(cause.what));
+                Err(SpareError::Io(cause.path.unwrap_or(path), source))
+            }
         },
-        Err(PrepError::Io(..)) | Err(PrepError::Stopped) => Err(SpareError::Stopped),
+        Err(PrepError::Io(_, path, e)) => Err(SpareError::Io(path, e)),
+        // `stopped` never returns true here.
+        Err(PrepError::Stopped) => Err(SpareError::Stopped),
     }
 }
 
@@ -901,6 +921,7 @@ impl Journal {
         let map = |e: SpareError| match e {
             SpareError::DiskFull => crate::error::Error::NoSpace,
             SpareError::Stopped => inner.shared.check_open().err().unwrap_or(crate::error::Error::Closed),
+            SpareError::Io(path, source) => crate::error::Error::Io { path, source },
         };
         inner.main_preparer.prepare_now().map_err(map)?;
         if inner.options.reap_ttl.is_some()
@@ -1335,11 +1356,13 @@ mod tests {
             // The id can be used again.
             assert_eq!(make_short(&Env::from(&f.env), &f.dir, SALT, 1).map(|s| s.id).ok(), Some(1), "{op:?}");
         }
-        // Any other error is `Stopped`.
+        // Any other error is `Io`, with the path of the failed call and the error.
         let mut f = fixture(12);
         f.env.short_segment = Some(SHORT);
         f.sim.fail_next(SimOp::Write, ".seg.tmp", io::ErrorKind::Other);
-        assert_eq!(make_short(&Env::from(&f.env), &f.dir, SALT, 1).err(), Some(SpareError::Stopped));
+        let tmp = f.dir.join(temp_name(1));
+        let err = make_short(&Env::from(&f.env), &f.dir, SALT, 1).err();
+        assert_eq!(err, Some(SpareError::Io(tmp, io::Error::from(io::ErrorKind::Other))));
     }
 
     #[test]
@@ -1414,7 +1437,8 @@ mod tests {
             // Killed at the point, then a power loss.
             f.sim.power_loss(seed);
             f.env.failpoints.release("open.short.after_rename");
-            assert_eq!(made.recv_timeout(HANG).expect("hung"), Err(SpareError::Stopped));
+            let made = made.recv_timeout(HANG).expect("hung");
+            assert!(matches!(made, Err(SpareError::Io(..))), "{made:?}");
             assert_eq!(f.sim.op_count(SimOp::SyncDir), syncs, "the directory was synced after the point");
             let seg = f.sim.read_disk(&f.dir.join(segment_name(1)));
             let tmp = f.sim.read_disk(&f.dir.join(temp_name(1)));

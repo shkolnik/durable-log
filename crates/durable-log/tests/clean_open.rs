@@ -597,7 +597,14 @@ fn clean_open_short_segment_io_error_is_not_nospace() {
     let mut fx = close_with_8_bytes_left(22, MIB, Some(64 * KIB), false);
     fx.sim.fail_while(SimOp::Create, "/j/main/", io::ErrorKind::PermissionDenied);
     let err = fx.reopen(opts(MIB)).expect_err("the short segment cannot be made");
-    assert!(matches!(err, durable_log::Error::Io { .. }), "{err:?}");
+    // The true source and the path of the call that failed.
+    match &err {
+        durable_log::Error::Io { path, source } => {
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+            assert!(path.starts_with(dir().join("main")) && path.extension().is_some(), "{err:?}");
+        }
+        _ => panic!("expected Io: {err:?}"),
+    }
     fx.journal = None;
     fx.wait_threads();
     fx.sim.clear_faults();
@@ -978,6 +985,30 @@ fn torn_table_entry_makes_it_a_crash_state() {
     fx.close().unwrap();
 }
 
+/// Condition b: a close mark that does not certify the last position of the walk. Built by hand: a record where the
+/// close mark was, then the same close mark after it, so the mark still ends the prefix (a) but certifies the record
+/// before. The inspector names b, and the open is a crash open.
+#[test]
+fn mark_that_does_not_certify_the_last_record_is_a_crash_state() {
+    let mut fx = create(24, opts(MIB));
+    fx.appends(3);
+    fx.close().unwrap();
+    assert_eq!(fx.reason(), None, "clean before the forgery");
+    let (seg, at) = fx.close_mark();
+    let mark = fx.frames().pop().expect("the close mark");
+    let salt = fx.salt();
+    let mut forged = main_frame(salt, 1, mark.generation, 4, b"after the mark's position");
+    forged.extend(main_frame(salt, 3, mark.generation, 1, &mark.payload));
+    fx.forge(&seg_path(seg), at, &forged);
+    assert_eq!(fx.close_mark(), (seg, at + forged.len() as u64 - MARK), "the mark still ends the prefix");
+    assert!(fx.reason().is_some_and(|r| r.starts_with("b:")), "{:?}", fx.reason());
+    fx.reopen(opts(MIB)).unwrap();
+    assert!(!fx.info().opened_clean);
+    assert_eq!(fx.generation(), 2);
+    fx.close().unwrap();
+    fx.assert_acked("after the crash open");
+}
+
 /// Dropping the last handle without `close`, then a process exit before the mark: a crash open. Waits for unit B
 /// (`close.before_mark`).
 #[test]
@@ -1061,5 +1092,34 @@ fn clean_reopen_with_another_segment_size_drops_the_old_spare() {
     fx.close().unwrap();
     fx.reopen(opts(2 * MIB)).unwrap();
     fx.assert_acked("after the size change");
+    fx.close().unwrap();
+}
+
+/// C6 keeps the reap spare, and the reap preparer starts with it: three clean reopens with a TTL make no new reap
+/// file (and no new main file).
+#[test]
+fn clean_reopen_with_a_ttl_reuses_the_reap_spare() {
+    let mut options = opts(MIB);
+    options.reap_ttl = Some(Duration::from_secs(3600));
+    let mut fx = create(23, options.clone());
+    fx.appends(3);
+    fx.wait_spares(1);
+    wait_for("the reap spare", || fx.info().reap_spare_ready);
+    fx.close().unwrap();
+    let reap_dir = dir().join("reap");
+    let reap_files = fx.sim.list(&reap_dir).unwrap();
+    assert_eq!(reap_files.len(), 1, "one reap spare: {reap_files:?}");
+    let creates = fx.sim.op_count(SimOp::Create);
+    for cycle in 0..3 {
+        fx.reopen(options.clone()).unwrap();
+        assert!(fx.info().opened_clean, "cycle {cycle}");
+        fx.wait_spares(1);
+        wait_for("the reap spare", || fx.info().reap_spare_ready);
+        assert_eq!(fx.sim.list(&reap_dir).unwrap(), reap_files, "cycle {cycle}: the reap spare is the same file");
+        assert_eq!(fx.sim.op_count(SimOp::Create), creates, "cycle {cycle}: no file was created");
+        fx.close().unwrap();
+    }
+    fx.reopen(options).unwrap();
+    fx.assert_acked("after the clean reopens");
     fx.close().unwrap();
 }
