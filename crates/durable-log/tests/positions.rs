@@ -158,6 +158,38 @@ fn made_up_position_is_classified() {
         assert_eq!(batch.records[0].position, p);
         assert_eq!(batch.records[0].bytes, record(s));
     }
+
+    // The trimmed row (gate 3, R10). Generation 2 continues in segment 1, a 1 MiB short segment: two 400 KiB records
+    // fit, the third rolls over into segment 2 and is certified there. A trim then drops segment 1.
+    let big: Vec<Position> = (0..3).map(|i| fx.append(vec![i; 400 << 10])).collect();
+    fx.block(j.wait_durable(big[2])).unwrap();
+    assert_eq!(big.iter().map(|&p| seq(p)).collect::<Vec<_>>(), vec![7, 8, 9]);
+    let first_kept = big[2];
+    let trim = {
+        let j = j.clone();
+        bounded(move || j.trim_before(first_kept)).expect("trim_before")
+    };
+    assert_eq!((trim.first_kept, trim.segments_removed), (Some(first_kept), 1));
+    // Survived, then trimmed: `At` is `Trimmed`, a barrier `Ok`.
+    let trimmed = (1..=6).map(|s| Position::from_parts(1, s)).chain([big[0], big[1]]);
+    for p in trimmed {
+        fx.block(j.wait_durable(p)).unwrap_or_else(|e| panic!("wait_durable {p}: {e}"));
+        let r = j.read(Start::At(p), LIMITS);
+        assert!(
+            matches!(r, Err(Error::Trimmed { first_kept: f }) if f == first_kept),
+            "At {p}: {:?}",
+            r.map(|b| b.records.len())
+        );
+    }
+    // The table check comes first: never issued and lost stay what they were, though their seqs are below the floor.
+    for p in [(5, 1), (0, 1), (1, 0), (2, 3)].map(|(g, s)| Position::from_parts(g, s)) {
+        let r = j.read(Start::At(p), LIMITS);
+        assert!(matches!(r, Err(Error::UnknownPosition(q)) if q == p), "At {p}: {:?}", r.map(|b| b.records.len()));
+    }
+    for p in [(1, 7), (1, 8)].map(|(g, s)| Position::from_parts(g, s)) {
+        let r = j.read(Start::At(p), LIMITS);
+        assert!(matches!(r, Err(Error::PositionLost { .. })), "At {p}: {:?}", r.map(|b| b.records.len()));
+    }
     drop(j);
     fx.close();
 }

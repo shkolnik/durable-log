@@ -467,11 +467,53 @@ fn at_or_after_in_gap_skips_forward() {
     fx.close();
 }
 
-/// Over seeded appends, reapable records, clock steps, kills and power losses: for valid and made-up positions,
-/// `AtOrAfter(p)` returns exactly the records of a full read at or after `p`.
+/// A trim through the call under test: `(first_kept, segments_removed)` of its report, or the error.
+fn trim(j: &Journal, before: Position) -> durable_log::Result<(Option<Position>, u64)> {
+    let j = j.clone();
+    bounded(move || j.trim_before(before)).map(|r| (r.first_kept, r.segments_removed))
+}
+
+/// Gate 3 (R10): a position in the trimmed range starts at the first kept position, for a read and a follower, with
+/// no `Trimmed` error. It also guards gate 1's clamp of an `AtOrAfter` target to the first kept segment, which no
+/// gate 1 test could reach.
+#[test]
+fn at_or_after_in_trimmed_range_starts_at_first_kept() {
+    let fx = open(31);
+    // Three 300 KiB records fill each 1 MiB segment: segments 1 to 3 are full, and segment 4 holds the certified end.
+    let mut written: Vec<Position> = (0..9).map(|i| fx.append(bytes(i, 300 * KIB), Class::Durable)).collect();
+    written.push(fx.block(fx.j().append_durable(bytes(9, 300 * KIB), Class::Durable)).expect("append_durable"));
+    let segment_of = |p: Position| {
+        let frames = scan_main(&*fx.sim, Path::new(DIR)).unwrap();
+        frames.iter().find(|f| f.kind == ScannedKind::Record && at(f.generation, f.seq) == p).unwrap().segment
+    };
+    assert_eq!([0, 5, 6, 9].map(|i| segment_of(written[i])), [1, 2, 3, 4]);
+    let first_kept = written[6];
+    assert_eq!(segment_of(written[5]), 2);
+    assert_eq!(trim(fx.j(), first_kept).expect("trim"), (Some(first_kept), 2));
+
+    for limits in [ALL, Limits { max_records: 1, max_bytes: 0 }] {
+        let want = fx.read(Start::At(first_kept), limits);
+        assert_eq!(want.records[0].position, first_kept);
+        for p in written[..6].iter().copied().chain([at(0, 0), at(1, 0), at(1, 1)]) {
+            let got = fx.read(Start::AtOrAfter(p), limits);
+            assert_eq!(content(&got), content(&want), "{p:?}");
+            assert_eq!(got.next, want.next, "{p:?}");
+        }
+    }
+    let want = positions(&fx.read(Start::At(first_kept), Limits::default()));
+    assert_eq!(want, written[6..]);
+    for p in [written[0], written[5]] {
+        assert_eq!(positions(&fx.follow_first(Start::AtOrAfter(p)).unwrap().expect("a batch")), want, "follow {p:?}");
+    }
+    fx.close();
+}
+
+/// Over seeded appends, reapable records, clock steps, kills, power losses and trims: for valid and made-up
+/// positions, `AtOrAfter(p)` returns exactly the records of a full read at or after `p`. The trims run after the
+/// last reopen (recovery of a trim is gate 3 unit B's), so a full read starts at the first kept record.
 #[test]
 fn at_or_after_equals_filtered_full_read() {
-    let mut tally = [0u64; 3];
+    let mut tally = [0u64; 4];
     for seed in seeds(200) {
         let mut rng = StdRng::seed_from_u64(seed ^ 0xa70a_f7e2);
         let mut fx = open(seed);
@@ -508,6 +550,24 @@ fn at_or_after_equals_filtered_full_read() {
                 fx.reopen();
             }
         }
+        // Trims: 300 KiB records roll segments over, a barrier certifies the end, then a trim before a seeded
+        // position: issued, made up, or the next seq.
+        for _ in 0..rng.random_range(0..=2) {
+            for _ in 0..rng.random_range(2..8) {
+                i += 1;
+                issued.push(fx.append(bytes(i, 300 * KIB), Class::Durable));
+            }
+            i += 1;
+            issued.push(fx.block(fx.j().append_durable(bytes(i, 10), Class::Durable)).expect("append_durable"));
+            let (g, s) = issued.last().unwrap().parts();
+            let p = match rng.random_range(0..3) {
+                0 => issued[rng.random_range(0..issued.len())],
+                1 => at(rng.random_range(0..=g), rng.random_range(0..=s + 1)),
+                _ => at(g, s + 1),
+            };
+            let (_, removed) = trim(fx.j(), p).unwrap_or_else(|e| panic!("seed {seed}: trim_before {p}: {e}"));
+            tally[3] += removed;
+        }
         let full = fx.drain(Start::Beginning, ALL);
         tally[0] += u64::from(fx.j().info().generation.get() > 1);
         tally[1] += issued.iter().filter(|p| !full.iter().any(|r| r.0 == **p)).count() as u64;
@@ -528,11 +588,11 @@ fn at_or_after_equals_filtered_full_read() {
         }
         fx.close();
     }
-    // Shows the workload reached what it is for: crash opens, and positions lost or skipped.
+    // Shows the workload reached what it is for: crash opens, positions lost, skipped or trimmed, and trims.
     eprintln!(
-        "at_or_after_equals_filtered_full_read: {} seeds with a crash open, {} issued positions lost or skipped, {} \
-         records read",
-        tally[0], tally[1], tally[2]
+        "at_or_after_equals_filtered_full_read: {} seeds with a crash open, {} issued positions lost, skipped or \
+         trimmed, {} records read, {} segments trimmed",
+        tally[0], tally[1], tally[2], tally[3]
     );
 }
 

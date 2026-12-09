@@ -183,6 +183,44 @@ pub fn cached_main_handles(journal: &crate::Journal) -> Vec<u64> {
     journal.inner.read.cached(crate::format::header::SegmentKind::Main)
 }
 
+/// Reader tests only (gate 3 unit C): steps 2 and 3 of `trim_before(before)` by hand, with no `Trimmed` frame, no
+/// sync and no trim gate. Drops the main segments whose successor starts at or below `before` (by `Position`
+/// order), up to the one below the visible segment: publishes a catalog without them, unlinks them lowest id
+/// first, then evicts their handles. It does not check what is certified, so call it with everything synced. A
+/// reopen after it is `Corrupt`. Returns the ids it dropped.
+pub fn trim_by_hand(journal: &crate::Journal, before: crate::Position) -> Vec<u64> {
+    use crate::position::Generation;
+    let inner = &journal.inner;
+    let visible_segment = inner.shared.visible.borrow().segment_id;
+    let dropped: Vec<u64> = {
+        let mut catalog = inner.shared.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        let main = &catalog.main;
+        let keep = (1..main.len())
+            .take_while(|&i| {
+                let next = main[i];
+                next.id <= visible_segment
+                    && crate::Position::new(Generation::new(next.generation), next.first_seq) <= before
+            })
+            .last()
+            .unwrap_or(0);
+        if keep == 0 {
+            return Vec::new();
+        }
+        let mut next = (**catalog).clone();
+        let gone: Vec<_> = next.main.drain(..keep).map(|s| s.id).collect();
+        next.trimmed_through = *gone.last().expect("at least one");
+        *catalog = std::sync::Arc::new(next);
+        gone
+    };
+    for &id in &dropped {
+        inner.env.storage.remove_file(&inner.dir.join(MAIN_DIR).join(segment_name(id))).expect("unlink");
+    }
+    for &id in &dropped {
+        inner.read.evict(crate::format::header::SegmentKind::Main, id);
+    }
+    dropped
+}
+
 /// A simulated disk holding a fixture's files (`tests/fixtures/v1/README.md`), in its page cache and on its disk.
 ///
 /// The format is a list of entries, each `name_len u16 | name | file_len u64 | extent_count u32 | (offset u64, len
