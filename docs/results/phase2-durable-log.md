@@ -2,7 +2,8 @@
 
 Date: 2026-12-09. Status: gate 4 of the v0.2 plan. Gates 1 to 3 are merged; gate 4's units A, B and C are merged,
 with the create-order fix found by the btrfs run (`9d6e173`). Every benchmark and guest run below used commit `0137b9f`.
-The gate 4 review and the independent re-run of the load cell have not run yet. Gate 5 (sealing, R7) is not built.
+The gate 4 review ran; its fixes change tests, tools, scripts and text, and no code a default build runs, so no
+number was re-run. The independent re-run of the load cell has not run yet. Gate 5 (sealing, R7) is not built.
 
 "Measured" means a run that was executed and seen. "Inferred" means it follows from the design, the code or other
 numbers, but no run shows it directly. Host numbers come from one machine, on ext4, with the cells of Phase 0:
@@ -18,7 +19,7 @@ item. Spec references are to `docs/superpowers/specs/2026-12-05-durable-log-desi
 
 - Clean open, 32 MiB segments: 7.0 ms quiet, 170 ms under load (v1: 54.6 ms, 751 ms). It writes a few KiB.
 - New journal: 17.9 ms quiet, 348 ms under load, 1 MiB written (v1: 52.9 ms, 1,120 ms, 33-40 MiB written).
-- Crash open still zeroes the active segment: 64.6 ms quiet, 816 ms loaded, 33 MiB written; v1: about the same (Q3).
+- Crash open still zeroes the active segment: 64.6 ms quiet, 816 ms loaded, 32-35 MiB written; v1: about the same (Q3).
 - Power-loss window, from `Info`: mean 35 ms, max 72 ms quiet; mean 160 ms, max 419 ms loaded (Phase 0: 0.4-0.7 s).
 - Loaded latency: plain p99 8.1 ms (no-sync control 3.4 ms); all appends with 1 in 50 barriers p99 131 ms (D7).
 - Barriers: p50 2.9 ms, p99 5.0 ms quiet; p50 131 ms, p99 324 ms loaded. Quiet plain p99 0.30 ms, as the control.
@@ -110,12 +111,18 @@ on-open: one `fdatasync` per 8 MiB of spare).
 ### 2.2 What a zeroing crash open costs (measured; parts inferred)
 
 The new-journal open and the crash open do not do the same work. A new journal writes 1 MiB inside `open` (its short
-segment) in every run. A crash open after `crash-kill` or `crash-long-tail` wrote 33 MiB at 32 MiB segments in every
-run (exactly 34,603,176 bytes) and 5 MiB at 4 MiB segments: about one segment plus 1 MiB. Spec 8 without R7 says
-what that is: zeros over every byte after the end of the recovered prefix, up to the end of the active segment, plus
-the rewrite of the data that was unsynced at the crash. In these states the child is killed before its first sync
+segment) in every run. A crash open at 32 MiB segments wrote 34,603,176 bytes (33.0 MiB) after `crash-long-tail` in
+every run, and after `crash-kill` in the three quiet runs. After `crash-kill` under load it wrote 36,850,440,
+33,704,712 and 33,704,712 bytes, and 33,704,712 in the quiet `open-stats` run: 32.1 to 35.1 MiB over all
+`crash-kill` runs. At 4 MiB segments it wrote 5,243,048 bytes (5.0 MiB), except 4,344,584 (4.1 MiB) in two loaded
+`crash-kill` runs. That is about one segment plus 1 MiB. Spec 8 without R7 says what that is: zeros over every byte
+after the end of the recovered prefix, up to the end of the active segment, plus the rewrite of the data that was
+unsynced at the crash. In the runs that wrote one segment plus 1 MiB, the child was killed before its first sync
 certified anything, so the rewrite covers all it wrote, including the 1 MiB first segment (inferred from the child's
-write counts in the JSON). The crash open also makes 6 data syncs and 6 directory syncs, against 4 and 4.
+write counts in the JSON). In the runs that wrote about 0.9 MiB less, a sync had probably certified part of it
+before the kill (inferred). The one loaded run that wrote 3 MiB more is not explained; the count includes every
+thread, so a spare fill started inside `open` would show this way (not checked). The crash open also makes 6 data
+syncs and 6 directory syncs, against 4 and 4.
 
 So the cost of zeroing is the difference:
 
@@ -137,7 +144,13 @@ What this shows:
   crash open off the open path; the preparer would still fill a full spare after it (spec 8, inferred).
 - With R7, a crash open would write at most 1 MiB of zeros. Its time is not measured (gate 5 is not built). The
   new-journal open, which writes 1 MiB and syncs 4 and 4 times, is a fair guide to its lower bound (inferred).
-- A short tail costs less: `crash-short-tail` at 32 MiB took 32.3 ms quiet, but 745 ms under load.
+- `crash-short-tail` does not isolate a short tail. Its child wrote a nearly full segment (33,751,040 bytes at
+  32 MiB), and its open wrote exactly as many bytes as the `crash-long-tail` open in every cell except quiet at
+  32 MiB, both prefill modes (measured). There, with background prefill, it wrote 8.2-22.7 MiB and took 32.3 ms; in
+  the one `open-stats` run of that cell it wrote as much as the long tail. So the 32.3 ms reflects how much a sync had
+  certified before the kill, not the length of the tail (inferred). It does not show that a short tail costs less.
+  Under load it took 745 ms. A bench child that takes a barrier before it reports `ready` would isolate the tail
+  (gap, section 8).
 
 ### 2.3 The clean probe against the full scan (item 2; measured)
 
@@ -152,7 +165,9 @@ are guest numbers and not compared with the host's.
 | 4 MiB | 8.87 [7.22-21.3] | 12.2 [12.2-12.3] | 11.9 [10.7-15.5] | 20.6 [19.7-21.6] |
 
 Both write nothing beyond the open mark and make 1 data sync and 2 directory syncs. The probe's cost does not grow
-with the segment size; the scan's does. A cold cache on the host was not measured.
+with the segment size; the scan's does. A cold cache on the host was not measured. Under the scan (`full_tail_scan`),
+recovery reads the segment that holds E in two passes, one for a nonzero byte after E and one for frames, which adds
+a little CPU (inferred from `recovery.rs`).
 
 ### 2.4 Disk use (item 9; measured)
 
@@ -175,10 +190,11 @@ CELLS="quiet cpu-fsync" MODES=bursty STORES="durable-log-crate durable-log-nosyn
   bench/run-phase0.sh target/bench-results/p2-latency 30 3
 ```
 
-From `Journal::info()` over the measured window, bursty mode, default options (32 MiB segments, 100 ms
-`sync_interval`, 10 MiB size trigger, background prefill). Pass time runs from the capture to the end of the pass's
-last `fdatasync`. Exposure is per certifying pass: how long its oldest record was visible but not durable. This is
-the crate's real power-loss window (measured).
+From `Journal::info()`, bursty mode, default options (32 MiB segments, 100 ms `sync_interval`, 10 MiB size
+trigger, background prefill). Passes per second and the means are over the measured window; the maxima include the
+2 s warm-up (as `tables.md` says). Pass time runs from the capture to the end of the pass's last `fdatasync`.
+Exposure is per certifying pass: how long its oldest record was visible but not durable. This is the crate's real
+power-loss window (measured).
 
 | Cell | Sync passes/s | Pass time mean / max | Exposure mean / max |
 |---|---|---|---|
@@ -264,7 +280,7 @@ measured window and since open (measured):
 - Background, quiet: the top rate reached was 24-25 MiB/s. No wait in the window at any rate or size. Since open:
   at 32 MiB, 1 wait (medians 28-37 ms) at caps of 20 MiB/s and above, and in 2 of 3 runs at 10 MiB/s; at 4 MiB,
   none.
-- Background, cpu-fsync: under 1 MiB/s (160-195 appends/s). No wait, in the window or since open.
+- Background, cpu-fsync: under 1 MiB/s (cell medians 153-198 appends/s). No wait, in the window or since open.
 - Explicit without `prepare()`, quiet: one wait per rollover. At the top rate, 32 MiB: 23-24 waits, 1.7-1.8 s in
   total; 4 MiB: about 180 waits, about 3 s. Since open, a few more, from the warm-up.
 - Explicit without `prepare()`, cpu-fsync: 32 MiB, 1 wait of 1.0-1.4 s; 4 MiB, 3 waits, 1.2-1.4 s in total.
@@ -350,7 +366,10 @@ now makes 4 directory fsyncs (measured above, section 2.1). Spec 5.5 and 5.6 sta
 counts the extra sync. The simulated disk gained `UnlinkLoss::AnySubsetAndMkdirs`, which keeps each unsynced mkdir on
 its own coin flip, and a recovery test, `create_cut_by_power_loss_with_lost_mkdirs_reopens`, cuts a first open, a
 barrier append and a close at every storage call with that mode and requires the next open to succeed with the
-barrier record kept. Every output in `phase2-data/qualify/` is from the fixed commit.
+barrier record kept. A second test, `create_after_killed_create_syncs_existing_dirs` (gate 4 review), kills a create at
+each call, then kills the next open at each of its calls, then applies a power loss in that mode, and requires the
+open after it to succeed. That next open finds `main/` and `reap/` already made and skips the mkdirs, so it guards
+the sync that runs when both existed (section 7.3). Every output in `phase2-data/qualify/` is from the fixed commit.
 
 ### 6.3 Teeth for the replay checker (measured, `qualify/teeth.txt`)
 
@@ -363,7 +382,12 @@ RECORDS=1500 qualify/replay-v02.sh`, then reverted:
 - "Unlink before the trim marker is synced": the replay passes (404 points on ext4 and 402 on XFS, 0 failed). In
   every run the frame reached the disk before the unlinks; the bug needs a reordering or a slower sync that a
   write-order replay does not produce (inferred). The simulated test
-  `trimmed_frame_is_synced_before_the_first_unlink` fails with it (measured, two runs).
+  `trimmed_frame_is_synced_before_the_first_unlink` failed with it in two runs, at different assertions: its
+  power-loss loop depended on thread timing and passed in one of them. The gate 4 review made it deterministic: a
+  failure point holds every sync pass until the trim is seen waiting for its frame's sync, so a trim that unlinks
+  first does so while no pass can have synced the frame. The loop is now its own test,
+  `power_loss_after_the_first_unlink_keeps_the_marker`. Both fail at the same assertion in every run with the bug
+  (section 7.3).
 
 ### 6.4 Guest numbers
 
@@ -438,23 +462,49 @@ plan, as run):
 | 1 | API and options, sync timing, filesystem class | 13 |
 | 2 | Format revision 2, clean open, crash open without R7 | 30 (28 planned, 2 added for later fixes) |
 | 3 | Retention | 23 |
-| 4 | Qualification: the replay checker | 2 (section 6.3; one caught by the replay, one only by the simulated test) |
+| 4 | Qualification and the gate 4 review fixes | 8 (below; the replay's miss of the trim bug is not counted) |
 
-Total: 68. The create-order fix's test has no recorded teeth run in this phase.
+Total: 74.
+
+Gate 4's rows. Each was run on the simulated disk or the qualify tools' own tests unless it says replay (measured):
+
+| Bug put back | Test | Result |
+|---|---|---|
+| Skip the open mark's sync | `replay-v02.sh` | fails with reapable records (section 6.3) |
+| Unlink before the trim marker is synced | `replay-v02.sh` | passes: not caught by the replay (section 6.3) |
+| The same | `trimmed_frame_is_synced_before_the_first_unlink` | fails in 6 of 6 runs: "the marker is not on disk" (left `[]`, right `[2]`) |
+| The same | `power_loss_after_the_first_unlink_keeps_the_marker` | fails in 6 of 6 runs: "seed 0: the marker is lost" (left `[]`, right `[2]`) |
+| Create: the journal directory sync before the rename removed | `create_cut_by_power_loss_with_lost_mkdirs_reopens` | fails: "crash at op 18, seed 4: reopen: I/O error on /j/reap: entity not found" |
+| Create: that sync run only if a mkdir ran | `create_after_killed_create_syncs_existing_dirs` | fails: "first create killed at op 11, second at op 18, seed 0: reopen: I/O error on /j/main: entity not found"; the test above passes |
+| Checker: a `TRIM` line counted whether or not the point reaches its mark | `checker_rejects_segments_gone_before_the_trim_mark` | fails: "segments trimmed at a point before the TRIM mark were accepted" |
+| Checker: `TRIM` and `TRIMMED` lines ignored | `checker_accepts_a_completed_trim` | fails: "recovery 1: seqs are not dense: g1.650 follows seq 0" |
+| Checker: an unparseable `--upto-mark` read as mark 0 | `upto_mark_parses_only_known_marks` | fails: "\"m\" was accepted" |
+
+With the bug removed (the code as committed), the binary with the two trim tests passed 200 runs of 200, run one
+after another. The
+create-sync removal also fails the new create test ("first create killed at op 11, second at op 18, seed 0: reopen:
+I/O error on /j/main: entity not found").
 
 ## 8. Gaps and caveats
 
 - The independent re-run of the load cell (section 4) is pending; the verifier adds it.
 - The sealing cell (R7) was not run: gate 5 is not built. A sealing crash open's time is inferred only.
-- No test yet kills a create part way and then cuts the next open, which finds `main/` and `reap/` already made, by a
-  power loss. The new test cuts one run at every call and then applies one power loss.
-- The `crash_sim` drivers have not run in the new `UnlinkLoss::AnySubsetAndMkdirs` mode; only the new recovery test
-  uses it.
+- A journal whose create was cut by a v1 build, or by a 0.2 build before `9d6e173`, between the `generations` rename
+  and the final directory sync can, after a power loss, hold `generations` without `main/` or `reap/`. Every open
+  of it then fails. This is not handled. A possible fix: `open_existing` remakes a missing `main/` or `reap/` when
+  every entry of the generations table starts at seq 1 (nothing was ever written).
+- The `crash_sim` drivers have not run in the new `UnlinkLoss::AnySubsetAndMkdirs` mode; only the two create tests
+  use it.
 - The append rate at which background spare waits start to rise was not found: the `max` workload (one caller, with
   barriers) cannot append faster than the fill. The burst after an open into a short segment shows only as the one
   wait at the first rollover; no record larger than the short segment was appended after an open.
-- The open-time crash states kill the child before its first sync certifies anything, so their rewrite includes all
-  the child wrote (inferred from the counts). A crash later in a long run would rewrite only the unsynced data.
+- In most open-time crash runs the child was killed before its first sync certified anything, so the rewrite
+  includes all the child wrote (inferred from the counts; section 2.2 lists the runs that wrote less). A crash later
+  in a long run would rewrite only the unsynced data.
+- `crash-short-tail` does not isolate a short tail (section 2.2): its open wrote as much as the long tail's in every
+  cell but quiet 32 MiB, and there the amount depended on what a sync had certified before the kill. The bench child
+  should take a barrier before it reports `ready` and record E, so the open's zero write covers only the tail. Not
+  re-run.
 - The sync counts come from one run per cell in a separate build; the times come from the plain build.
 - A cold page cache was measured only in the guest. Disk use with a TTL was not measured.
 - Latency on the host was run on ext4 only. btrfs has no cell under load; its speed numbers are from the Phase 0
@@ -477,7 +527,7 @@ the updated release regardless of whether we build Gate 5."
 Open:
 
 1. **Q3: the open cost after a crash (R7, gate 5).** Measured (section 2.2): a zeroing crash open at 32 MiB takes
-   64.6 ms quiet and 816 ms under load and writes 33 MiB, against 17.9 ms and 348 ms for a new journal that writes
+   64.6 ms quiet and 816 ms under load and writes 32-35 MiB, against 17.9 ms and 348 ms for a new journal that writes
    1 MiB. At 4 MiB: 24.1 ms and 776 ms. It is about v1's crash-open cost, and only after an unclean stop; clean opens
    take 7.0 ms and 170 ms.
    - The case for sealing (the author's first lean, spec 23): D9, the consumer and not the journal chooses when a
