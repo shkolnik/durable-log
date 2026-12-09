@@ -1130,12 +1130,17 @@ fn orphan_reap_activation_is_deleted_at_crash_open() {
     let body = [bytes(1, 600), marker.clone(), bytes(2, 300)].concat();
     let mut fx = open(22);
     let d = fx.durable(bytes(1, 64));
+    // A sync pass woken by the writer holds after its capture, so nothing syncs the segment before the kill.
+    fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
     // The activation of spare 1 and the body reach the page cache; the write of the `ReapRef` fails.
     fx.sim.fail_next(SimOp::Write, "/j/main/", std::io::ErrorKind::Other);
     assert!(fx.block(fx.j().append(body, Class::Reapable)).is_err(), "the main write did not fail");
+    fx.sim.kill();
+    fx.env.failpoints.release("sync.after_capture");
+    // Scan only once the threads are stopped: a preparer can rename a temporary file between the list and the open.
+    fx.drop_journal();
     assert_eq!(holding(&*fx.sim, &marker), vec![reap_path(1)]);
     assert_eq!(holding(&*fx.sim.disk_snapshot(), &marker), Vec::<PathBuf>::new(), "the body was synced");
-    fx.kill();
     // No reap spare is ready at the close, as in the driver's run, where the close stopped the preparer mid-fill:
     // the clean open then has no other spare to keep.
     let mut explicit = options();
