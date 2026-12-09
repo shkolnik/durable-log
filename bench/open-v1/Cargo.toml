@@ -1,0 +1,18 @@
+[package]
+name = "open-v1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Open-time benchmark of durable-log v1, beside write-speed's open mode. Built by bench/run-open.sh only."
+
+# A workspace of its own, so the main workspace's lock file never holds v1 (see bench/README.md).
+[workspace]
+
+[dependencies]
+# bench/run-open.sh checks out v1 (commit e1162a0) at this path with `git worktree add` and removes it afterwards.
+durable-log = { path = "../../target/v1-src/crates/durable-log" }
+tokio = { version = "1", features = ["rt"] }
+
+[lints.rust]
+unsafe_code = "forbid"
