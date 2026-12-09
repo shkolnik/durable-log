@@ -734,6 +734,11 @@ impl Writer {
         if let Some(InternalReq::Reaped(through, tx)) = self.take_reaped() {
             self.serve_reaped(through, tx);
         }
+        // From here a preparer or reaper failure no longer fails the journal (spec 12); one that came before stops
+        // the mark.
+        if !self.shared.commit_to_close_mark() {
+            return false;
+        }
         let state = self.checkpoint_state(req);
         let Some(reply) = self.write_close_mark(state) else { return false };
         let _ = tx.send(reply);
@@ -754,8 +759,13 @@ impl Writer {
             Ok(Ok(short)) => short,
             Ok(Err(SpareError::DiskFull)) => return Some(InternalReply::NoRoom),
             Ok(Err(SpareError::Stopped)) | Err(_) => {
-                // The preparer reported its failure before stopping; this only covers a stop with none.
-                self.shared.fail(FailCause { what: "a preparer stopped".into(), path: None, source: None });
+                // The preparer reported its failure before stopping, after the commit to the mark: that failure is
+                // the cause. The fallback only covers a stop with none.
+                self.shared.fail_after_commit(FailCause {
+                    what: "a preparer stopped".into(),
+                    path: None,
+                    source: None,
+                });
                 return None;
             }
         };

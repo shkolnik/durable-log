@@ -1222,7 +1222,10 @@ impl Position {
 3. The sync thread runs a final sync; that sync's `Checkpoint` is written by the writer and synced by the sync
    thread (the writer never fsyncs), so everything is certified on disk (unless there is no room, section 5.4). It
    is written even with nothing new to certify, and carries the close mark (5.2, 9). The first error, if any, is
-   `close`'s result. A journal that failed writes no close mark.
+   `close`'s result. A journal that failed writes no close mark. After the writer commits to serving the close
+   request, a failure of a thread that writes no main segment (a preparer, the reaper) is not a journal failure and
+   not `close`'s result: everything is certified, and the next open removes the temporary files. It fails the
+   close only if the mark then cannot be written because of it (gate 2 decision, for the owner to confirm).
 4. Threads stop and are joined; followers' `next_batch` returns end-of-journal; nothing waits for readers.
 5. Pass the trim gate (section 10), so that no trim of this process is still unlinking. Then release `LOCK`.
 
