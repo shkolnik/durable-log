@@ -70,21 +70,25 @@ jobs:
       - name: actionlint
         run: '"$RUNNER_TEMP/actionlint"'
 
+  # The default suite and the fault-injection suite run as separate jobs, in parallel: run one after the other in
+  # debug, they no longer fit one job's time limit.
   test:
-    name: test (${{ matrix.target }})
+    name: test (${{ matrix.target }}, ${{ matrix.suite }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        # Static musl builds must build and pass on both architectures (CLAUDE.md, platform).
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+        suite: [default, fault-injection]
         include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          # Static musl builds must build and pass on both architectures (CLAUDE.md, platform).
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,17 +107,20 @@ jobs:
           .github/scripts/retry.sh -- rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target }}-${{ matrix.suite }}
       - name: Fetch dependencies
         run: .github/scripts/retry.sh -- cargo fetch --locked
       - name: cargo build
+        if: matrix.suite == 'default'
         run: cargo build --workspace --all-targets --locked --target ${{ matrix.target }}
       - name: cargo test
+        if: matrix.suite == 'default'
         run: cargo test --workspace --locked --target ${{ matrix.target }}
       - name: cargo test, fault injection
+        if: matrix.suite == 'fault-injection'
         run: cargo test -p durable-log --features fault-injection --locked --target ${{ matrix.target }}
       - name: Check the musl binary is static
-        if: endsWith(matrix.target, '-musl')
+        if: matrix.suite == 'default' && endsWith(matrix.target, '-musl')
         run: |
           bin=target/${{ matrix.target }}/debug/write-speed
           file "$bin"
