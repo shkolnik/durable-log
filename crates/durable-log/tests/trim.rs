@@ -249,6 +249,11 @@ impl Fx {
     /// A power loss, then a reopen.
     fn power_loss_and_reopen(&mut self, seed: u64) {
         self.sim.power_loss(seed);
+        self.reopen_after_power_loss();
+    }
+
+    /// The rest of `power_loss_and_reopen`, for a test that releases a held thread after the power loss.
+    fn reopen_after_power_loss(&mut self) {
         self.journal = None;
         self.wait_threads();
         self.env = self.env.after_crash(&self.sim);
@@ -490,14 +495,18 @@ fn trim_before_takes_a_lost_position_by_order() {
     fx.roll_to(3);
     fx.append(REC);
     fx.certify();
-    // Not synced: no tick, no barrier, no rollover.
+    // Not synced: no tick, no barrier, no rollover, and a pass the writer's kick starts holds after its capture
+    // until the power loss.
+    fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
     let mut lost = None;
     for _ in 0..3 {
         lost = Some(fx.append(100));
     }
     let lost = lost.unwrap();
     assert_eq!(fx.active(), 3);
-    fx.power_loss_and_reopen(32);
+    fx.sim.power_loss(32);
+    fx.env.failpoints.release("sync.after_capture");
+    fx.reopen_after_power_loss();
     assert!(
         matches!(fx.block(fx.j().wait_durable(lost)), Err(Error::PositionLost { .. })),
         "the power loss kept the record"
