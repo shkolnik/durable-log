@@ -357,6 +357,13 @@ pub(crate) struct Synced {
     /// Unit tests only: threads asleep in `wait_covers`, so a test can wait until a waiter really sleeps.
     #[cfg(test)]
     pub parked: std::sync::atomic::AtomicUsize,
+    /// Unit tests only: calls to `publish`, counted under the lock.
+    #[cfg(test)]
+    pub publishes: std::sync::atomic::AtomicUsize,
+    /// Unit tests only: the `publishes` count the last waiter saw as it went to sleep, under the lock. Equal to
+    /// `publishes` once a waiter sleeps after the last publish, so only a later `wake` can wake it.
+    #[cfg(test)]
+    pub parked_after: std::sync::atomic::AtomicUsize,
 }
 
 impl Synced {
@@ -371,6 +378,8 @@ impl Synced {
                 None => known.push((kind, id, offset)),
             }
         }
+        #[cfg(test)]
+        self.publishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(known);
         self.changed.notify_all();
     }
@@ -400,8 +409,12 @@ impl Synced {
             }
             // Counted under the lock: once a test sees the count, `wake` cannot notify before this thread sleeps.
             #[cfg(test)]
-            self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
+            {
+                self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let seen = self.publishes.load(std::sync::atomic::Ordering::SeqCst);
+                self.parked_after.store(seen, std::sync::atomic::Ordering::SeqCst);
+            }
+            known =self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
             #[cfg(test)]
             self.parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
