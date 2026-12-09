@@ -3,7 +3,8 @@
 //! `write-speed open --state new|clean|crash-kill|crash-long-tail|crash-short-tail [--segment-mib 32]
 //!  [--prefill background|on-open|explicit] [--tail-check probe|scan] --cell LABEL --rep N --dir DIR --out FILE`
 //! `write-speed open --has-open-stats` prints whether this binary was built with the `open-stats` feature and exits
-//! 0 if it was, 1 if not.
+//! 0 if it was, 1 if not. `--drop-caches` (root only; `qualify/guest-speed.sh` uses it in the guest) runs `sync` and
+//! drops the page cache after the state is built and before the timed open, so the open reads from the disk.
 //!
 //! States: `new` opens a directory that does not exist. `clean` appends 2,000 records, closes, then opens. The crash
 //! states re-execute this binary as a child (`CHILD_COMMAND`) that appends without barriers and is killed with
@@ -98,6 +99,8 @@ struct OpenArgs {
     rep: u32,
     dir: PathBuf,
     out: PathBuf,
+    /// `--drop-caches`: a cold-cache open.
+    drop_caches: bool,
 }
 
 /// Whether this binary was built with the `open-stats` feature (the crate's `fault-injection` feature).
@@ -106,10 +109,15 @@ pub const HAS_OPEN_STATS: bool = cfg!(feature = "open-stats");
 pub fn main(mut it: impl Iterator<Item = String>) -> Result<(), String> {
     let (mut state, mut segment_mib, mut prefill, mut tail, mut cell, mut rep, mut dir, mut out) =
         (None, 32, PrefillMode::Background, TailCheck::Probe, None, 1, None, None);
+    let mut drop_caches = false;
     while let Some(k) = it.next() {
         if k == "--has-open-stats" {
             println!("open-stats: {}", if HAS_OPEN_STATS { "yes" } else { "no" });
             std::process::exit(if HAS_OPEN_STATS { 0 } else { 1 });
+        }
+        if k == "--drop-caches" {
+            drop_caches = true;
+            continue;
         }
         let v = it.next().unwrap_or_else(|| usage());
         match k.as_str() {
@@ -144,6 +152,7 @@ pub fn main(mut it: impl Iterator<Item = String>) -> Result<(), String> {
         rep,
         dir: dir.unwrap_or_else(|| usage()),
         out: out.unwrap_or_else(|| usage()),
+        drop_caches,
     };
     if a.tail_check == TailCheck::Scan && a.state != State::Clean {
         return Err("--tail-check scan applies to --state clean only".into());
@@ -209,6 +218,15 @@ fn run(a: OpenArgs) -> Result<(), String> {
         State::CrashKill | State::CrashLongTail | State::CrashShortTail => {
             child_bytes = Some(crash_child(&jdir, a.state, a.cfg.segment_mib)?);
         }
+    }
+
+    if a.drop_caches {
+        // Clean pages only are dropped, so write everything back first.
+        let synced = std::process::Command::new("sync").status().map_err(|e| format!("run sync: {e}"))?;
+        if !synced.success() {
+            return Err(format!("sync: {synced}"));
+        }
+        std::fs::write("/proc/sys/vm/drop_caches", "3\n").map_err(|e| format!("drop the page cache: {e}"))?;
     }
 
     // The timed open.

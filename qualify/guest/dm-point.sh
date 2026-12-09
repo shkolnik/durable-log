@@ -13,6 +13,10 @@ if ! mount -t "$FS" /dev/mapper/snap /mnt/p 2> /tmp/mount.err; then
 fi
 out=$(dlog-qualify check --dir /mnt/p/journal --witness /tmp/witness.txt --upto-mark "$DLOG_LAST_MARK" 2>&1)
 rc=$?
+if [ "$rc" -ne 0 ]; then
+  # What the failed point left, after the checker's attempt: names and sizes, for the log only.
+  echo "POINT FILES $where: $(find /mnt/p/journal -exec ls -ld {} \; 2>&1 | head -n 40 | tr '\n' '|')"
+fi
 umount /mnt/p
 dmsetup remove snap
 if [ "$rc" -eq 0 ]; then
