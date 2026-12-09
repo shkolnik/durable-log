@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::clock::JournalClock;
@@ -20,7 +20,7 @@ use crate::journal::{Inner, Journal, ThreadExits};
 use crate::open_clean::clean_open;
 use crate::options::{Options, Prefill};
 use crate::position::{Generation, Position};
-use crate::preparer::{Ids, Preparer, Spare, SpareError};
+use crate::preparer::{Ids, Preparer, Spare, SpareError, make_short};
 use crate::read::ReadState;
 use crate::reap::{ReaperOpts, run_reaper};
 use crate::recovery::{Mode, Recovered, TailState, recover};
@@ -70,11 +70,43 @@ pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Jou
         Err(e) => return Err(Error::Io { path: lock_path, source: e }),
     };
     let names = storage.list(dir).map_err(io_err(dir))?;
-    if names.iter().any(|n| n == GENERATIONS) {
-        return open_existing(dir, options, env, lock, fs);
+    let prefill = options.prefill;
+    let journal = if names.iter().any(|n| n == GENERATIONS) {
+        open_existing(dir, options, env, lock, fs)?
+    } else {
+        clear_unfinished_create(&env, dir, &names)?;
+        create_new(dir, options, env, lock, fs)?
+    };
+    if prefill == Prefill::OnOpen {
+        // R8: `open` returns only once the spares are ready, whichever way it opened. On an error (`NoSpace` when
+        // the disk is full) the journal is closed again, its threads gone and its lock released, and the error is
+        // returned.
+        if let Err(e) = journal.prepare() {
+            let _ = block_on(journal.close());
+            return Err(e);
+        }
     }
-    clear_unfinished_create(&env, dir, &names)?;
-    create_new(dir, options, env, lock, fs)
+    Ok(journal)
+}
+
+/// Runs `fut` to completion on this thread. `Journal::close` only waits on a `tokio::sync::watch`, which needs no
+/// runtime, so `open` (a blocking call) can close a journal it opened without one.
+fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::park();
+    }
 }
 
 /// Without `generations`, a journal directory holds only `LOCK`, `generations.tmp`, `main/` and `reap/`.
@@ -390,14 +422,15 @@ fn start_main_preparer(
         options.segment_size,
         options.spare_segments,
         fail_journal(shared),
-        Prefill::Background,
+        options.prefill,
         ready,
     ))
 }
 
 /// Starts a new generation (spec 5.5, 8.9): appends its table entry and syncs it (unless the table already holds
-/// it), then writes the `GenerationStart` (in E's segment, or as the first frame of a newly activated spare) and
-/// syncs it.
+/// it), then writes the `GenerationStart` with flags 0 and syncs it: at E when it fits the data area (case a), else
+/// as the first frame of a new short segment (case b; `NoSpace` without room for it, case c). A new journal has no
+/// E and always takes a short segment.
 fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration) -> Result<Boot> {
     let storage = &*env.storage;
     let mut generations = st.generations;
@@ -423,20 +456,27 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
     };
     let gs_len = frame_len(GENERATION_START_LEN) as u64;
     let mut catalog = st.catalog;
+    // Case a: the frame fits the data area of E's segment (the reserve does not count).
     let fits = st.resume.filter(|&(_, size, end)| end + gs_len <= size.saturating_sub(RESERVED_TAIL));
-    let (preparer, active, gs_at) = match fits {
+    let (short, active, gs_at) = match fits {
         Some((id, size, end)) => {
             let path = main_dir.join(segment_name(id));
             let file = storage.open(&path, OpenMode::ReadWrite).map_err(io_err(&path))?;
-            (None, Spare { id, file, size }, end)
+            (false, Spare { id, file, size }, end)
         }
+        // Case b, and a new journal: a short segment with the next id, made on this thread. Always a new file:
+        // step 6 removed every later segment, spares included, so no old spare can be reused. Case c: no room for
+        // it is `NoSpace`.
         None => {
-            let preparer =
-                start_main_preparer(env, &main_dir, options, &shared, salt, st.next_main_id.max(1), Vec::new());
-            let spare = match preparer.take() {
+            let id = st.next_main_id.max(1);
+            let short_env = Env { short_segment: env.short_segment.min(options.segment_size), ..env.clone() };
+            let spare = match make_short(&short_env, &main_dir, salt, id) {
                 Ok(spare) => spare,
                 Err(SpareError::DiskFull) => return Err(Error::NoSpace),
-                Err(SpareError::Stopped) => return Err(preparer_error(&shared, &main_dir)),
+                Err(SpareError::Stopped) => {
+                    let source = io::Error::other("making a short segment failed");
+                    return Err(Error::Io { path: main_dir.join(segment_name(id)), source });
+                }
             };
             let path = main_dir.join(segment_name(spare.id));
             let header = SegmentHeader {
@@ -456,7 +496,7 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
             // generation that never started.
             crate::failpoint::hit(&env.failpoints, "open.after_activate").map_err(io_err(&path))?;
             catalog.push(SegMeta { id: spare.id, generation: st.generation, first_seq: st.next_seq, size: spare.size });
-            (Some(preparer), spare, HEADER_LEN)
+            (true, spare, HEADER_LEN)
         }
     };
     // The certified state ends at E; with no surviving segment, where the new segment's frames begin.
@@ -477,6 +517,11 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
     encode_main(salt, &frame, &mut buf);
     let seg_path = main_dir.join(segment_name(active.id));
     active.file.write_all_at(&buf, gs_at).map_err(io_err(&seg_path))?;
+    if short {
+        // The activation and the first frame are written, not synced. A crash here leaves a segment of a higher
+        // generation that the next walk enters only if its `GenerationStart` reached the disk whole (spec 8.4).
+        crate::failpoint::hit(&env.failpoints, "open.short.after_activate").map_err(io_err(&seg_path))?;
+    }
     active.file.sync_data().map_err(io_err(&seg_path))?;
     Ok(Boot {
         shared,
@@ -488,7 +533,7 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
         end_offset: gs_at + buf.len() as u64,
         active,
         certified,
-        main_preparer: preparer,
+        main_preparer: None,
         opened_clean: false,
         kept_spares: Vec::new(),
     })
@@ -561,7 +606,7 @@ pub(crate) fn start_threads(
             options.reap_segment_size,
             1,
             fail_journal(&shared),
-            Prefill::Background,
+            options.prefill,
             Vec::new(),
         ))
     });
@@ -644,16 +689,6 @@ pub(crate) fn start_threads(
             read,
         }),
     })
-}
-
-/// The preparer stopped during open: it reported why through `on_failure`.
-fn preparer_error(shared: &Shared, main_dir: &Path) -> Error {
-    let Some(cause) = shared.failed() else {
-        return Error::Io { path: main_dir.to_path_buf(), source: io::Error::other("the preparer stopped") };
-    };
-    let path: PathBuf = cause.path.clone().unwrap_or_else(|| main_dir.to_path_buf());
-    let kind = cause.source.as_ref().map_or(io::ErrorKind::Other, io::Error::kind);
-    Error::Io { path, source: io::Error::new(kind, cause.to_string()) }
 }
 
 /// Starts a journal thread through `Env::spawn`, which counts it before it starts and drops its `ThreadGuard` (and

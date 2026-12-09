@@ -660,6 +660,10 @@ impl Preparer {
     }
 
     /// Blocks until a spare is ready, or returns `DiskFull` while the flag is set, or `Stopped`.
+    #[cfg_attr(
+        not(all(test, feature = "fault-injection")),
+        allow(dead_code, reason = "since gate 2 the open makes a short segment; only tests take spares")
+    )]
     pub fn take(&self) -> Result<Spare, SpareError> {
         let mut state = lock(&self.shared.state);
         loop {
@@ -863,10 +867,6 @@ impl Drop for Preparer {
 /// `short_segment` lowered to it. Failure point `open.short.after_rename` is hit after the rename and before the
 /// `sync_dir`. Any other error is `SpareError::Stopped`; the temporary or renamed file is then left for the next
 /// open's recovery, as a spare the preparer did not finish.
-#[cfg_attr(
-    not(all(test, feature = "fault-injection")),
-    expect(dead_code, reason = "gate 2 units D and E call it from the open")
-)]
 pub(crate) fn make_short(env: &Env, dir: &Path, salt: u64, id: u64) -> Result<Spare, SpareError> {
     let storage = &*env.storage;
     let mut progress = Progress::default();
