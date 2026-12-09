@@ -2,8 +2,8 @@
 
 Date: 2026-12-09. Status: gate 4 of the v0.2 plan. Gates 1 to 3 are merged; gate 4's units A, B and C are merged,
 with the create-order fix found by the btrfs run (`9d6e173`). Every benchmark and guest run below used commit `0137b9f`.
-The gate 4 review ran; its fixes change tests, tools, scripts and text, and no code a default build runs, so no
-number was re-run. The independent re-run of the load cell has not run yet. Gate 5 (sealing, R7) is not built.
+The gate 4 review ran; its fixes change tests, tools, scripts and text, and no crate code outside the
+`fault-injection` feature, so no number was re-run. The independent re-run of the load cell has not run yet. Gate 5 (sealing, R7) is not built.
 
 "Measured" means a run that was executed and seen. "Inferred" means it follows from the design, the code or other
 numbers, but no run shows it directly. Host numbers come from one machine, on ext4, with the cells of Phase 0:
