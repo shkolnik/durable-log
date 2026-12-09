@@ -701,7 +701,10 @@ impl Writer {
 
     /// Spec 10: `through` is clamped below the active segment and below the segment that holds the certified end
     /// offset, so nothing that is not certified durable is dropped. A request that covers nothing new once clamped
-    /// gets `Unchanged`. The trim reads the clamped value from `Shared::trim_written` once it has the reply.
+    /// gets `Unchanged`. The trim reads the clamped value from `Shared::trim_written` once it has the reply. That is
+    /// safe because the trim gate serializes trims: no other trim's request can store a value in between. Carrying
+    /// the value in `InternalReply::Written` instead would change the variant the reaper shares (gate 3 review,
+    /// left as is).
     fn serve_trimmed(&mut self, through: u64, tx: SyncSender<InternalReply>) {
         let limit = self.active.id.min(self.certified.segment_id).saturating_sub(1);
         let through = through.min(limit);
