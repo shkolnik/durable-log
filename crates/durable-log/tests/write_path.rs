@@ -137,6 +137,12 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     rx.recv_timeout(HANG).expect("hung")
 }
 
+/// Waits until a thread is parked at the `Hold` point `name`; the deadline only turns a hang into a failure.
+fn held(env: &TestEnv, name: &'static str) {
+    let failpoints = env.failpoints.clone();
+    bounded(move || failpoints.wait_until_held(name));
+}
+
 fn records(frames: &[ScannedFrame]) -> Vec<&ScannedFrame> {
     frames.iter().filter(|f| f.kind == ScannedKind::Record).collect()
 }
@@ -223,7 +229,7 @@ fn barrier_waits_for_sync() {
     let p = fx.append(record(3, 0)).unwrap();
     let j = fx.journal.clone();
     let barrier = fx.rt.spawn(async move { j.wait_durable(p).await });
-    fx.env.failpoints.wait_until_held("sync.after_capture");
+    held(&fx.env, "sync.after_capture");
     assert!(!barrier.is_finished(), "the barrier completed while the sync was held");
     assert_eq!(fx.journal.durable(), None);
     fx.env.failpoints.release("sync.after_capture");
@@ -370,7 +376,7 @@ fn exposure_runs_from_first_uncaptured_write_to_publish() {
     fx.env.failpoints.set("sync.before_publish", FailAction::Hold, 0);
     let j = fx.journal.clone();
     let barrier = fx.rt.spawn(async move { j.wait_durable(second).await });
-    fx.env.failpoints.wait_until_held("sync.before_publish");
+    held(&fx.env, "sync.before_publish");
     let clock = fx.clock.clone();
     bounded(move || clock.advance(Duration::from_millis(170)));
     fx.env.failpoints.release("sync.before_publish");
@@ -386,9 +392,9 @@ fn exposure_runs_from_first_uncaptured_write_to_publish() {
 
 #[test]
 fn barrier_not_held_by_spare_fill() {
-    // The second fill (spare 2) holds; spare 1 is taken at open.
-    let fx = open_armed(8, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
-    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    // The first fill, spare 2, holds (R8: the open makes a short segment and takes no spare).
+    let fx = open_armed(8, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
+    held(&fx.env, "preparer.after_fill");
     let first = fx.append(record(8, 0)).unwrap();
     // Three 300 KiB records fill segment 1; the fourth needs spare 2.
     for i in 0..3u8 {
@@ -573,7 +579,7 @@ fn concurrent_close(seed: u64, cancel_first: bool) {
         first = None;
     }
     // Nothing synced before close, so the final pass is the first to reach this point.
-    env.failpoints.wait_until_held("sync.after_capture");
+    held(&env, "sync.after_capture");
     let mut second = Box::pin(second_handle.close());
     assert!(poll_once(second.as_mut()).is_pending(), "a second close returned while the final sync runs");
     let reopen = Journal::open_with(DIR, Options::default(), &env);
@@ -774,7 +780,7 @@ fn admission_bounds_the_queue_and_returns_permits() {
     let j = fx.journal.clone();
     let first = fx.rt.spawn(async move { j.append(rec(1), Class::Durable).await });
     // Written, but held before its reply: its bytes stay admitted.
-    fx.env.failpoints.wait_until_held("writer.before_reply");
+    held(&fx.env, "writer.before_reply");
     let mut second = Box::pin(fx.journal.append(rec(2), Class::Durable));
     assert!(poll_once(second.as_mut()).is_pending());
     assert_eq!(durable_log::testing::queue_free_bytes(&fx.journal), 0, "the second append was not admitted");
@@ -1035,9 +1041,9 @@ fn full_segment_keeps_its_tail_for_a_checkpoint() {
     // Room for one `Checkpoint` and one `Reaped` frame (spec 5.2).
     const RESERVED_TAIL: u64 = 192;
     let size = MIB as u64;
-    // Spare 2's fill holds, so the writer has no spare to roll to.
-    let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
-    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    // Spare 2's fill (the first one: R8, the open takes no spare) holds, so the writer has no spare to roll to.
+    let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
+    held(&fx.env, "preparer.after_fill");
     let opening = fx.cache_frames();
     let gen_start = opening.last().unwrap();
     let mut rem = size - RESERVED_TAIL - (gen_start.offset + frame_bytes(gen_start.payload.len()));

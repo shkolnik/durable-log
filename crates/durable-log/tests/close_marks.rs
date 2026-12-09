@@ -307,7 +307,8 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
 
     // No spare: spare 2's fill fails on a full disk. A barrier's `Checkpoint` takes the reserve's `Checkpoint` part,
     // so the mark needs a short segment (unit C's `request_short`).
-    let fx = open_armed(5, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
+    // R8: the open takes no spare from the preparer, so its first fill is spare 2.
+    let fx = open_armed(5, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
     held(&fx.env, "preparer.after_fill");
     fx.sim.fail_next(SimOp::SyncData, "00000000000000000002.seg.tmp", std::io::ErrorKind::StorageFull);
     fx.env.failpoints.release("preparer.after_fill");
@@ -316,6 +317,8 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
     let tail = fx.frames().last().unwrap().clone();
     assert_eq!((tail.segment, tail.offset, tail.kind), (1, MIB - RESERVED_TAIL, ScannedKind::Checkpoint));
     assert!(!fx.sim.exists(&seg_path(2)).unwrap(), "spare 2 was made");
+    // R8: the new journal's segment 1 was a short segment too; count the close's alone.
+    let shorts = fx.env.failpoints.hits("open.short.after_rename");
     fx.env.failpoints.set("open.short.after_rename", FailAction::Hold, 0);
     let mut fx = fx;
     let j = fx.journal.take().unwrap();
@@ -326,7 +329,7 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
     fx.block(closing).unwrap().expect("close");
     let threads = fx.env.threads.clone();
     bounded(move || threads.wait_all_exited());
-    assert_eq!(fx.env.failpoints.hits("open.short.after_rename"), 1);
+    assert_eq!(fx.env.failpoints.hits("open.short.after_rename"), shorts + 1);
     let frames = fx.frames();
     let seg2: Vec<(u64, ScannedKind, u64)> =
         frames.iter().filter(|f| f.segment == 2).map(|f| (f.offset, f.kind, f.seq)).collect();
@@ -338,7 +341,8 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
 /// Spec 5.2: a disk too full for a short segment leaves the close without its mark; `close` still returns `Ok`.
 #[test]
 fn close_on_a_full_disk_without_room_leaves_no_mark() {
-    let fx = open_armed(6, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
+    // R8: the open takes no spare from the preparer, so its first fill is spare 2.
+    let fx = open_armed(6, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
     held(&fx.env, "preparer.after_fill");
     fx.sim.fail_while(SimOp::Rename, "main/", std::io::ErrorKind::StorageFull);
     fx.env.failpoints.release("preparer.after_fill");

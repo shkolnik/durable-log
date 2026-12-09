@@ -574,5 +574,7 @@ fn inspect_reports_header_versions_and_frame_counts() {
     }
     let new: Vec<u16> = versions.iter().filter(|(id, _)| !v1_ids.contains(id)).map(|(_, &v)| v).collect();
     assert!(!new.is_empty() && new.iter().all(|&v| v == 2), "{versions:?}");
-    assert_eq!((report.open_marks, report.close_marks, report.withdrawn, report.trimmed), (1, close_marks, 1, 1));
+    // Two open marks: this build's clean open of the v1 journal wrote one (R6: a clean open writes an open mark, no
+    // `GenerationStart`), and the forged one.
+    assert_eq!((report.open_marks, report.close_marks, report.withdrawn, report.trimmed), (2, close_marks, 1, 1));
 }
