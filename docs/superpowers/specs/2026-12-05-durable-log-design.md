@@ -546,8 +546,8 @@ When `Failed` is set:
 
 Open reads the frames written since the last certified position, so its time is proportional to the data unsynced at
 the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of appends), not to history
-(requirement 13). It also reads the first 256 bytes of every main segment that is left (the header and the opening
-frame) to build the catalog: 3,200 small reads for 100 GiB of history in 32 MiB segments.
+(requirement 13). It also reads the 64-byte header of every main segment that is left (its activation names the
+segment's first position) to build the catalog: 3,200 small reads for 100 GiB of history in 32 MiB segments.
 
 What an open writes depends on how the last run ended (R5, R7, D9):
 
@@ -1373,8 +1373,8 @@ nothing. `TrimReport` and `Prefill` are `#[non_exhaustive]` from the start.
 - `Info::generation` and `Info::syncs` keep their names and change meaning (table above).
 - The generation no longer changes at every open (R6). A consumer that read a generation change as "the process
   restarted" must read it as "there was an unclean stop".
-- A read or barrier on a position below the first segment that is left returns `Trimmed` (R10), where v1 had an
-  `UnknownPosition` branch it could not reach.
+- A read of a position below the first segment that is left returns `Trimmed` (R10), where v1 had an
+  `UnknownPosition` branch it could not reach. A barrier on such a position returns `Ok` (section 10).
 - `open` refuses network filesystems unless `Options::allow_network_fs` is set (R12). An open that worked on such
   a mount with v1 now fails.
 - On disk: a journal that this revision has opened cannot be opened by a v1 build (R17). A new journal starts in a
@@ -2104,7 +2104,7 @@ cannot tell why from the public docs. The text here is the content, not the fina
   spares ready, or `Prefill::Explicit` without a `prepare()` call. Raise `spare_segments` for bursts.
 - **Retention grain:** `trim_before` and `trim_older_than` drop whole segments, never the active one. Choose a
   segment small enough that it fills within the retention period the consumer wants.
-- **History cost:** 40 bytes of memory and one 256-byte read at open per segment kept.
+- **History cost:** 40 bytes of memory and one 64-byte read at open per segment kept.
 
 Worked examples (sizes from the formulas above; times are inferred until section 21 is measured):
 
