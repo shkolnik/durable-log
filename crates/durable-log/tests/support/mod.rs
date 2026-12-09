@@ -1,8 +1,10 @@
-//! Shared support for the crash tests: deterministic records and the witness (spec 16; plan gate 3, unit B).
+//! Shared support for the crash tests: deterministic records and the witness (spec 16; plan gate 3, unit B; v0.2
+//! gate 2, unit F).
 //!
-//! The witness records, outside the journal, every acknowledged position, every completed barrier and every record
-//! whose append failed after it may have been accepted. After a crash and reopen, `check` compares that record with
-//! the frames and reap bodies found on disk.
+//! The witness records, outside the journal, every acknowledged position, every withdrawn position, every completed
+//! barrier and every record whose append failed after it may have been accepted. After a stop and reopen,
+//! `check_open` compares that record with the frames and reap bodies found on disk, and the generation the open
+//! reported with the kind of open it was. `tail_is_zero` checks the tail invariant on a disk snapshot.
 //!
 //! `DLOG_REAPABLE=1` makes about one record in three reapable (plan gate 5, unit B); the drivers then set a TTL.
 
@@ -13,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use durable_log::testing::{ReapBody, ScannedFrame, ScannedKind, reap_bodies, scan_main};
-use durable_log::{Class, Generation, Journal, Limits, Position, Start, Storage};
+use durable_log::{Class, Generation, Journal, Limits, OpenMode, Position, Start, Storage};
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 
@@ -79,9 +81,14 @@ fn frame_pos(f: &ScannedFrame) -> Position {
     pos(f.generation, f.seq)
 }
 
-/// Kinds that take a seq (spec 5.2).
+/// Kinds that hold a record (spec 5.2).
 fn has_seq(kind: ScannedKind) -> bool {
     matches!(kind, ScannedKind::Record | ScannedKind::ReapRef)
+}
+
+/// Kinds that take a seq: the records and the `Withdrawn` frame, which holds a burned position (spec 5.2, R9).
+fn takes_seq(kind: ScannedKind) -> bool {
+    has_seq(kind) || kind == ScannedKind::Withdrawn
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -162,9 +169,19 @@ pub struct Witness {
     barriers: BTreeSet<Position>,
     /// Records whose append failed or was cancelled after it may have been accepted.
     inflight: BTreeSet<u64>,
+    /// In-flight records whose observer was set to panic: each may have left a `Withdrawn` frame instead.
+    may_withdraw: BTreeSet<u64>,
+    /// Positions refused with `ObserverPanicked` (spec 6.2, R9), with the record index whose observer panicked.
+    /// Each is burned: a `Withdrawn` frame holds it and no record may ever take it.
+    withdrawn: BTreeMap<Position, u64>,
+    /// Positions a checked reopen found lost, with the record index each was issued for. None may be issued again
+    /// (spec 5.5): a later acknowledgement there is a conflict.
+    lost: BTreeMap<Position, u64>,
     /// The highest position that survived an earlier checked reopen. Recovery certified everything up to it.
     survived: Option<Position>,
-    /// The same position acknowledged for two different records.
+    /// The generation of the last open the driver reported (`opened`).
+    generation: Option<Generation>,
+    /// One position given to two records, in any of the ways `acked` and `withdrawn` detect.
     conflicts: Vec<String>,
 }
 
@@ -180,6 +197,27 @@ impl Witness {
         {
             self.conflicts.push(format!("{p} was acknowledged for record {old} and again for record {i}"));
         }
+        if let Some(&k) = self.withdrawn.get(&p) {
+            self.conflicts.push(format!("{p} was withdrawn for record {k} and acknowledged for record {i}"));
+        }
+        if let Some(&k) = self.lost.get(&p) {
+            self.conflicts.push(format!("{p} was lost in a crash (record {k}) and acknowledged again for record {i}"));
+        }
+    }
+
+    /// The observer of record `i` panicked at `p`: the append returned `ObserverPanicked { position: p }`.
+    pub fn withdrawn(&mut self, p: Position, i: u64) {
+        if let Some(old) = self.withdrawn.insert(p, i)
+            && old != i
+        {
+            self.conflicts.push(format!("{p} was withdrawn for record {old} and again for record {i}"));
+        }
+        if let Some(&k) = self.acked.get(&p) {
+            self.conflicts.push(format!("{p} was acknowledged for record {k} and withdrawn for record {i}"));
+        }
+        if let Some(&k) = self.lost.get(&p) {
+            self.conflicts.push(format!("{p} was lost in a crash (record {k}) and withdrawn again for record {i}"));
+        }
     }
 
     /// A barrier on `p` returned `Ok`.
@@ -192,6 +230,18 @@ impl Witness {
         self.inflight.insert(i);
     }
 
+    /// As `inflight`, for a record whose observer was set to panic: it may be present, absent, or a `Withdrawn`
+    /// frame.
+    pub fn inflight_observed(&mut self, i: u64) {
+        self.inflight.insert(i);
+        self.may_withdraw.insert(i);
+    }
+
+    /// The driver opened the journal and `info()` reported `generation`. The next `check_open` compares with it.
+    pub fn opened(&mut self, generation: Generation) {
+        self.generation = Some(generation);
+    }
+
     pub fn acked_count(&self) -> usize {
         self.acked.len()
     }
@@ -200,22 +250,22 @@ impl Witness {
         self.barriers.len()
     }
 
+    pub fn withdrawn_count(&self) -> usize {
+        self.withdrawn.len()
+    }
+
     pub fn max_acked(&self) -> Option<Position> {
         self.acked.keys().next_back().copied()
     }
 
-    /// The spec 16 invariants after a reopen that started `new_generation`. `after` is what the reopen left on disk
-    /// (main frames and reap bodies); `durable_before` is the last durable position published before the crash.
-    /// Call it before appending in the new generation.
-    ///
-    /// - every barrier-confirmed position, every position `<= durable_before` and every position that survived an
-    ///   earlier checked reopen is present and byte-identical to `record(seed, i)`;
-    /// - the acknowledged survivors of each generation are a prefix of its acknowledged positions, and the seq frames
-    ///   are dense and in order;
-    /// - an unacknowledged record is an in-flight one (each at most once); nothing else appears;
-    /// - no acknowledged position names different bytes; a `ReapRef`'s bytes are its reap body, which must exist
-    ///   unless a `Reaped` frame (or the state in a `Checkpoint` or `GenerationStart`) covers its segment;
-    /// - the new generation is higher than every generation seen before, and its `GenerationStart` is present.
+    /// The highest position given out: acknowledged or withdrawn.
+    pub fn max_issued(&self) -> Option<Position> {
+        self.max_acked().max(self.withdrawn.keys().next_back().copied())
+    }
+
+    /// `check_open` for a crash open that started `new_generation`. `after` is what the reopen left on disk (main
+    /// frames and reap bodies); `durable_before` is the last durable position published before the crash. Call it
+    /// before appending in the new generation.
     pub fn check(
         &self,
         seed: u64,
@@ -223,37 +273,85 @@ impl Witness {
         durable_before: Option<Position>,
         new_generation: Generation,
     ) -> Result<(), String> {
+        self.check_open(seed, after, durable_before, new_generation, false)
+    }
+
+    /// The spec 16 invariants after an open that reported `generation` and was a clean open (`opened_clean`) or a
+    /// crash open. `after` is what the open left on disk; `durable_before` is the last durable position published
+    /// before the stop. Call it before appending after that open.
+    ///
+    /// - every barrier-confirmed position, every position `<= durable_before` and every position that survived an
+    ///   earlier checked reopen is present: a record byte-identical to `record(seed, i)`, or for a withdrawn
+    ///   position a `Withdrawn` frame;
+    /// - the survivors of each generation are a prefix of its issued positions, and the seq frames (records,
+    ///   `ReapRef`s and `Withdrawn` frames) are dense and in order; so a read sees gaps only at reaped (or expired)
+    ///   records and withdrawn positions;
+    /// - an unacknowledged record is an in-flight one (each at most once); a `Withdrawn` frame is at a withdrawn
+    ///   position or comes from an in-flight record whose observer was set to panic; nothing else appears;
+    /// - no position names two records: not two acknowledged records, not a withdrawn position and a record, not a
+    ///   position lost in a crash and a later record; this spans clean restarts within one generation;
+    /// - a `ReapRef`'s bytes are its reap body, which must exist unless a `Reaped` frame (or the state in a
+    ///   `Checkpoint` or `GenerationStart`) covers its segment;
+    /// - no frame carries a generation above `generation`;
+    /// - after a crash open, `generation` is higher than every generation seen before (in positions, the durable
+    ///   position and the last open reported to `opened`), and its `GenerationStart` is present;
+    /// - after a clean open, `generation` is the one of the last open reported to `opened` (or, with none reported,
+    ///   the highest generation seen), and every issued position is present: the close drained and certified all.
+    pub fn check_open(
+        &self,
+        seed: u64,
+        after: &Scan,
+        durable_before: Option<Position>,
+        generation: Generation,
+        opened_clean: bool,
+    ) -> Result<(), String> {
+        let durable_before = if opened_clean { durable_before.max(self.max_issued()) } else { durable_before };
         let mut problems = self.survivor_problems(seed, after, durable_before);
-        let after = &after.frames;
+        let frames = &after.frames;
         let seen = self
             .acked
             .keys()
+            .chain(self.withdrawn.keys())
             .chain(&self.barriers)
             .chain(durable_before.iter())
             .chain(self.survived.iter())
             .map(|p| p.generation())
+            .chain(self.generation)
             .max();
-        if let Some(g) = seen
-            && g >= new_generation
-        {
-            problems.push(format!(
-                "the new generation {} is not higher than generation {} seen before the crash",
-                new_generation.get(),
-                g.get()
-            ));
+        if opened_clean {
+            if let Some(g) = self.generation.or(seen)
+                && g != generation
+            {
+                problems.push(format!(
+                    "a clean open reported generation {}, not generation {} of the run that closed",
+                    generation.get(),
+                    g.get()
+                ));
+            }
+        } else {
+            if let Some(g) = seen
+                && g >= generation
+            {
+                problems.push(format!(
+                    "the new generation {} is not higher than generation {} seen before the crash",
+                    generation.get(),
+                    g.get()
+                ));
+            }
+            if !frames.iter().any(|f| f.kind == ScannedKind::GenerationStart && f.generation == generation.get()) {
+                problems.push(format!("no GenerationStart frame for the new generation {}", generation.get()));
+            }
         }
-        for f in after.iter().filter(|f| f.generation > new_generation.get()) {
+        for f in frames.iter().filter(|f| f.generation > generation.get()) {
             problems.push(format!(
-                "a {:?} frame at segment {} offset {} carries generation {}, above the new generation {}",
+                "a {:?} frame at segment {} offset {} carries generation {}, above the {} generation {}",
                 f.kind,
                 f.segment,
                 f.offset,
                 f.generation,
-                new_generation.get()
+                if opened_clean { "open's" } else { "new" },
+                generation.get()
             ));
-        }
-        if !after.iter().any(|f| f.kind == ScannedKind::GenerationStart && f.generation == new_generation.get()) {
-            problems.push(format!("no GenerationStart frame for the new generation {}", new_generation.get()));
         }
         verdict(problems)
     }
@@ -264,17 +362,34 @@ impl Witness {
         verdict(self.survivor_problems(seed, after, durable_before))
     }
 
-    /// After a passing `check`: forget lost positions, turn in-flight records that survived into acknowledged ones,
-    /// and remember that everything that survived is now certified (recovery synced it before the open returned).
+    /// After a passing `check_open`: remember lost positions as lost and forget them otherwise, turn in-flight
+    /// records that survived into acknowledged or withdrawn ones, and remember that everything that survived is now
+    /// certified (the open synced it before it returned).
     pub fn settle(&mut self, seed: u64, after: &Scan) {
         let found = self.classify(seed, after);
+        for (p, i) in self.acked.iter().chain(&self.withdrawn) {
+            if !found.present.contains(p) {
+                self.lost.insert(*p, *i);
+            }
+        }
         self.acked.retain(|p, _| found.present.contains(p));
+        self.withdrawn.retain(|p, _| found.present.contains(p));
         for (p, i) in found.inflight_at {
             self.acked.insert(p, i);
         }
+        for (p, i) in found.withdrawn_at {
+            self.withdrawn.insert(p, i);
+        }
         self.inflight.clear();
+        self.may_withdraw.clear();
         self.barriers.retain(|p| found.present.contains(p));
-        self.survived = self.survived.max(self.acked.keys().next_back().copied());
+        self.survived = self.survived.max(self.max_issued());
+    }
+
+    /// Acknowledged and withdrawn positions, with their record index and a word for messages.
+    fn issued(&self) -> impl Iterator<Item = (Position, u64, &'static str)> + '_ {
+        let acked = self.acked.iter().map(|(p, i)| (*p, *i, ""));
+        acked.chain(self.withdrawn.iter().map(|(p, i)| (*p, *i, "withdrawn ")))
     }
 
     fn survivor_problems(&self, seed: u64, scan: &Scan, durable_before: Option<Position>) -> Vec<String> {
@@ -282,10 +397,10 @@ impl Witness {
         let after = &scan.frames;
 
         // Seq frames are dense and strictly increasing across segments and generations (spec 5.5: a new generation
-        // continues at the last surviving seq + 1).
+        // continues at the last surviving seq + 1). A `Withdrawn` frame holds its seq like a record (R9).
         let mut prev: Option<Position> = None;
         let mut prev_seq = 0u64;
-        for f in after.iter().filter(|f| has_seq(f.kind)) {
+        for f in after.iter().filter(|f| takes_seq(f.kind)) {
             let p = frame_pos(f);
             if f.seq != prev_seq + 1 {
                 problems.push(format!("seqs are not dense: {p} follows seq {prev_seq}"));
@@ -302,9 +417,9 @@ impl Witness {
         let found = self.classify(seed, scan);
         problems.extend(found.problems);
 
-        // Certified records are present.
+        // Certified positions are present.
         let certified = [durable_before, self.barriers.last().copied(), self.survived].into_iter().flatten().max();
-        for (&p, &i) in &self.acked {
+        for (p, i, what) in self.issued() {
             if found.present.contains(&p) {
                 continue;
             }
@@ -312,16 +427,16 @@ impl Witness {
                 problems.push(format!("barrier-confirmed {p} (record {i}) is missing"));
             } else if Some(p) <= certified {
                 problems.push(format!(
-                    "{p} (record {i}) is missing but was certified durable (up to {})",
+                    "{what}{p} (record {i}) is missing but was certified durable (up to {})",
                     certified.map_or("none".into(), |c| c.to_string())
                 ));
             }
         }
 
-        // The acknowledged survivors of each generation are a prefix of its acknowledged positions.
-        let mut by_gen: BTreeMap<Generation, Vec<Position>> = BTreeMap::new();
-        for &p in self.acked.keys() {
-            by_gen.entry(p.generation()).or_default().push(p);
+        // The surviving issued positions of each generation are a prefix of its issued positions.
+        let mut by_gen: BTreeMap<Generation, BTreeSet<Position>> = BTreeMap::new();
+        for (p, _, _) in self.issued() {
+            by_gen.entry(p.generation()).or_default().insert(p);
         }
         for positions in by_gen.values() {
             let mut lost: Option<Position> = None;
@@ -340,15 +455,33 @@ impl Witness {
     }
 
     /// Matches every seq frame in `after` with what the witness knows. A `ReapRef` holds the bytes of the reap body
-    /// it names. A body whose segment is reaped is gone: its record counts as present with unknown bytes.
+    /// it names. A body whose segment is reaped is gone: its record counts as present with unknown bytes. A
+    /// `Withdrawn` frame matches a withdrawn position, or else an in-flight record whose observer was set to panic.
     fn classify(&self, seed: u64, scan: &Scan) -> Found {
         let mut found = Found::default();
         let mut used = BTreeSet::new();
         let reaped_through = scan.reaped_through();
         let mut reaped_unknown = Vec::new();
-        for f in scan.frames.iter().filter(|f| has_seq(f.kind)) {
+        let mut withdrawn_unknown = Vec::new();
+        for f in scan.frames.iter().filter(|f| takes_seq(f.kind)) {
             let p = frame_pos(f);
             found.present.insert(p);
+            if f.kind == ScannedKind::Withdrawn {
+                if let Some(&i) = self.acked.get(&p) {
+                    found.problems.push(format!("{p} was acknowledged for record {i} but holds a Withdrawn frame"));
+                } else if !self.withdrawn.contains_key(&p) {
+                    // Matched after every record whose bytes are known.
+                    withdrawn_unknown.push(p);
+                }
+                continue;
+            }
+            if let Some(&k) = self.withdrawn.get(&p) {
+                found.problems.push(format!(
+                    "{p} was withdrawn (the observer of record {k} panicked) but holds a {:?} frame",
+                    f.kind
+                ));
+                continue;
+            }
             let payload: &[u8] = match f.kind {
                 ScannedKind::ReapRef => match scan.body(f) {
                     Some(body) => body,
@@ -399,6 +532,18 @@ impl Witness {
                 }
             }
         }
+        for p in withdrawn_unknown {
+            match self.may_withdraw.iter().copied().find(|i| !used.contains(i)) {
+                Some(i) => {
+                    used.insert(i);
+                    found.withdrawn_at.push((p, i));
+                }
+                None => found.problems.push(format!(
+                    "{p} holds a Withdrawn frame, but it was not withdrawn and no in-flight record had a panicking \
+                     observer"
+                )),
+            }
+        }
         for p in reaped_unknown {
             match self.inflight.iter().copied().find(|i| !used.contains(i)) {
                 Some(i) => {
@@ -419,6 +564,8 @@ struct Found {
     present: BTreeSet<Position>,
     /// In-flight records found, with their positions.
     inflight_at: Vec<(Position, u64)>,
+    /// In-flight records found as `Withdrawn` frames, with their positions.
+    withdrawn_at: Vec<(Position, u64)>,
     problems: Vec<String>,
 }
 
@@ -428,6 +575,68 @@ fn first_difference(a: &[u8], b: &[u8]) -> usize {
 
 fn verdict(problems: Vec<String>) -> Result<(), String> {
     if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+}
+
+/// The segment header's length and magic (spec 5.2).
+const HEADER_LEN: usize = 64;
+const HEADER_MAGIC: &[u8; 8] = b"DLOGSEG\0";
+
+/// The tail invariant (spec 16.1, `tail_is_zero_on_disk_whenever_open_returns`), on `storage`, which the drivers
+/// make a disk snapshot of the simulated storage right after a successful open: in the active main segment (the
+/// activated one with the highest id) every byte after its last valid frame is zero, and in every spare, main or
+/// reap, every byte after the header is zero. Temp files are not looked at.
+pub fn tail_is_zero(storage: &dyn Storage, dir: &Path) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let frames = scan_main(storage, dir).map_err(|e| format!("scan for the tail check: {e}"))?;
+    let mut active: Option<(u64, Vec<u8>)> = None;
+    for sub in ["main", "reap"] {
+        let sub_dir = dir.join(sub);
+        let names = match storage.list(&sub_dir) {
+            Ok(names) => names,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("list {}: {e}", sub_dir.display())),
+        };
+        for name in names {
+            let Some(id) = name.strip_suffix(".seg").and_then(|d| d.parse::<u64>().ok()) else {
+                continue;
+            };
+            let path = sub_dir.join(&name);
+            let bytes = read_all(storage, &path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            if bytes.len() < HEADER_LEN || &bytes[..8] != HEADER_MAGIC {
+                problems.push(format!("{sub}/{name} has no valid segment header on disk"));
+                continue;
+            }
+            if bytes[32..HEADER_LEN].iter().all(|&b| b == 0) {
+                if let Some(at) = bytes[HEADER_LEN..].iter().position(|&b| b != 0) {
+                    problems.push(format!("spare {sub}/{name} holds a nonzero byte at offset {}", HEADER_LEN + at));
+                }
+            } else if sub == "main" && active.as_ref().is_none_or(|(a, _)| *a < id) {
+                active = Some((id, bytes));
+            }
+        }
+    }
+    if let Some((id, bytes)) = active {
+        let frontier = frames
+            .iter()
+            .filter(|f| f.segment == id)
+            .map(|f| f.offset as usize + (28 + f.payload.len()).next_multiple_of(8))
+            .max()
+            .unwrap_or(HEADER_LEN);
+        if let Some(at) = bytes.get(frontier..).and_then(|tail| tail.iter().position(|&b| b != 0)) {
+            problems.push(format!(
+                "active segment {id} holds a nonzero byte at offset {}, above its frontier {frontier}",
+                frontier + at
+            ));
+        }
+    }
+    verdict(problems)
+}
+
+fn read_all(storage: &dyn Storage, path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = storage.open(path, OpenMode::Read)?;
+    let mut bytes = vec![0u8; file.len()? as usize];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
 }
 
 /// The witness rejects each kind of bad survivor set and accepts the good ones. These prove its teeth without a
@@ -771,6 +980,185 @@ mod witness_tests {
         assert_eq!(seq_of(pos(3, 41)), 41);
         assert_eq!(pos(3, 41).generation(), generation(3));
         assert_eq!(generation(3).get(), 3);
+    }
+
+    fn withdrawn_frame(g: u64, seq: u64) -> ScannedFrame {
+        ScannedFrame {
+            segment: 1,
+            offset: 64 + 8 * seq,
+            kind: ScannedKind::Withdrawn,
+            generation: g,
+            seq,
+            payload: vec![],
+        }
+    }
+
+    /// `GenerationStart` 1 and g1.1 to g1.`n` holding their own records, with no later `GenerationStart`: what a
+    /// clean open of generation 1 leaves.
+    fn clean_frames(n: u64) -> Vec<ScannedFrame> {
+        let mut v = frames(1..=n);
+        v.pop();
+        v
+    }
+
+    #[test]
+    fn clean_open_keeps_the_generation() {
+        let mut w = acked_g1(5);
+        w.opened(generation(1));
+        w.check_open(SEED, &Scan::frames(clean_frames(5)), Some(pos(1, 5)), generation(1), true).unwrap();
+        // With no open reported, the highest generation seen.
+        acked_g1(5).check_open(SEED, &Scan::frames(clean_frames(5)), None, generation(1), true).unwrap();
+        // A clean open after an open with no record: the generation is the open's, not a record's.
+        let mut w = acked_g1(5);
+        w.opened(generation(2));
+        let mut v = frames(1..=5);
+        w.check_open(SEED, &Scan::frames(v.clone()), None, generation(2), true).unwrap();
+        v.push(gen_start(3));
+        rejects(w.check_open(SEED, &Scan::frames(v), None, generation(3), true), "not generation 2 of the run");
+    }
+
+    #[test]
+    fn rejects_a_clean_open_that_changes_the_generation() {
+        let mut w = acked_g1(5);
+        w.opened(generation(1));
+        rejects(
+            w.check_open(SEED, &sf(1..=5), Some(pos(1, 5)), generation(2), true),
+            "a clean open reported generation 2, not generation 1",
+        );
+    }
+
+    #[test]
+    fn rejects_a_clean_open_that_lost_a_record() {
+        // Nothing was published durable, but a clean open certifies every issued position.
+        let w = acked_g1(5);
+        rejects(
+            w.check_open(SEED, &Scan::frames(clean_frames(4)), None, generation(1), true),
+            "g1.5 (record 4) is missing but was certified",
+        );
+    }
+
+    #[test]
+    fn crash_open_after_an_open_must_raise_the_generation() {
+        // Opened as generation 2, killed before any append: the crash open must not reuse generation 2.
+        let mut w = acked_g1(3);
+        w.opened(generation(2));
+        let mut v = frames(1..=3);
+        rejects(w.check(SEED, &Scan::frames(v.clone()), None, generation(2)), "is not higher than generation 2");
+        v.push(gen_start(3));
+        w.check(SEED, &Scan::frames(v), None, generation(3)).unwrap();
+    }
+
+    /// Records 1..=5 with g1.3 withdrawn (record 2's observer panicked) and records 3, 4 at g1.4, g1.5.
+    fn withdrawn_case() -> (Witness, Vec<ScannedFrame>) {
+        let mut w = Witness::new();
+        let mut v = vec![gen_start(1)];
+        for (seq, i) in [(1, 0), (2, 1), (4, 3), (5, 4)] {
+            w.acked(pos(1, seq), i);
+            v.push(rec(1, seq, record(SEED, i)));
+        }
+        w.withdrawn(pos(1, 3), 2);
+        v.insert(3, withdrawn_frame(1, 3));
+        v.push(gen_start(2));
+        (w, v)
+    }
+
+    #[test]
+    fn accepts_a_withdrawn_position_as_a_gap() {
+        let (w, v) = withdrawn_case();
+        w.check(SEED, &Scan::frames(v.clone()), Some(pos(1, 5)), generation(2)).unwrap();
+        // Withdrawn above the certified position, lost with the tail.
+        let mut v = v;
+        v.retain(|f| f.seq < 3 || f.kind == ScannedKind::GenerationStart);
+        w.check(SEED, &Scan::frames(v), Some(pos(1, 2)), generation(2)).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_lost_withdrawn_position_below_certified() {
+        let (w, mut v) = withdrawn_case();
+        v.retain(|f| f.seq < 3 || f.kind == ScannedKind::GenerationStart);
+        rejects(
+            w.check(SEED, &Scan::frames(v), Some(pos(1, 3)), generation(2)),
+            "withdrawn g1.3 (record 2) is missing",
+        );
+    }
+
+    #[test]
+    fn rejects_a_record_at_a_withdrawn_position() {
+        let (w, mut v) = withdrawn_case();
+        v[3] = rec(1, 3, record(SEED, 2));
+        rejects(w.check(SEED, &Scan::frames(v), None, generation(2)), "g1.3 was withdrawn (the observer of record 2");
+    }
+
+    #[test]
+    fn rejects_a_withdrawn_frame_at_an_acknowledged_position() {
+        let (w, mut v) = withdrawn_case();
+        v[4] = withdrawn_frame(1, 4);
+        rejects(
+            w.check(SEED, &Scan::frames(v), None, generation(2)),
+            "g1.4 was acknowledged for record 3 but holds a W",
+        );
+    }
+
+    #[test]
+    fn withdrawn_frame_needs_a_panicking_inflight_record() {
+        let mut w = acked_g1(5);
+        w.inflight(5);
+        let mut v = frames(1..=5);
+        v.insert(6, withdrawn_frame(1, 6));
+        rejects(w.check(SEED, &Scan::frames(v.clone()), None, generation(2)), "g1.6 holds a Withdrawn frame");
+        w.inflight_observed(6);
+        w.check(SEED, &Scan::frames(v.clone()), None, generation(2)).unwrap();
+        // Settled, the position is withdrawn for good: a record may not take it later.
+        w.settle(SEED, &Scan::frames(v));
+        assert_eq!(w.withdrawn_count(), 1);
+        w.acked(pos(1, 6), 9);
+        rejects(w.check_survivors(SEED, &sf(1..=5), None), "g1.6 was withdrawn for record 6 and acknowledged");
+    }
+
+    #[test]
+    fn rejects_a_position_given_to_a_record_after_it_was_withdrawn() {
+        let (mut w, _) = withdrawn_case();
+        w.acked(pos(1, 3), 7);
+        rejects(
+            w.check_survivors(SEED, &sf([]), None),
+            "g1.3 was withdrawn for record 2 and acknowledged for record 7",
+        );
+        let mut w = acked_g1(3);
+        w.withdrawn(pos(1, 2), 8);
+        rejects(
+            w.check_survivors(SEED, &sf([]), None),
+            "g1.2 was acknowledged for record 1 and withdrawn for record 8",
+        );
+    }
+
+    #[test]
+    fn rejects_a_lost_position_given_out_again() {
+        // g1.4 and g1.5 are lost in a crash; a run that went on in generation 1 would issue them again.
+        let mut w = acked_g1(5);
+        let after = frames(1..=3);
+        w.check(SEED, &Scan::frames(after.clone()), None, generation(2)).unwrap();
+        w.settle(SEED, &Scan::frames(after));
+        w.acked(pos(1, 4), 20);
+        rejects(
+            w.check_survivors(SEED, &sf(1..=3), None),
+            "g1.4 was lost in a crash (record 3) and acknowledged again",
+        );
+    }
+
+    #[test]
+    fn rejects_a_position_reused_across_a_clean_restart() {
+        // Generation 1 closed cleanly after g1.5; the clean open continues at g1.6. Giving g1.5 to a new record is
+        // a conflict even though the first one is still on disk.
+        let mut w = acked_g1(5);
+        w.opened(generation(1));
+        let after = clean_frames(5);
+        w.check_open(SEED, &Scan::frames(after.clone()), Some(pos(1, 5)), generation(1), true).unwrap();
+        w.settle(SEED, &Scan::frames(after));
+        w.acked(pos(1, 5), 30);
+        rejects(
+            w.check_survivors(SEED, &sf(1..=5), None),
+            "g1.5 was acknowledged for record 4 and again for record 30",
+        );
     }
 }
 
