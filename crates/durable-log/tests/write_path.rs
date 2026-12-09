@@ -227,13 +227,14 @@ fn positions_are_dense_and_ordered() {
 fn barrier_waits_for_sync() {
     let fx = open_armed(3, Options::default(), |env| env.failpoints.set("sync.after_capture", FailAction::Hold, 0));
     let p = fx.append(record(3, 0)).unwrap();
-    let j = fx.journal.clone();
-    let barrier = fx.rt.spawn(async move { j.wait_durable(p).await });
+    // Polled once: the barrier asks for a sync and waits. Polled again while that sync is held: it still waits.
+    let mut barrier = Box::pin(fx.journal.wait_durable(p));
+    assert!(poll_once(barrier.as_mut()).is_pending(), "the barrier completed before any sync");
     held(&fx.env, "sync.after_capture");
-    assert!(!barrier.is_finished(), "the barrier completed while the sync was held");
+    assert!(poll_once(barrier.as_mut()).is_pending(), "the barrier completed while the sync was held");
     assert_eq!(fx.journal.durable(), None);
     fx.env.failpoints.release("sync.after_capture");
-    fx.block(barrier).unwrap().unwrap();
+    fx.block(barrier).unwrap();
     assert!(fx.journal.durable() >= Some(p));
     fx.close().unwrap();
 }
@@ -400,14 +401,15 @@ fn barrier_not_held_by_spare_fill() {
     for i in 0..3u8 {
         fx.append(vec![i; 300 * KIB]).unwrap();
     }
-    let j = fx.journal.clone();
-    let blocked = fx.rt.spawn(async move { j.append(vec![9; 300 * KIB], Class::Durable).await });
+    // Polled once: the append is admitted and queued for the writer, and it waits for its reply.
+    let mut blocked = Box::pin(fx.journal.append(vec![9; 300 * KIB], Class::Durable));
+    assert!(poll_once(blocked.as_mut()).is_pending(), "the append returned before the writer had a spare");
     wait_for("the writer to wait for a spare", || fx.journal.info().spare_waits == 1);
     // The writer is waiting for spare 2; it must still serve the sync's Checkpoint request.
     fx.block(fx.journal.wait_durable(first)).unwrap();
-    assert!(!blocked.is_finished());
+    assert!(poll_once(blocked.as_mut()).is_pending(), "the append returned before the writer had a spare");
     fx.env.failpoints.release("preparer.after_fill");
-    assert_eq!(fx.block(blocked).unwrap().unwrap(), g1(5));
+    assert_eq!(fx.block(blocked).unwrap(), g1(5));
     fx.close().unwrap();
 }
 

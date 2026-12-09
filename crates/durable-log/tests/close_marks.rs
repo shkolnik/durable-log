@@ -4,10 +4,10 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,11 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 fn held(env: &TestEnv, name: &'static str) {
     let fp = env.failpoints.clone();
     bounded(move || fp.wait_until_held(name));
+}
+
+/// Polls `f` once with a waker that does nothing: `Pending` shows it ran up to a wait and waits there.
+fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 fn frame_bytes(payload: usize) -> u64 {
@@ -322,11 +327,13 @@ fn clean_close_at_a_segment_end_rolls_the_mark() {
     fx.env.failpoints.set("open.short.after_rename", FailAction::Hold, 0);
     let mut fx = fx;
     let j = fx.journal.take().unwrap();
-    let closing = fx.rt.spawn(async move { j.close().await });
+    // Polled once: the close starts (the writer asks for the short segment) and waits for the threads.
+    let mut closing = Box::pin(j.close());
+    assert!(poll_once(closing.as_mut()).is_pending(), "close returned before its mark's short segment was made");
     held(&fx.env, "open.short.after_rename");
-    assert!(!closing.is_finished(), "close returned before its mark's short segment was made");
+    assert!(poll_once(closing.as_mut()).is_pending(), "close returned before its mark's short segment was made");
     fx.env.failpoints.release("open.short.after_rename");
-    fx.block(closing).unwrap().expect("close");
+    fx.block(closing).expect("close");
     let threads = fx.env.threads.clone();
     bounded(move || threads.wait_all_exited());
     assert_eq!(fx.env.failpoints.hits("open.short.after_rename"), shorts + 1);

@@ -5,7 +5,9 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,6 +82,11 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 fn held(env: &TestEnv, name: &'static str) {
     let fp = env.failpoints.clone();
     bounded(move || fp.wait_until_held(name));
+}
+
+/// Polls `f` once with a waker that does nothing: `Pending` shows it ran up to a wait and waits there.
+fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
 }
 
 struct Fx {
@@ -250,13 +257,14 @@ fn withdrawn_reads_as_a_gap() {
 fn barrier_on_withdrawn_position_completes_when_its_frame_is_synced() {
     let fx = open_armed(4, |env| env.failpoints.set("sync.after_capture", FailAction::Hold, 0));
     let p = fx.panicking(vec![1; 10], Class::Durable);
-    let j = fx.j().clone();
-    let barrier = fx.rt.spawn(async move { j.wait_durable(p).await });
+    // Polled once: the barrier asks for a sync and waits. Polled again while that sync is held: it still waits.
+    let mut barrier = Box::pin(fx.j().wait_durable(p));
+    assert!(poll_once(barrier.as_mut()).is_pending(), "the barrier returned before any sync");
     held(&fx.env, "sync.after_capture");
-    assert!(!barrier.is_finished(), "the barrier returned while the sync was held");
+    assert!(poll_once(barrier.as_mut()).is_pending(), "the barrier returned while the sync was held");
     assert_eq!(fx.j().durable(), None);
     fx.env.failpoints.release("sync.after_capture");
-    fx.block(barrier).unwrap().expect("barrier");
+    fx.block(barrier).expect("barrier");
     assert_eq!(fx.j().durable(), Some(p));
     let disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
     assert_eq!(withdrawn_frames(&disk), vec![(1, 1)], "the frame is not on disk");
