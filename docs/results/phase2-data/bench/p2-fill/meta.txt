@@ -4,7 +4,7 @@ arch: x86_64
 filesystem: ext4
 rustc: rustc 1.98.0 (88d9e12ae 2026-08-18)
 commit: 0137b9f
-binary: /tmp/claude-1001/s/198916099755/scratchpad/g4gate/target/release/write-speed
+binary: target/release/write-speed
 secs: 30 reps: 3
 cells: quiet cpu-fsync
 segment_mib: 32 4
