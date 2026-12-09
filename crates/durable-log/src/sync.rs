@@ -112,6 +112,8 @@ fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool, close:
         if let Err(e) = hit(&env.failpoints, "sync.after_capture") {
             return fail(shared, "sync failed after capture".into(), e);
         }
+        // Reap segments first in every pass, a kick-only one included (spec 8.5b, 10): a `ReapRef` that reaches the
+        // disk finds its body there.
         if !sync_kind(shared, &files, SegmentKind::Reap) {
             return false;
         }
@@ -883,5 +885,44 @@ mod tests {
         let book = lock(&shared.book);
         assert_eq!((book.files[0].written, book.files[0].synced), (70, 70));
         assert_eq!(book.unsynced_bytes, 0);
+    }
+
+    /// Spec 10 and 12, a guard on v1 code: a thread that is not the reaper waits in `wait_covers` for an offset no
+    /// pass will sync, as a trim waits for its `Trimmed` frame. When the sync thread exits, its exit guard wakes the
+    /// waiter, which returns `Closed`. The test makes no lifecycle change.
+    #[test]
+    fn synced_waiter_is_released_when_the_sync_thread_exits() {
+        let mut rig = Rig::start(Answer::Manual);
+        rig.append(SegmentKind::Main, 40, Some(1));
+        let (started_tx, started) = channel();
+        let shared = rig.shared.clone();
+        let waiter = thread::spawn(move || {
+            let never = FrameAt { segment_id: 1, end_offset: 1 << 20 };
+            started_tx.send(()).unwrap();
+            shared.synced.wait_covers(SegmentKind::Main, &never, &shared)
+        });
+        started.recv_timeout(HANG).unwrap();
+        // The final pass syncs what is written and asks for the close-marked `Checkpoint`; the reply lets it finish.
+        rig.shared.drained.store(true, Ordering::SeqCst);
+        rig.kick();
+        let (req, reply) = rig.next_checkpoint();
+        assert!(req.close);
+        assert!(!waiter.is_finished(), "the waiter returned while the sync thread runs");
+        reply.expect("a manual reply").send(InternalReply::Written(FrameAt::default())).unwrap();
+        loop {
+            match rig.next_event() {
+                Event::Exited => break,
+                Event::WakeAfterDone => {}
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let deadline = Instant::now() + HANG;
+        while !waiter.is_finished() {
+            assert!(Instant::now() < deadline, "the waiter was not released when the sync thread exited");
+            thread::yield_now();
+        }
+        assert!(matches!(waiter.join().unwrap(), Err(Error::Closed)));
+        assert!(matches!(*lock(&rig.shared.lifecycle), Lifecycle::Open), "the lifecycle changed");
+        rig.join();
     }
 }

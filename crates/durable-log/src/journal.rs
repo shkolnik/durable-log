@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::env::Env;
 use crate::error::{Error, FailCause, Result};
+use crate::failpoint::{FailPoints, hit};
 use crate::format::frame::frame_len;
 use crate::format::generations::{Generations, PosClass};
 use crate::format::header::HEADER_LEN;
@@ -99,28 +100,36 @@ pub(crate) struct Inner {
     pub read: Arc<ReadState>,
 }
 
-/// The journal threads' exits (spec 12). The last thread out sets `Closed` (unless the journal failed), releases
-/// `LOCK`, wakes barrier and internal waiters, and only then marks the journal stopped. Every `close`, however many
-/// run and whether or not an earlier one was cancelled, waits for that mark.
+/// The journal threads' exits (spec 12). The last thread out sets `Closed` (unless the journal failed), passes the
+/// trim gate, releases `LOCK`, wakes barrier and internal waiters, and only then marks the journal stopped. Every
+/// `close`, however many run and whether or not an earlier one was cancelled, waits for that mark.
 pub(crate) struct ThreadExits {
     live: Mutex<usize>,
     shared: Arc<Shared>,
     lock: Mutex<Option<Box<dyn LockGuard>>>,
     stopped: tokio::sync::watch::Sender<bool>,
+    failpoints: Arc<FailPoints>,
 }
 
 impl ThreadExits {
     /// `threads` journal threads are about to start; each calls `exited` once.
-    pub fn new(threads: usize, shared: Arc<Shared>, lock: Box<dyn LockGuard>) -> Arc<ThreadExits> {
+    pub fn new(
+        threads: usize,
+        shared: Arc<Shared>,
+        lock: Box<dyn LockGuard>,
+        failpoints: Arc<FailPoints>,
+    ) -> Arc<ThreadExits> {
         Arc::new(ThreadExits {
             live: Mutex::new(threads),
             shared,
             lock: Mutex::new(Some(lock)),
             stopped: tokio::sync::watch::channel(false).0,
+            failpoints,
         })
     }
 
-    /// One thread is gone (or never started). The last call releases the lock and marks the journal stopped.
+    /// One thread is gone (or never started). The last call passes the trim gate, releases the lock and marks the
+    /// journal stopped.
     pub fn exited(&self) {
         {
             let mut live = lock(&self.live);
@@ -135,7 +144,15 @@ impl ThreadExits {
                 *lifecycle = Lifecycle::Closed;
             }
         }
+        // A trim waiting for the writer or a sync sees the journal closed and lets go of the gate.
+        self.shared.wake_waiters();
+        // Close step 5 (spec 12): pass the trim gate before `LOCK` goes, so no unlink of a trim of this process runs
+        // after another process took the lock. A trim holding it has its marker synced and finishes its unlinks and
+        // the directory sync, a bounded amount of work. The point only counts hits: a test sees this thread here.
+        let _ = hit(&self.failpoints, "close.before_trim_gate");
+        let gate = lock(&self.shared.trim_gate);
         drop(lock(&self.lock).take());
+        drop(gate);
         self.shared.wake_waiters();
         self.stopped.send_replace(true);
     }

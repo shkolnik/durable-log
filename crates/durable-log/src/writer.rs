@@ -14,8 +14,8 @@ use crate::env::Env;
 use crate::error::{Error, FailCause, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    CHECKPOINT_LEN, CLOSE_MARK, CheckpointState, MainFrame, Payload, RESERVED_TAIL, ReapRef, Reaped, V1_RESERVED_TAIL,
-    encode_main, encode_reap_body, frame_len,
+    CHECKPOINT_LEN, CLOSE_MARK, CheckpointState, MainFrame, Payload, RESERVED_TAIL, ReapRef, Reaped, Trimmed,
+    V1_RESERVED_TAIL, encode_main, encode_reap_body, frame_len,
 };
 use crate::format::header::{Activation, HEADER_LEN, HEADER_VERSION, SegmentHeader, SegmentKind};
 use crate::format::names::segment_name;
@@ -31,7 +31,7 @@ use crate::state::{
 const REAP_REF_LEN: usize = 28;
 
 /// The part of the reserve kept for each internal kind (spec 5.2): a `Checkpoint`, a `Reaped` and a `Trimmed`
-/// frame. `Trimmed` frames come with gate 3; their 48 bytes stay free until then.
+/// frame.
 const RESERVE_CHECKPOINT: u64 = frame_len(CHECKPOINT_LEN) as u64;
 const RESERVE_REAPED: u64 = frame_len(16) as u64;
 const RESERVE_TRIMMED: u64 = frame_len(16) as u64;
@@ -44,6 +44,7 @@ const _: () = assert!(RESERVE_CHECKPOINT <= V1_RESERVED_TAIL);
 enum Part {
     Checkpoint,
     Reaped,
+    Trimmed,
 }
 
 /// Which parts of the active segment's reserve are used. Reset on activation.
@@ -51,6 +52,7 @@ enum Part {
 struct ReserveUse {
     checkpoint: bool,
     reaped: bool,
+    trimmed: bool,
 }
 
 impl ReserveUse {
@@ -58,6 +60,7 @@ impl ReserveUse {
         match part {
             Part::Checkpoint => &mut self.checkpoint,
             Part::Reaped => &mut self.reaped,
+            Part::Trimmed => &mut self.trimmed,
         }
     }
 }
@@ -168,6 +171,9 @@ pub(crate) struct Writer {
     reserve: ReserveUse,
     /// The close request was served, with or without its mark: later internal requests get `Closed` (spec 12).
     close_served: bool,
+    /// The highest `through` of a `Trimmed` frame written, or the recovered floor (spec 10). Every `Checkpoint` and
+    /// opening frame carries it.
+    trimmed_through: u64,
     /// The batch in hand: requests not yet encoded. Kept here, not on the stack, so that on a panic `Drop` fails the
     /// journal before they are answered or dropped.
     batch: VecDeque<Request>,
@@ -186,7 +192,7 @@ impl Writer {
         // the data area (v1 kept a smaller reserve) is treated as having none left: an internal frame then goes into
         // the next segment, or there is no room (spec 5.2).
         let reserve = if setup.end_offset > setup.active.size.saturating_sub(RESERVED_TAIL) {
-            ReserveUse { checkpoint: true, reaped: true }
+            ReserveUse { checkpoint: true, reaped: true, trimmed: true }
         } else {
             ReserveUse::default()
         };
@@ -218,6 +224,7 @@ impl Writer {
             waiting_for_spare: false,
             reserve,
             close_served: false,
+            trimmed_through: setup.certified.trimmed_through,
             batch: VecDeque::new(),
             done: VecDeque::new(),
         }
@@ -244,7 +251,7 @@ impl Writer {
 
     fn slots_empty(&self) -> bool {
         let slots = lock(&self.slots);
-        slots.checkpoint.is_none() && slots.reaped.is_none()
+        slots.checkpoint.is_none() && slots.reaped.is_none() && slots.trimmed.is_none()
     }
 
     fn handle(&mut self, msg: WriterMsg) {
@@ -645,22 +652,21 @@ impl Writer {
         }
     }
 
-    /// Serves the priority slots (spec 6.1): at most one `Checkpoint` and one `Reaped` request. In the call that
-    /// serves the close request, a waiting `Reaped` request is served first and the close mark is written last
-    /// (spec 12). From then on every internal request is answered `Closed` and nothing is written.
+    /// Serves the priority slots (spec 6.1): at most one `Checkpoint`, one `Reaped` and one `Trimmed` request. In the
+    /// call that serves the close request, the waiting `Reaped` and `Trimmed` requests are served first and the close
+    /// mark is written last (spec 12). From then on every internal request is answered `Closed` and nothing is
+    /// written.
     pub(crate) fn serve_internal(&mut self) {
         let checkpoint = lock(&self.slots).checkpoint.take();
         if self.close_served {
-            for req in [checkpoint, self.take_reaped()].into_iter().flatten() {
+            for req in [checkpoint, self.take_reaped(), self.take_trimmed()].into_iter().flatten() {
                 let (InternalReq::Checkpoint(_, tx) | InternalReq::Reaped(_, tx) | InternalReq::Trimmed(_, tx)) = req;
                 let _ = tx.send(InternalReply::Closed);
             }
             return;
         }
         let Some(InternalReq::Checkpoint(req, tx)) = checkpoint else {
-            if let Some(InternalReq::Reaped(through, tx)) = self.take_reaped() {
-                self.serve_reaped(through, tx);
-            }
+            self.serve_retention();
             return;
         };
         if req.close {
@@ -672,13 +678,46 @@ impl Writer {
         if let Some(reply) = self.write_internal(Part::Checkpoint, Payload::Checkpoint(state), Some(state), 0) {
             let _ = tx.send(reply);
         }
+        self.serve_retention();
+    }
+
+    /// Serves a waiting `Reaped` request, then a waiting `Trimmed` request.
+    fn serve_retention(&mut self) {
         if let Some(InternalReq::Reaped(through, tx)) = self.take_reaped() {
             self.serve_reaped(through, tx);
+        }
+        if let Some(InternalReq::Trimmed(through, tx)) = self.take_trimmed() {
+            self.serve_trimmed(through, tx);
         }
     }
 
     fn take_reaped(&self) -> Option<InternalReq> {
         lock(&self.slots).reaped.take()
+    }
+
+    fn take_trimmed(&self) -> Option<InternalReq> {
+        lock(&self.slots).trimmed.take()
+    }
+
+    /// Spec 10: `through` is clamped below the active segment and below the segment that holds the certified end
+    /// offset, so nothing that is not certified durable is dropped. A request that covers nothing new once clamped
+    /// gets `Unchanged`. The trim reads the clamped value from `Shared::trim_written` once it has the reply.
+    fn serve_trimmed(&mut self, through: u64, tx: SyncSender<InternalReply>) {
+        let limit = self.active.id.min(self.certified.segment_id).saturating_sub(1);
+        let through = through.min(limit);
+        if through <= self.trimmed_through {
+            let _ = tx.send(InternalReply::Unchanged);
+            return;
+        }
+        let payload = Payload::Trimmed(Trimmed { through, clock_reading: self.shared.journal_clock.now_wall() });
+        // `None`: the journal failed; dropping `tx` tells the requester.
+        let Some(reply) = self.write_internal(Part::Trimmed, payload, None, 0) else { return };
+        if matches!(reply, InternalReply::Written(_)) {
+            // After the write: an opening frame written by a rollover inside it still carries the old floor.
+            self.trimmed_through = through;
+            self.shared.trim_written.store(through, Ordering::SeqCst);
+        }
+        let _ = tx.send(reply);
     }
 
     /// The `Checkpoint` state for a request: its captured prefix, the reap book and the journal clock.
@@ -712,8 +751,8 @@ impl Writer {
         }
     }
 
-    /// The close request (spec 12): the final sync's `Checkpoint`, marked as the close. A waiting `Reaped` request
-    /// goes first; the mark is the last frame this run writes. With neither room nor a ready spare, the writer waits
+    /// The close request (spec 12): the final sync's `Checkpoint`, marked as the close. Waiting `Reaped` and
+    /// `Trimmed` requests go first; the mark is the last frame this run writes. With neither room nor a ready spare, the writer waits
     /// for a short segment (spec 5.2); a full disk leaves the close without its mark. Either way the close request
     /// counts as served.
     fn serve_close(&mut self, req: CheckpointReq, tx: SyncSender<InternalReply>) {
@@ -731,9 +770,7 @@ impl Writer {
             self.fail_io("before the close mark", self.active_path(), e);
             return false;
         }
-        if let Some(InternalReq::Reaped(through, tx)) = self.take_reaped() {
-            self.serve_reaped(through, tx);
-        }
+        self.serve_retention();
         // From here a preparer or reaper failure no longer fails the journal (spec 12); one that came before stops
         // the mark.
         if !self.shared.commit_to_close_mark() {
@@ -754,7 +791,8 @@ impl Writer {
             reply => return Some(reply),
         }
         // `close` is not on the append path, so it can wait for the fill of a short segment. The sync thread waits
-        // for this reply and the reaper's request was served above, so nothing needs the slots meanwhile.
+        // for this reply and the waiting `Reaped` and `Trimmed` requests were served above; one that comes now gets
+        // `Closed` after the mark.
         let short = match self.preparer.request_short().recv() {
             Ok(Ok(short)) => short,
             Ok(Err(SpareError::DiskFull)) => return Some(InternalReply::NoRoom),
@@ -782,10 +820,15 @@ impl Writer {
         self.write_internal(Part::Checkpoint, payload, Some(state), CLOSE_MARK)
     }
 
-    /// `state` with the reap book's `reaped_through` and `next_reap_id`.
+    /// `state` with the reap book's `reaped_through` and `next_reap_id`, and the trim floor (spec 10).
     fn reap_state(&self, state: CheckpointState) -> CheckpointState {
         let reap = lock(&self.shared.reap);
-        CheckpointState { reaped_through: reap.reaped_through, next_reap_id: reap.next_id, ..state }
+        CheckpointState {
+            reaped_through: reap.reaped_through,
+            next_reap_id: reap.next_id,
+            trimmed_through: self.trimmed_through,
+            ..state
+        }
     }
 
     /// A `Reaped` frame covering `through` is written: readers skip those segments, the active one is retired if
@@ -985,7 +1028,8 @@ impl Writer {
                 generation: self.generation,
                 first_seq: self.next_seq,
                 size: spare.size,
-                activated_at: 0,
+                // The header's activated-at: what `trim_older_than` compares (spec 10).
+                activated_at: now,
             });
             *catalog = Arc::new(next);
         }
@@ -1018,7 +1062,7 @@ impl Drop for Writer {
         // Requests that got into a slot before: dropping them closes their reply channels.
         let pending = {
             let mut slots = lock(&self.slots);
-            (slots.checkpoint.take(), slots.reaped.take())
+            (slots.checkpoint.take(), slots.reaped.take(), slots.trimmed.take())
         };
         drop(pending);
         self.preparer.join();
@@ -1049,6 +1093,7 @@ mod tests {
     /// Frame lengths of revision 2.
     const CHECKPOINT: u64 = 96;
     const REAPED: u64 = 48;
+    const TRIMMED: u64 = 48;
 
     fn new_shared(env: &Env) -> Arc<Shared> {
         let shared = Shared::new(Arc::new(JournalClock::new(env.clock.clone(), 0)), ReapBook::default());
@@ -1071,6 +1116,11 @@ mod tests {
     /// Segment 1 holds an activated header and one `Record` frame that ends at `end`. With `spare`, the preparer
     /// has a spare ready before this returns; without, the disk has no room for one.
     fn rig(seed: u64, end: u64, spare: bool) -> Rig {
+        rig_at(seed, 1, end, spare)
+    }
+
+    /// `rig` with segment `id` as the active segment.
+    fn rig_at(seed: u64, id: u64, end: u64, spare: bool) -> Rig {
         let (test_env, sim, _clock) = TestEnv::sim(seed);
         let env = Env::from(&test_env);
         let main = Path::new("/j/main");
@@ -1084,13 +1134,13 @@ mod tests {
             .unwrap()
             .write_all_at(&generations, 0)
             .unwrap();
-        let file = env.storage.open(&main.join(segment_name(1)), OpenMode::CreateNew).unwrap();
+        let file = env.storage.open(&main.join(segment_name(id)), OpenMode::CreateNew).unwrap();
         let mut bytes = vec![0u8; SIZE as usize];
         let activation = Activation { generation: 1, first_seq: 1, activated_at: 0, expires_at: 0 };
         let header = SegmentHeader {
             version: HEADER_VERSION,
             kind: SegmentKind::Main,
-            id: 1,
+            id,
             salt: SALT,
             activation: Some(activation),
         };
@@ -1101,7 +1151,7 @@ mod tests {
         assert_eq!(HEADER_LEN + frame.len() as u64, end);
         bytes[HEADER_LEN as usize..end as usize].copy_from_slice(&frame);
         file.write_all_at(&bytes, 0).unwrap();
-        rig_on(test_env, sim, SALT, Spare { id: 1, file, size: SIZE }, end, spare)
+        rig_on(test_env, sim, SALT, Spare { id, file, size: SIZE }, end, spare)
     }
 
     /// A writer on `active`, whose frames end at `end`, on a disk that holds `/j` already.
@@ -1178,6 +1228,11 @@ mod tests {
         fn reaped(&mut self, through: u64) -> InternalReply {
             let (tx, rx) = sync_channel(1);
             self.serve(InternalReq::Reaped(through, tx), rx)
+        }
+
+        fn trimmed(&mut self, through: u64) -> InternalReply {
+            let (tx, rx) = sync_channel(1);
+            self.serve(InternalReq::Trimmed(through, tx), rx)
         }
 
         fn frames(&self) -> Vec<ScannedFrame> {
@@ -1298,6 +1353,53 @@ mod tests {
         assert_eq!(rig.reaped(3), InternalReply::Closed);
         assert_eq!(rig.sim.read_cache(&seg1).unwrap(), before, "segment 1 changed");
         assert!(rig.frames().iter().all(|f| f.segment == 1), "a segment was made");
+        rig.finish();
+
+        // The trim part (gate 3). Segment 2 is filled as v1 filled segment 1 above, and holds the certified end
+        // offset, so segment 1 may be trimmed. With a spare the `Trimmed` frame lands in segment 3, behind its
+        // opening `Checkpoint`, which still carries the old floor.
+        let seg2 = Path::new("/j/main").join(segment_name(2));
+        let mut rig = rig_at(9, 2, end, true);
+        rig.writer.as_mut().unwrap().certified.segment_id = 2;
+        let before = rig.sim.read_cache(&seg2).unwrap();
+        assert_eq!(rig.trimmed(1), written(3, HEADER_LEN + CHECKPOINT + TRIMMED));
+        let seg3: Vec<(u64, ScannedKind)> =
+            rig.frames().iter().filter(|f| f.segment == 3).map(|f| (f.offset, f.kind)).collect();
+        assert_eq!(seg3, vec![(HEADER_LEN, ScannedKind::Checkpoint), (HEADER_LEN + CHECKPOINT, ScannedKind::Trimmed)]);
+        let opening = &rig.frames().into_iter().find(|f| f.segment == 3).unwrap().payload;
+        assert_eq!(u64::from_le_bytes(opening[56..64].try_into().unwrap()), 0, "trimmed_through in the opening frame");
+        assert_eq!(rig.sim.read_cache(&seg2).unwrap(), before, "segment 2 changed");
+        assert_eq!(rig.shared.trim_written.load(Ordering::SeqCst), 1);
+        // Every later `Checkpoint` carries the floor.
+        assert_eq!(rig.checkpoint(false), written(3, HEADER_LEN + 2 * CHECKPOINT + TRIMMED));
+        let last = rig.frames().pop().unwrap();
+        assert_eq!(u64::from_le_bytes(last.payload[56..64].try_into().unwrap()), 1, "trimmed_through");
+        rig.finish();
+
+        // No spare: no room, and the trim is `NoSpace`.
+        let mut rig = rig_at(10, 2, end, false);
+        rig.writer.as_mut().unwrap().certified.segment_id = 2;
+        let before = rig.sim.read_cache(&seg2).unwrap();
+        assert_eq!(rig.trimmed(1), InternalReply::NoRoom);
+        assert_eq!(rig.sim.read_cache(&seg2).unwrap(), before, "segment 2 changed");
+        assert_eq!(rig.shared.trim_written.load(Ordering::SeqCst), 0);
+        rig.finish();
+    }
+
+    /// Spec 10: the writer clamps `through` below the active segment and below the segment that holds the certified
+    /// end offset; a request that covers nothing new is `Unchanged` and writes nothing.
+    #[test]
+    fn writer_clamps_trimmed_through() {
+        let mut rig = rig_at(11, 5, 4096, false);
+        rig.writer.as_mut().unwrap().certified.segment_id = 3;
+        assert_eq!(rig.trimmed(9), written(5, 4096 + TRIMMED));
+        assert_eq!(rig.shared.trim_written.load(Ordering::SeqCst), 2, "clamped below the certified segment");
+        assert_eq!(rig.trimmed(2), InternalReply::Unchanged);
+        rig.writer.as_mut().unwrap().certified.segment_id = 5;
+        assert_eq!(rig.trimmed(9), written(5, 4096 + 2 * TRIMMED));
+        assert_eq!(rig.shared.trim_written.load(Ordering::SeqCst), 4, "clamped below the active segment");
+        assert_eq!(rig.trimmed(9), InternalReply::Unchanged);
+        assert_eq!(rig.written(), 4096 + 2 * TRIMMED);
         rig.finish();
     }
 
