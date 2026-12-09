@@ -13,9 +13,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 use durable_log::testing::{ReapBody, ScannedFrame, ScannedKind, reap_bodies, scan_main};
-use durable_log::{Class, Generation, Journal, Limits, OpenMode, Position, Start, Storage};
+use durable_log::{Class, Error, Generation, Journal, Limits, OpenMode, Position, Start, Storage};
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 
@@ -181,9 +182,50 @@ pub struct Witness {
     survived: Option<Position>,
     /// The generation of the last open the driver reported (`opened`).
     generation: Option<Generation>,
-    /// One position given to two records, in any of the ways `acked` and `withdrawn` detect.
+    /// One position given to two records, in any of the ways `acked` and `withdrawn` detect; and trim answers that
+    /// contradict what the witness saw (`trim_returned`).
     conflicts: Vec<String>,
+    /// Every trim call, in call order (R10).
+    trims: Vec<TrimCall>,
 }
+
+/// What a trim call asked for (R10, spec 10).
+#[derive(Clone, Copy, Debug)]
+pub enum TrimTarget {
+    /// `trim_before(p)`: only positions below `p` can go.
+    Before(Position),
+    /// `trim_older_than(age)`: the witness does not know journal time, so it bounds this call only by what was
+    /// issued when it was made.
+    OlderThan(Duration),
+}
+
+/// One trim call the witness saw.
+#[derive(Clone, Copy, Debug)]
+struct TrimCall {
+    target: TrimTarget,
+    /// The highest position issued when the call was made. A trim drops only segments below the active one, so no
+    /// position issued later can go. The drivers make no append while a trim runs.
+    issued: Option<Position>,
+    /// For `Before`: whether the target is at or below the next seq to be issued, so `UnknownPosition` is wrong.
+    known: bool,
+    /// `Some(first_kept)` when the call returned `Ok`: it completed, and its unlinks are durable.
+    returned: Option<Option<Position>>,
+}
+
+impl TrimCall {
+    /// Whether this call could have dropped `p`.
+    fn may_drop(&self, p: Position) -> bool {
+        Some(p) <= self.issued
+            && match self.target {
+                TrimTarget::Before(t) => p < t,
+                TrimTarget::OlderThan(_) => true,
+            }
+    }
+}
+
+/// The index of a trim call, from `Witness::trim_called`.
+#[derive(Clone, Copy, Debug)]
+pub struct TrimId(usize);
 
 impl Witness {
     pub fn new() -> Witness {
@@ -223,6 +265,76 @@ impl Witness {
     /// A barrier on `p` returned `Ok`.
     pub fn barrier(&mut self, p: Position) {
         self.barriers.insert(p);
+    }
+
+    /// A trim call was made with `target`. Call it before the call starts, with no append in flight. Records below
+    /// the trim floor may then be absent: see `check_open`.
+    pub fn trim_called(&mut self, target: TrimTarget) -> TrimId {
+        let issued = self.max_issued();
+        let known = match target {
+            TrimTarget::Before(t) => self.next_to_issue().is_some_and(|next| t <= next),
+            TrimTarget::OlderThan(_) => true,
+        };
+        self.trims.push(TrimCall { target, issued, known, returned: None });
+        TrimId(self.trims.len() - 1)
+    }
+
+    /// The trim call `id` returned: `Ok` with the report's `first_kept`, or the error. A call that never returns
+    /// (cut by a crash) or returns an error stays a cut call: it may have set a floor or not. `UnknownPosition` for a
+    /// target at or below the next seq, or a `first_kept` below an earlier completed call's, is a problem for the
+    /// next check.
+    pub fn trim_returned(&mut self, id: TrimId, result: Result<Option<Position>, &Error>) {
+        let floor = self.completed_floor();
+        let call = &mut self.trims[id.0];
+        match result {
+            Ok(first_kept) => {
+                call.returned = Some(first_kept);
+                if first_kept < floor {
+                    let show = |p: Option<Position>| p.map_or("none".to_string(), |p| p.to_string());
+                    self.conflicts.push(format!(
+                        "a trim returned first_kept {}, below {} of an earlier completed trim",
+                        show(first_kept),
+                        show(floor)
+                    ));
+                }
+            }
+            Err(Error::UnknownPosition(p)) if call.known => self.conflicts.push(format!(
+                "trim_before({p}) returned UnknownPosition, but {p} is at or below the next seq to be issued"
+            )),
+            Err(_) => {}
+        }
+    }
+
+    /// The position the next append would take, as far as the witness knows: the seq after the highest one issued
+    /// or certified, in the generation of the last open.
+    pub fn next_to_issue(&self) -> Option<Position> {
+        let top = self.max_issued().max(self.survived);
+        let g = self.generation.max(top.map(|p| p.generation()))?;
+        Some(pos(g.get(), top.map_or(0, seq_of) + 1))
+    }
+
+    /// The `k`-th acknowledged position, in position order.
+    pub fn acked_nth(&self, k: usize) -> Option<Position> {
+        self.acked.keys().nth(k).copied()
+    }
+
+    pub fn trim_count(&self) -> usize {
+        self.trims.len()
+    }
+
+    /// Trim calls that returned `Ok`.
+    pub fn trims_completed(&self) -> usize {
+        self.trims.iter().filter(|c| c.returned.is_some()).count()
+    }
+
+    /// The highest `first_kept` a completed trim call returned.
+    fn completed_floor(&self) -> Option<Position> {
+        self.trims.iter().filter_map(|c| c.returned.flatten()).max()
+    }
+
+    /// Whether a completed or cut trim call could have dropped `p`.
+    fn trim_may_drop(&self, p: Position) -> bool {
+        self.trims.iter().any(|c| c.may_drop(p))
     }
 
     /// Record `i` failed or was cancelled after it may have been accepted: it may be present or absent.
@@ -282,10 +394,13 @@ impl Witness {
     ///
     /// - every barrier-confirmed position, every position `<= durable_before` and every position that survived an
     ///   earlier checked reopen is present: a record byte-identical to `record(seed, i)`, or for a withdrawn
-    ///   position a `Withdrawn` frame;
-    /// - the survivors of each generation are a prefix of its issued positions, and the seq frames (records,
-    ///   `ReapRef`s and `Withdrawn` frames) are dense and in order; so a read sees gaps only at reaped (or expired)
-    ///   records and withdrawn positions;
+    ///   position a `Withdrawn` frame. The one exception is a trimmed position (R10): one that lies below every seq
+    ///   frame found and that a trim call, completed or cut, could have dropped (below its `trim_before` target and
+    ///   issued before the call);
+    /// - no seq frame lies below the `first_kept` of a completed trim call;
+    /// - the survivors of each generation, trimmed positions left out, are a prefix of its issued positions, and the
+    ///   seq frames (records, `ReapRef`s and `Withdrawn` frames) are dense and in order, starting at seq 1 unless a
+    ///   trim was called; so a read sees gaps only at reaped (or expired) records and withdrawn positions;
     /// - an unacknowledged record is an in-flight one (each at most once); a `Withdrawn` frame is at a withdrawn
     ///   position or comes from an in-flight record whose observer was set to panic; nothing else appears;
     /// - no position names two records: not two acknowledged records, not a withdrawn position and a record, not a
@@ -398,10 +513,15 @@ impl Witness {
 
         // Seq frames are dense and strictly increasing across segments and generations (spec 5.5: a new generation
         // continues at the last surviving seq + 1). A `Withdrawn` frame holds its seq like a record (R9).
+        // A trim drops a prefix of the log, so after one the first seq frame may start anywhere; what it dropped is
+        // checked record by record below.
         let mut prev: Option<Position> = None;
         let mut prev_seq = 0u64;
         for f in after.iter().filter(|f| takes_seq(f.kind)) {
             let p = frame_pos(f);
+            if prev.is_none() && !self.trims.is_empty() {
+                prev_seq = f.seq.saturating_sub(1);
+            }
             if f.seq != prev_seq + 1 {
                 problems.push(format!("seqs are not dense: {p} follows seq {prev_seq}"));
             }
@@ -417,10 +537,21 @@ impl Witness {
         let found = self.classify(seed, scan);
         problems.extend(found.problems);
 
+        // R10: a trim drops whole segments from the bottom, so a trimmed position lies below every seq frame left,
+        // and some trim call, completed or cut, could have dropped it.
+        let lowest = found.present.first().copied();
+        let trimmed = |p: Position| lowest.is_none_or(|l| p < l) && self.trim_may_drop(p);
+        let floor = self.completed_floor();
+        if let (Some(l), Some(f)) = (lowest, floor)
+            && l < f
+        {
+            problems.push(format!("{l} is present, below first_kept {f} of a completed trim"));
+        }
+
         // Certified positions are present.
         let certified = [durable_before, self.barriers.last().copied(), self.survived].into_iter().flatten().max();
         for (p, i, what) in self.issued() {
-            if found.present.contains(&p) {
+            if found.present.contains(&p) || trimmed(p) {
                 continue;
             }
             if self.barriers.contains(&p) {
@@ -440,7 +571,7 @@ impl Witness {
         }
         for positions in by_gen.values() {
             let mut lost: Option<Position> = None;
-            for &p in positions {
+            for &p in positions.iter().filter(|p| !trimmed(**p)) {
                 if !found.present.contains(&p) {
                     lost.get_or_insert(p);
                 } else if let Some(m) = lost {
@@ -628,6 +759,51 @@ pub fn tail_is_zero(storage: &dyn Storage, dir: &Path) -> Result<(), String> {
                 frontier + at
             ));
         }
+    }
+    verdict(problems)
+}
+
+/// R10, on `storage`, which the drivers make a disk snapshot right after a successful open that reported
+/// `first_kept`: no main segment id above the floor is missing. The main segments that exist run without a gap from
+/// the lowest one to the highest activated one, each activated; the lowest is segment 1 while nothing was trimmed,
+/// and otherwise its header names `first_kept` (its generation and first seq). The open removed every trim
+/// leftover before it returned, so nothing lies below.
+pub fn main_ids_check(storage: &dyn Storage, dir: &Path, first_kept: Option<Position>) -> Result<(), String> {
+    let main = dir.join("main");
+    let names = storage.list(&main).map_err(|e| format!("list {}: {e}", main.display()))?;
+    let mut headers = BTreeMap::new();
+    for name in names {
+        let Some(id) = name.strip_suffix(".seg").and_then(|d| d.parse::<u64>().ok()) else {
+            continue;
+        };
+        let path = main.join(&name);
+        let file = storage.open(&path, OpenMode::Read).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut b = [0u8; HEADER_LEN];
+        file.read_exact_at(&mut b, 0).map_err(|e| format!("read the header of {}: {e}", path.display()))?;
+        headers.insert(id, b);
+    }
+    let activated = |b: &[u8; HEADER_LEN]| b[32..].iter().any(|&x| x != 0);
+    let Some(top) = headers.iter().rev().find(|(_, b)| activated(b)).map(|(id, _)| *id) else {
+        return Err("no activated main segment on disk".into());
+    };
+    let (&lowest, header) = headers.first_key_value().expect("an activated segment exists");
+    let mut problems = Vec::new();
+    for id in lowest..=top {
+        match headers.get(&id) {
+            None => problems.push(format!("main segment {id} is missing, above the floor {first_kept:?}")),
+            Some(b) if !activated(b) => problems.push(format!("main segment {id} below the active {top} is a spare")),
+            Some(_) => {}
+        }
+    }
+    let named = pos(u64_at(header, 32), u64_at(header, 40));
+    match first_kept {
+        None if lowest != 1 => {
+            problems.push(format!("nothing was trimmed, but the lowest main segment is {lowest}, not 1"))
+        }
+        Some(f) if f != named => {
+            problems.push(format!("first_kept is {f}, but the lowest main segment {lowest} starts at {named}"))
+        }
+        _ => {}
     }
     verdict(problems)
 }
@@ -1159,6 +1335,156 @@ mod witness_tests {
             w.check_survivors(SEED, &sf(1..=5), None),
             "g1.5 was acknowledged for record 4 and again for record 30",
         );
+    }
+
+    /// Ten records, all certified (a barrier on g1.10); the scan keeps `seqs`.
+    fn trim_case(seqs: impl IntoIterator<Item = u64>) -> (Witness, Scan) {
+        let mut w = acked_g1(10);
+        w.opened(generation(1));
+        w.barrier(pos(1, 10));
+        (w, sf(seqs))
+    }
+
+    #[test]
+    fn accepts_a_prefix_a_completed_trim_dropped() {
+        let (mut w, scan) = trim_case(5..=10);
+        let id = w.trim_called(TrimTarget::Before(pos(1, 6)));
+        w.trim_returned(id, Ok(Some(pos(1, 5))));
+        w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+        // Settled, the trimmed positions are gone for good, and the next check still holds.
+        w.settle(SEED, &scan);
+        w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+    }
+
+    #[test]
+    fn accepts_a_prefix_a_cut_trim_dropped() {
+        // The call never returned (a crash cut it after its marker); the open finished it.
+        let (mut w, scan) = trim_case(5..=10);
+        w.trim_called(TrimTarget::Before(pos(1, 6)));
+        w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+        // So did one that returned an error.
+        let (mut w, scan) = trim_case(5..=10);
+        let id = w.trim_called(TrimTarget::OlderThan(Duration::ZERO));
+        w.trim_returned(id, Err(&Error::Closed));
+        w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_missing_prefix_without_a_trim() {
+        let (w, scan) = trim_case(5..=10);
+        let err = w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap_err();
+        assert!(err.contains("g1.4 (record 3) is missing but was certified"), "{err}");
+        assert!(err.contains("seqs are not dense: g1.5 follows seq 0"), "{err}");
+    }
+
+    #[test]
+    fn rejects_absence_at_or_above_the_trim_target() {
+        // `trim_before(g1.4)` keeps g1.4 and everything after it.
+        let (mut w, scan) = trim_case(5..=10);
+        w.trim_called(TrimTarget::Before(pos(1, 4)));
+        let err = w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap_err();
+        assert!(err.contains("g1.4 (record 3) is missing but was certified"), "{err}");
+        assert!(!err.contains("g1.3 "), "{err}");
+    }
+
+    #[test]
+    fn rejects_absence_of_a_record_issued_after_the_trim_call() {
+        // The trim ran when four records were issued: the next six cannot be below its floor.
+        let mut w = acked_g1(4);
+        w.opened(generation(1));
+        w.trim_called(TrimTarget::OlderThan(Duration::ZERO));
+        for seq in 5..=10 {
+            w.acked(pos(1, seq), seq - 1);
+        }
+        w.barrier(pos(1, 10));
+        let err = w.check(SEED, &sf(7..=10), Some(pos(1, 10)), generation(2)).unwrap_err();
+        assert!(err.contains("g1.5 (record 4) is missing but was certified"), "{err}");
+        assert!(err.contains("g1.6 (record 5) is missing but was certified"), "{err}");
+        assert!(!err.contains("g1.4 "), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_trimmed_hole_above_a_survivor() {
+        let (mut w, _) = trim_case([]);
+        w.trim_called(TrimTarget::Before(pos(1, 8)));
+        let scan = Scan::frames(frames((1..=3).chain(7..=10)));
+        rejects(w.check(SEED, &scan, Some(pos(1, 10)), generation(2)), "g1.4 (record 3) is missing but was");
+    }
+
+    #[test]
+    fn rejects_a_record_below_a_completed_trims_floor() {
+        let (mut w, scan) = trim_case(1..=10);
+        let id = w.trim_called(TrimTarget::Before(pos(1, 6)));
+        w.trim_returned(id, Ok(Some(pos(1, 5))));
+        rejects(w.check(SEED, &scan, Some(pos(1, 10)), generation(2)), "g1.1 is present, below first_kept g1.5");
+        // A cut call sets no such floor.
+        let (mut w, scan) = trim_case(1..=10);
+        w.trim_called(TrimTarget::Before(pos(1, 6)));
+        w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_floor_that_moves_down() {
+        let (mut w, scan) = trim_case(5..=10);
+        let id = w.trim_called(TrimTarget::Before(pos(1, 6)));
+        w.trim_returned(id, Ok(Some(pos(1, 5))));
+        let id = w.trim_called(TrimTarget::Before(pos(1, 6)));
+        w.trim_returned(id, Ok(Some(pos(1, 3))));
+        rejects(
+            w.check(SEED, &scan, Some(pos(1, 10)), generation(2)),
+            "first_kept g1.3, below g1.5 of an earlier completed",
+        );
+    }
+
+    #[test]
+    fn unknown_position_is_wrong_only_up_to_the_next_seq() {
+        // g1.11 is the next seq: `trim_before` must take it.
+        let (mut w, scan) = trim_case(1..=10);
+        let id = w.trim_called(TrimTarget::Before(pos(1, 11)));
+        w.trim_returned(id, Err(&Error::UnknownPosition(pos(1, 11))));
+        rejects(w.check(SEED, &scan, Some(pos(1, 10)), generation(2)), "trim_before(g1.11) returned UnknownPosition");
+        // g1.12 was never issued, nor g2.1 while generation 1 is open.
+        for p in [pos(1, 12), pos(2, 1)] {
+            let (mut w, scan) = trim_case(1..=10);
+            let id = w.trim_called(TrimTarget::Before(p));
+            w.trim_returned(id, Err(&Error::UnknownPosition(p)));
+            w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+        }
+        assert_eq!(acked_g1(10).next_to_issue(), Some(pos(1, 11)));
+    }
+
+    #[test]
+    fn main_ids_check_finds_a_missing_segment_and_a_wrong_floor() {
+        use durable_log::SimStorage;
+        let sim = SimStorage::new();
+        let main = Path::new("/j/main");
+        sim.create_dir(Path::new("/j")).unwrap();
+        sim.create_dir(main).unwrap();
+        let header = |g: u64, first: u64| {
+            let mut b = [0u8; HEADER_LEN];
+            b[..8].copy_from_slice(HEADER_MAGIC);
+            if g > 0 {
+                b[32..40].copy_from_slice(&g.to_le_bytes());
+                b[40..48].copy_from_slice(&first.to_le_bytes());
+                b[48..56].copy_from_slice(&1u64.to_le_bytes());
+            }
+            b
+        };
+        let put = |id: u64, b: [u8; HEADER_LEN]| {
+            let f = sim.open(&main.join(format!("{id:020}.seg")), OpenMode::CreateNew).unwrap();
+            f.write_all_at(&b, 0).unwrap();
+        };
+        put(3, header(1, 40));
+        put(4, header(1, 70));
+        put(6, header(2, 90));
+        put(7, header(0, 0));
+        let dir = Path::new("/j");
+        let err = main_ids_check(&*sim, dir, Some(pos(1, 40))).unwrap_err();
+        assert!(err.contains("main segment 5 is missing"), "{err}");
+        put(5, header(1, 80));
+        main_ids_check(&*sim, dir, Some(pos(1, 40))).unwrap();
+        rejects(main_ids_check(&*sim, dir, Some(pos(1, 70))), "first_kept is g1.70, but the lowest main segment 3");
+        rejects(main_ids_check(&*sim, dir, None), "the lowest main segment is 3, not 1");
     }
 }
 
