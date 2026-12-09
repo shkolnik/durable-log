@@ -386,19 +386,20 @@ fn clean_reopen_writes_one_small_range() {
     fx.close().unwrap();
 }
 
-/// C7 rewrites the bytes from the certified end offset to E: a `Reaped` and three idle `Checkpoint` frames between
-/// the last record and the mark, all left clean in the cache and not on disk by a failed final sync, reach the disk.
+/// C7 rewrites the bytes from the certified end offset to E: a `Reaped`, a `Trimmed` and three idle `Checkpoint`
+/// frames between the last record and the mark, all left clean in the cache and not on disk by a failed final sync,
+/// reach the disk. The `Trimmed` frame names no segment (through 0), so C8 has nothing to unlink.
 #[test]
 fn clean_reopen_rewrites_every_internal_frame_after_the_last_record() {
     let mut fx = create(2, opts(MIB));
     fx.appends(3);
-    // The forged frames before the new close mark (336 bytes) end at a sector boundary, so the mark's sector and
+    // The forged frames before the new close mark (384 bytes) end at a sector boundary, so the mark's sector and
     // the sectors after it hold none of them.
     let (_, at) = fx.frontier();
-    fx.fill_to((at + 1024).next_multiple_of(512) - 336);
+    fx.fill_to((at + 1024).next_multiple_of(512) - 384);
     fx.close().unwrap();
     let (seg, at) = fx.close_mark();
-    assert_eq!((at + 336) % 512, 0);
+    assert_eq!((at + 384) % 512, 0);
     let mark = fx.frames().pop().unwrap();
     let state = mark.payload.clone();
     let salt = fx.salt();
@@ -406,6 +407,9 @@ fn clean_reopen_rewrites_every_internal_frame_after_the_last_record() {
     reaped.extend_from_slice(&u64_at(&state, 32).to_le_bytes());
     reaped.extend_from_slice(&u64_at(&state, 48).to_le_bytes());
     let mut forged = main_frame(salt, 4, 1, 0, &reaped);
+    let mut trimmed = 0u64.to_le_bytes().to_vec();
+    trimmed.extend_from_slice(&u64_at(&state, 48).to_le_bytes());
+    forged.extend(main_frame(salt, 7, 1, 0, &trimmed));
     for _ in 0..3 {
         forged.extend(main_frame(salt, 3, 1, 0, &state));
     }
@@ -421,8 +425,8 @@ fn clean_reopen_rewrites_every_internal_frame_after_the_last_record() {
     fx.power_loss(2);
     let kinds: Vec<(ScannedKind, u64)> =
         fx.frames().iter().filter(|f| f.offset >= at).map(|f| (f.kind, f.seq)).collect();
-    use ScannedKind::{Checkpoint as C, Reaped as R};
-    assert_eq!(kinds, vec![(R, 0), (C, 0), (C, 0), (C, 0), (C, 1), (C, 2)]);
+    use ScannedKind::{Checkpoint as C, Reaped as R, Trimmed as T};
+    assert_eq!(kinds, vec![(R, 0), (T, 0), (C, 0), (C, 0), (C, 0), (C, 1), (C, 2)]);
     fx.reopen(opts(MIB)).unwrap();
     fx.assert_acked("after the power loss");
     fx.close().unwrap();

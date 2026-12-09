@@ -680,7 +680,8 @@ fn reader_never_caches_a_reaped_segment() {
     let fx = open(20);
     let r = fx.reap_durable(bytes(1, 64));
     fx.seconds(TTL.as_secs() - 1);
-    fx.env.failpoints.set("read.before_cache_insert", FailAction::Hold, 0);
+    // Hit 1 is main segment 1, which holds the `ReapRef`; hit 2 is the reap segment.
+    fx.env.failpoints.set("read.before_cache_insert", FailAction::Hold, 1);
     let j = fx.j().clone();
     let reader = thread::spawn(move || j.read(Start::Beginning, ALL));
     fx.env.failpoints.wait_until_held("read.before_cache_insert");

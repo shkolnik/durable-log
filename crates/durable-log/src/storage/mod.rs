@@ -10,7 +10,7 @@ mod sim;
 
 pub(crate) use real::RealStorage;
 #[cfg(feature = "fault-injection")]
-pub use sim::{Crash, SimOp, SimStorage};
+pub use sim::{Crash, SimOp, SimStorage, UnlinkLoss};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpenMode {

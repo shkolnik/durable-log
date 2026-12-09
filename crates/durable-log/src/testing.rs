@@ -149,6 +149,11 @@ pub fn reaped_request_check(journal: &crate::Journal) -> impl Fn() -> bool + Sen
     journal.inner.writer.reaped_pending_check()
 }
 
+/// The same check for a `Trimmed` request.
+pub fn trimmed_request_check(journal: &crate::Journal) -> impl Fn() -> bool + Send + Sync + 'static {
+    journal.inner.writer.trimmed_pending_check()
+}
+
 /// The main segment ids the writer's bookkeeping still tracks, with whether each is the active one. A rolled-over
 /// segment leaves once it is fully synced.
 pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {
@@ -171,6 +176,11 @@ pub fn pending_main_fills(journal: &crate::Journal) -> usize {
 /// The reap segment ids whose read handles the journal's handle cache holds, in cache order.
 pub fn cached_reap_handles(journal: &crate::Journal) -> Vec<u64> {
     journal.inner.read.cached(crate::format::header::SegmentKind::Reap)
+}
+
+/// The main segment ids whose read handles the journal's handle cache holds, in cache order.
+pub fn cached_main_handles(journal: &crate::Journal) -> Vec<u64> {
+    journal.inner.read.cached(crate::format::header::SegmentKind::Main)
 }
 
 /// A simulated disk holding a fixture's files (`tests/fixtures/v1/README.md`), in its page cache and on its disk.
@@ -244,6 +254,49 @@ pub enum TestFrame<'a> {
         len: u32,
         expiry: i64,
     },
+    /// A `Trimmed { through }` frame (48 bytes) with a zero clock reading.
+    Trimmed {
+        generation: u64,
+        through: u64,
+    },
+}
+
+/// Test state a running journal cannot make: rewrites the `Checkpoint` or `GenerationStart` frame at `offset` in
+/// main segment `segment`, through `storage`, with its `trimmed_through` set to `through` and everything else kept.
+/// Panics if no such frame is there.
+pub fn set_trimmed_through(
+    storage: &dyn Storage,
+    dir: &Path,
+    segment: u64,
+    offset: u64,
+    through: u64,
+) -> std::io::Result<()> {
+    use crate::format::frame::{MainFrame, Payload, PayloadParse, decode_payload, encode_main};
+    let salt = read_salt(storage, dir)?;
+    let path = dir.join(MAIN_DIR).join(segment_name(segment));
+    let file = storage.open(&path, OpenMode::ReadWrite)?;
+    let mut head = [0u8; FRAME_HEAD];
+    file.read_exact_at(&mut head, offset)?;
+    let HeadParse::Frame { kind, len, generation, seq, .. } = parse_head(&head, false) else {
+        panic!("no frame at {offset} of segment {segment}");
+    };
+    let mut payload = vec![0u8; len as usize];
+    file.read_exact_at(&mut payload, offset + FRAME_HEAD as u64)?;
+    assert!(check_frame(salt, &head, &payload), "a damaged frame at {offset} of segment {segment}");
+    let payload = match decode_payload(kind, &payload) {
+        PayloadParse::Ok(Payload::Checkpoint(mut s)) => {
+            s.trimmed_through = through;
+            Payload::Checkpoint(s)
+        }
+        PayloadParse::Ok(Payload::GenerationStart(mut g)) => {
+            g.state.trimmed_through = through;
+            Payload::GenerationStart(g)
+        }
+        _ => panic!("no Checkpoint or GenerationStart at {offset} of segment {segment}"),
+    };
+    let mut buf = Vec::new();
+    encode_main(salt, &MainFrame { generation, seq, payload }, &mut buf);
+    file.write_all_at(&buf, offset)
 }
 
 /// Test damage that a CRC cannot catch: writes `frame`, encoded with the journal's salt, at `offset` in main
@@ -266,6 +319,10 @@ pub fn overwrite_main_frame(
         TestFrame::ReapRef { generation, seq, reap_id, offset, len, expiry } => {
             let r = crate::format::frame::ReapRef { reap_id, offset, len, expiry };
             MainFrame { generation, seq, payload: Payload::ReapRef(r) }
+        }
+        TestFrame::Trimmed { generation, through } => {
+            let t = crate::format::frame::Trimmed { through, clock_reading: 0 };
+            MainFrame { generation, seq: 0, payload: Payload::Trimmed(t) }
         }
     };
     let mut buf = Vec::new();
@@ -366,5 +423,27 @@ mod tests {
         encode_reap_body(SALT ^ 1, 1, 7, b"wrong salt", &mut seg);
         write_segment(&storage, &reap.join(segment_name(11)), SegmentKind::Reap, 11, &seg, 0);
         assert_eq!(reap_bodies(&storage, dir).unwrap(), vec![(9, 1, 4, b"one".to_vec()), (9, 1, 6, vec![])]);
+    }
+
+    #[test]
+    fn cached_main_handles_lists_the_main_segments_a_read_opened() {
+        use crate::{Class, Journal, Limits, Options, Start, TestEnv};
+        let (env, _sim, _clock) = TestEnv::sim(5);
+        let options = Options { segment_size: 1 << 20, max_record: 512 << 10, ..Options::default() };
+        let journal = Journal::open_with("/j", options, &env).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // Three records of 400 KiB: the third rolls over into segment 2.
+        for i in 0..3u8 {
+            rt.block_on(journal.append(vec![i; 400 << 10], Class::Durable)).unwrap();
+        }
+        assert_eq!(cached_main_handles(&journal), Vec::<u64>::new());
+        let batch = journal.read(Start::Beginning, Limits::default()).unwrap();
+        assert_eq!(batch.records.len(), 3);
+        let mut cached = cached_main_handles(&journal);
+        cached.sort_unstable();
+        assert_eq!(cached, vec![1, 2]);
+        assert_eq!(cached_reap_handles(&journal), Vec::<u64>::new());
+        rt.block_on(journal.close()).unwrap();
+        env.threads.wait_all_exited();
     }
 }

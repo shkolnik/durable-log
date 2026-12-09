@@ -18,7 +18,7 @@ use crate::format::names::{MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segm
 use crate::open::{Boot, FsInfo, GENERATIONS_TMP, reap_book, reap_leftovers, start_reading, start_threads};
 use crate::options::Options;
 use crate::preparer::{Spare, SpareError, make_short};
-use crate::recovery::Recovered;
+use crate::recovery::{Recovered, unlink_trim_leftovers};
 use crate::state::{SegMeta, Shared};
 use crate::storage::{LockGuard, OpenMode, StorageFile};
 
@@ -63,7 +63,9 @@ pub(crate) fn clean_open(
         storage.sync_dir(&d).map_err(io_err(&d))?;
     }
 
-    // C8, after C7's sync and never before it. Trim leftovers (gate 3) would go first.
+    // C8, after C7's sync and never before it: C7 is what makes durable a `Trimmed` frame that a failed final sync
+    // left in the page cache only (spec 8, case 3). Trim leftovers first, then the reap side.
+    unlink_trim_leftovers(&env, &dir.join(MAIN_DIR), &rec.trim_leftovers)?;
     reap_leftovers(&env, dir, &rec, kept_reap)?;
     // The kept reap spare goes to the reap preparer as ready, so it is used, not filled again.
     let kept_reap_spare = match kept_reap {
@@ -256,7 +258,13 @@ fn write_open_mark(
     fp("open.clean.after_mark", &path)?;
     spare.file.sync_data().map_err(io_err(&path))?;
     fp("open.clean.after_sync", &path)?;
-    let meta = SegMeta { id: spare.id, generation: rec.generation, first_seq: rec.next_seq, size: spare.size };
+    let meta = SegMeta {
+        id: spare.id,
+        generation: rec.generation,
+        first_seq: rec.next_seq,
+        size: spare.size,
+        activated_at: state.clock_reading,
+    };
     Ok(Placed { active: spare, end_offset: HEADER_LEN + MARK_LEN, new_segment: Some(meta), kept })
 }
 

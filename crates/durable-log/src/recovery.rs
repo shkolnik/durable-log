@@ -38,10 +38,11 @@ pub(crate) enum Mode {
 pub(crate) struct Recovered {
     pub salt: u64,
     pub generations: Generations,
-    /// Main segments 1 ..= E's segment, as readers see them.
+    /// The kept main segments, above the trim floor up to E's segment, as readers see them.
     pub catalog: Catalog,
-    /// The highest certified state found: position and frame end, plus the maxima of `reaped_through`,
-    /// `next_reap_id` and the clock reading.
+    /// The highest certified state found: position and frame end (step 3's opening frame is a lower bound), plus
+    /// the maximum `next_reap_id`, and the maxima of `reaped_through`, `trimmed_through` and the clock reading among
+    /// the frames the walk accepted, at or below the final E (spec 8.5b).
     pub certified: CheckpointState,
     /// The last position of the valid prefix: a record, or a position withdrawn after an observer panic.
     pub last: Option<Position>,
@@ -70,14 +71,16 @@ pub(crate) struct Recovered {
     /// `(id, size)` of the valid spares after E's segment, in id order, for a clean open to keep. Filled only in a
     /// clean state.
     pub later_spares: Vec<(u64, u64)>,
-    /// The highest `Trimmed.through` or `trimmed_through` in the valid prefix (spec 8.4). Nothing writes a trim
-    /// before gate 3.
-    #[expect(dead_code, reason = "gate 3 uses it")]
+    /// K, the trim floor: the highest `Trimmed.through` or `trimmed_through` among the frames the walk accepted, at
+    /// or below the final E (spec 8.5b); never from an opening frame step 3 read. Also `catalog.trimmed_through`.
     pub trimmed_through: u64,
+    /// Main segment ids at or below `trimmed_through` that still exist (spec 8.5c), lowest first. Step 8 and C8
+    /// unlink them with [`unlink_trim_leftovers`], after the recovery sync and never before it.
+    pub trim_leftovers: Vec<u64>,
     /// Inspect mode only.
     pub problems: Vec<String>,
     /// Marks, `Withdrawn` and `Trimmed` frames in the valid prefix. Complete in inspect mode, where the walk starts
-    /// at segment 1.
+    /// at the lowest segment that exists.
     pub counts: FrameCounts,
     /// The seq the next record gets.
     pub next_seq: u64,
@@ -342,33 +345,68 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
 
     // The lower bound: the opening frame of the last activated segment, stepping back past damaged ones.
     let mut cert = nothing_certified();
+    let mut opening_found = false;
     for s in segs.values().rev() {
         if !matches!(s.head, Head::Active(_)) {
             continue;
         }
         if let Some(state) = opening_state(s, salt, &mut ctx)? {
             raise(&mut cert, &state);
+            opening_found = true;
             break;
         }
     }
     let lower_bound = cert;
+    // Spec 8.3 and 8.5b: the opening frame gives only a lower bound on the certified position. The trim floor,
+    // `reaped_through` and the clock reading come from the frames the walk accepts, at or below the final E: one
+    // taken from an opening frame beyond E could name a `Trimmed` (or `Reaped`) frame lost with the tail before it,
+    // and step 8 would then unlink without a durable marker.
+    let walk_base = CheckpointState { trimmed_through: 0, reaped_through: 0, clock_reading: 0, ..lower_bound };
 
     // The reap directory, read before anything in it changes: spec 8.8 counts its ids before steps 6 and 8.
     let reap = read_reap_dir(env, &dir.join(REAP_DIR), salt, mode, &mut ctx)?;
 
-    // Step 4: the walk. The inspector starts at segment 1, so it checks all history.
-    let start = if mode == Mode::Inspect { 1 } else { cert.segment_id };
+    // Step 4: where the walk starts. W is the segment that holds the certified position step 3 found. If a file is
+    // missing between W and the last activated segment, the walk starts at the bottom of the unbroken run of
+    // existing segments that ends at the last activated one: a trim may have removed W (spec 10). Step 5c checks
+    // that a durable trim explains the gap. The inspector starts at the bottom of that run, so it reads all the
+    // history that is left without crossing a hole.
+    let w = lower_bound.segment_id;
+    let last_active = segs.values().rev().find(|s| matches!(s.head, Head::Active(_))).map(|s| s.id);
+    let start = match last_active {
+        Some(la) => {
+            let mut bottom = la;
+            while bottom > 1 && segs.contains_key(&(bottom - 1)) {
+                bottom -= 1;
+            }
+            if mode == Mode::Inspect || w < bottom { bottom } else { w }
+        }
+        None => w,
+    };
     let start_ok = matches!(segs.get(&start), Some(s) if matches!(s.head, Head::Active(_)));
-    if !start_ok && (cert_pos(&lower_bound).is_some() || start != 1) {
+    if segs.is_empty()
+        && let Some(e) = generations.entries.iter().find(|e| e.first_seq > 1)
+    {
+        // A crash open writes an entry above seq 1 only when it found records, so a segment held them: every one
+        // is gone (gate 3 decision, for the owner to confirm). Entries at seq 1 alone prove nothing: a create cut
+        // before its first segment, and each crash open after it cut the same way, add such an entry.
+        let path = main_dir.join(segment_name(1));
+        let (g, s) = (e.generation, e.first_seq);
+        ctx.corrupt(&path, 0, None, format!("main/ holds no segment, but generation {g} starts at seq {s}"))?;
+    } else if !opening_found && !segs.contains_key(&1) && !segs.is_empty() {
+        // Spec 8.5c: segment 1 is gone and no opening frame names a trim floor. Nothing proves a trim.
+        let path = main_dir.join(segment_name(1));
+        ctx.corrupt(&path, 0, None, "segment 1 is missing and no segment has a valid opening frame".into())?;
+    } else if !start_ok && (cert_pos(&lower_bound).is_some() || start != 1) {
         let path = main_dir.join(segment_name(start));
         ctx.corrupt(&path, 0, cert_pos(&lower_bound), "the certified segment is missing or not activated".into())?;
     }
     // Step 5's `ReapRef` checks come after the walk, against its final `reaped_through`. A failed check above the
     // certified position ends the valid prefix at that `ReapRef`, so the walk runs again up to it: frames after it,
-    // a `Reaped` frame included, no longer count. Each rerun ends earlier, so this stops.
+    // a `Reaped` or `Trimmed` frame included, no longer count. Each rerun ends earlier, so this stops.
     let mut limit = None;
     let (walk, end) = loop {
-        let mut walk = Walk::new(salt, lower_bound, limit);
+        let mut walk = Walk::new(salt, walk_base, limit);
         let end = if start_ok { Some(walk.run(&segs, start, &mut ctx)?) } else { None };
         match check_refs(&reap, &walk, salt, &mut ctx)? {
             Some(cut) => limit = Some(cut),
@@ -379,10 +417,29 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     let cert = walk.cert;
     let last = walk.last.or_else(|| cert_pos(&cert));
 
-    // Step 5.
+    // Step 5c. K, the final trim floor, is that of the frames the walk accepted, at or below the final E (5b). A
+    // main segment may be missing only at or below K.
+    let k = cert.trimmed_through;
+    if let Some(e) = end
+        && k >= e.segment_id
+    {
+        let path = main_dir.join(segment_name(e.segment_id));
+        ctx.corrupt(&path, 0, cert_pos(&cert), format!("the trim floor {k} covers the end of the valid prefix"))?;
+    }
+    if start_ok && start > w && start - 1 > k {
+        // The walk started above W: every id from W to the one below the walk start must be covered by the floor,
+        // missing or not. Otherwise a segment was lost.
+        let id = w.max(k + 1);
+        ctx.corrupt(
+            &main_dir.join(segment_name(id)),
+            0,
+            cert_pos(&lower_bound),
+            format!("segment {id} is missing or cut off below the walk start {start}, above the trim floor {k}"),
+        )?;
+    }
     if cert_pos(&cert).is_some() {
-        // Every segment up to the certified one must exist with an activated header.
-        for id in 1..=cert.segment_id {
+        // Every segment above the floor up to the certified one must exist with an activated header.
+        for id in k + 1..=cert.segment_id {
             match segs.get(&id) {
                 Some(s) if matches!(s.head, Head::Active(_)) => {}
                 Some(s) => ctx.corrupt(
@@ -448,18 +505,26 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         }
     }
 
+    // The kept segments: above the floor, up to E's. Each `activated_at` comes from its header (spec 10).
     let catalog = Catalog {
         main: segs
             .values()
-            .filter(|s| s.id <= e_at.segment_id)
+            .filter(|s| s.id > k && s.id <= e_at.segment_id)
             .filter_map(|s| match s.head {
-                Head::Active(a) => {
-                    Some(SegMeta { id: s.id, generation: a.generation, first_seq: a.first_seq, size: s.size })
-                }
+                Head::Active(a) => Some(SegMeta {
+                    id: s.id,
+                    generation: a.generation,
+                    first_seq: a.first_seq,
+                    size: s.size,
+                    activated_at: a.activated_at,
+                }),
                 _ => None,
             })
             .collect(),
+        trimmed_through: k,
     };
+    // Spec 8.5c: the leftovers of a trim cut between its marker and its unlinks, in any subset.
+    let trim_leftovers: Vec<u64> = segs.keys().copied().filter(|&id| id <= k).collect();
     // Step 8's plan: which reap segments go, and which stay in the reap book.
     let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
     let reap_next_id = reap.max_id.max(named) + 1;
@@ -499,7 +564,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             }
             // Spec 8.8: deleted only when no `ReapRef` in the valid prefix names it, so deleting it loses nothing.
             ReapHead::Damaged(why) => {
-                let unnamed = if walk.refs.iter().any(|r| r.r.reap_id == id) {
+                let unnamed = if walk.kept_refs().any(|r| r.r.reap_id == id) {
                     false
                 } else if id >= lower_bound.next_reap_id {
                     // Allocated after the walk's starting checkpoint: no `ReapRef` before the walk can name it.
@@ -507,7 +572,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
                 } else {
                     let named = match &before {
                         Some(named) => named,
-                        None => before.insert(refs_before(&segs, start, salt, &mut ctx)?),
+                        None => before.insert(refs_before(&segs, k + 1, start, salt, &mut ctx)?),
                     };
                     named.as_ref().is_some_and(|named| !named.contains(&id))
                 };
@@ -522,7 +587,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             }
         }
     }
-    let segments = if mode == Mode::Inspect { seg_infos(&segs, &walk, e_at) } else { Vec::new() };
+    let segments = if mode == Mode::Inspect { seg_infos(&segs, &walk, e_at, k) } else { Vec::new() };
     let next_seq = walk.next_seq.unwrap_or(1);
 
     if mode == Mode::Repair {
@@ -540,13 +605,13 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
         if crash && end.is_some() {
-            recovery_sync(env, dir, &segs, &reap, &walk.refs, &cert, e_at)?;
+            recovery_sync(env, dir, &segs, &reap, &walk.refs, &cert, start, e_at)?;
         }
         if let Err(e) = hit(&env.failpoints, "recovery.after_sync") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
     }
-    // Step 8 runs in open (`reap_leftovers`), after this sync and never before it.
+    // Step 8 runs in open (`unlink_trim_leftovers`, then `reap_leftovers`), after this sync and never before it.
     let reap_delete = reap_delete.into_iter().map(|id| (id, reap.segs[&id].path.clone())).collect();
 
     Ok(Recovered {
@@ -565,7 +630,8 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         tail,
         generation: walk.cur_gen,
         later_spares,
-        trimmed_through: cert.trimmed_through,
+        trimmed_through: k,
+        trim_leftovers,
         problems: ctx.problems,
         counts: walk.frame_counts,
         next_seq,
@@ -693,7 +759,7 @@ fn read_reap_dir(env: &Env, reap_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ct
 /// position and length match. A failure at or below the certified position is `Corrupt`. Above it, the first
 /// failure ends the valid prefix: its frame start is returned, and the walk reruns up to it.
 fn check_refs(reap: &ReapDir, walk: &Walk, salt: u64, ctx: &mut Ctx) -> Result<Option<FrameAt>> {
-    for at in &walk.refs {
+    for at in walk.kept_refs() {
         if at.r.reap_id <= walk.cert.reaped_through {
             continue;
         }
@@ -750,21 +816,28 @@ fn check_ref(reap: &ReapDir, at: &RefAt, salt: u64) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Step 8: the reap ids that `ReapRef`s in the main segments before `start`, the segment the walk starts in, name
-/// (spec 8.8). Read only for a damaged reap header that the walk and the starting checkpoint cannot clear, so its
-/// cost (a read of that history) is paid rarely. It walks from segment 1 with the walk's rules, as the inspector
-/// does, and stops at the start of `start`. `None` if it does not get there (damage or a gap in that history): no
-/// id can then be ruled out.
-fn refs_before(segs: &BTreeMap<u64, Seg>, start: u64, salt: u64, ctx: &mut Ctx) -> Result<Option<BTreeSet<u64>>> {
-    if start <= 1 {
+/// Step 8: the reap ids that `ReapRef`s in the main segments from `from` to before `start`, the segment the walk
+/// starts in, name (spec 8.8). `from` is K + 1, the lowest segment above the trim floor: the leftovers at or below
+/// it go in step 8 and are never read, and a `ReapRef` in a trimmed segment is gone with it. Read only for a damaged
+/// reap header that the walk and the starting checkpoint cannot clear, so its cost (a read of that history) is paid
+/// rarely. It walks with the walk's rules and stops at the start of `start`. `None` if it does not get there (damage
+/// or a gap in that history): no id can then be ruled out.
+fn refs_before(
+    segs: &BTreeMap<u64, Seg>,
+    from: u64,
+    start: u64,
+    salt: u64,
+    ctx: &mut Ctx,
+) -> Result<Option<BTreeSet<u64>>> {
+    if start <= from {
         return Ok(Some(BTreeSet::new()));
     }
-    if !matches!(segs.get(&1), Some(s) if matches!(s.head, Head::Active(_))) {
+    if !matches!(segs.get(&from), Some(s) if matches!(s.head, Head::Active(_))) {
         return Ok(None);
     }
     let stop = FrameAt { segment_id: start, end_offset: HEADER_LEN };
     let mut walk = Walk::new(salt, nothing_certified(), Some(stop));
-    let end = walk.run(segs, 1, ctx)?;
+    let end = walk.run(segs, from, ctx)?;
     Ok((end == stop).then(|| walk.refs.iter().map(|r| r.r.reap_id).collect()))
 }
 
@@ -853,6 +926,13 @@ impl Walk {
             close_mark: None,
             frame_counts: FrameCounts::default(),
         }
+    }
+
+    /// The `ReapRef`s in segments above the walk's trim floor. A walk that starts in a trim leftover reads refs at or
+    /// below it, and those are gone with their segment (spec 10): no check applies to them, and they name nothing.
+    fn kept_refs(&self) -> impl Iterator<Item = &RefAt> {
+        let floor = self.cert.trimmed_through;
+        self.refs.iter().filter(move |r| r.start.segment_id > floor)
     }
 
     /// Walks from the start of segment `start` (activated) through the later activated segments. Returns E.
@@ -1201,6 +1281,11 @@ fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Resul
 /// Reap side first (spec 8.7, in the order of 5.3): the header and body frame of every reap segment a `ReapRef`
 /// above the certified position names (unless `reaped_through` covers it), rewritten and synced before the main
 /// segments, so a crash in between never leaves a synced `ReapRef` without its body.
+///
+/// `start` is the segment the walk started in. When a trim removed the certified segment, the walk started above it
+/// (spec 8.4) and the main side begins at `start`, from its header: below it lie only trim leftovers, which the walk
+/// did not read.
+#[expect(clippy::too_many_arguments, reason = "one call site, the parts of one recovery")]
 fn recovery_sync(
     env: &Env,
     dir: &Path,
@@ -1208,11 +1293,14 @@ fn recovery_sync(
     reap: &ReapDir,
     refs: &[RefAt],
     cert: &CheckpointState,
+    start: u64,
     e: FrameAt,
 ) -> Result<()> {
     let storage = &*env.storage;
     let mut touched = BTreeMap::new();
-    for at in refs.iter().filter(|at| at.end > cert_at(cert) && at.r.reap_id > cert.reaped_through) {
+    // Refs in trim leftovers are skipped as `check_refs` skips them (`Walk::kept_refs`).
+    let kept = |at: &&RefAt| at.start.segment_id > cert.trimmed_through;
+    for at in refs.iter().filter(kept).filter(|at| at.end > cert_at(cert) && at.r.reap_id > cert.reaped_through) {
         // `check_refs` accepted it, so the segment exists and the body lies inside it.
         let seg = &reap.segs[&at.r.reap_id];
         if touched.insert(at.r.reap_id, seg).is_none() {
@@ -1224,7 +1312,7 @@ fn recovery_sync(
     for seg in touched.values() {
         seg.file.sync_data().map_err(io_err(&seg.path))?;
     }
-    for seg in segs.values().filter(|s| s.id >= cert.segment_id && s.id <= e.segment_id) {
+    for seg in segs.values().filter(|s| s.id >= cert.segment_id.max(start) && s.id <= e.segment_id) {
         let end = if seg.id == e.segment_id { e.end_offset } else { seg.size };
         let from = if seg.id == cert.segment_id { cert.end_offset.min(end) } else { 0 };
         if seg.id != cert.segment_id {
@@ -1238,6 +1326,25 @@ fn recovery_sync(
         storage.sync_dir(&d).map_err(io_err(&d))?;
     }
     Ok(())
+}
+
+/// Step 8 and C8, the trim leftovers: unlink the main segments `ids` in `main_dir`, lowest id first, then fsync
+/// `main_dir`. The caller runs it after the recovery sync (step 7) or C7's sync, never before: that sync is what
+/// makes the `Trimmed` frame naming them durable (spec 8.8). Nothing to unlink: no call at all.
+pub(crate) fn unlink_trim_leftovers(env: &Env, main_dir: &Path, ids: &[u64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let storage = &*env.storage;
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    for id in ids {
+        let path = main_dir.join(segment_name(id));
+        hit(&env.failpoints, "open.trim_leftovers.before_unlink").map_err(io_err(&path))?;
+        storage.remove_file(&path).map_err(io_err(&path))?;
+    }
+    hit(&env.failpoints, "open.trim_leftovers.before_dir_sync").map_err(io_err(main_dir))?;
+    storage.sync_dir(main_dir).map_err(io_err(main_dir))
 }
 
 /// Reads `a..b` and writes the same bytes back, in chunks.
@@ -1254,12 +1361,13 @@ fn rewrite(file: &dyn StorageFile, path: &Path, a: u64, b: u64) -> Result<()> {
     Ok(())
 }
 
-/// The inspector's view of each main segment.
-fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt) -> Vec<SegInfo> {
+/// The inspector's view of each main segment. Those at or below the trim floor `k` are trim leftovers.
+fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt, k: u64) -> Vec<SegInfo> {
     segs.values()
         .map(|s| {
             let c = walk.counts.get(&s.id).copied().unwrap_or_default();
             let state = match s.head {
+                _ if s.id <= k => "trimmed",
                 Head::Active(_) if s.id <= e.segment_id => "activated",
                 Head::Active(_) => "beyond-prefix",
                 Head::Spare => "spare",
@@ -1269,4 +1377,58 @@ fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt) -> Vec<SegInfo>
             SegInfo { path: s.path.clone(), id: s.id, state, frames, first, last, version }
         })
         .collect()
+}
+
+#[cfg(all(test, feature = "fault-injection"))]
+mod tests {
+    use super::*;
+    use crate::env::TestEnv;
+    use crate::failpoint::FailAction;
+    use crate::storage::{SimOp, Storage};
+
+    #[test]
+    fn unlink_trim_leftovers_goes_lowest_first_then_syncs_the_directory() {
+        let (test_env, sim, _clock) = TestEnv::sim(3);
+        let env = Env::from(&test_env);
+        let main = Path::new("/j").join(MAIN_DIR);
+        sim.create_dir(Path::new("/j")).unwrap();
+        sim.create_dir(&main).unwrap();
+        for id in 1..=4 {
+            let f = sim.open(&main.join(segment_name(id)), OpenMode::CreateNew).unwrap();
+            f.write_all_at(&[1; 64], 0).unwrap();
+            f.sync_data().unwrap();
+        }
+        for d in [Path::new("/"), Path::new("/j"), &main] {
+            sim.sync_dir(d).unwrap();
+        }
+        let exists = |id| sim.exists(&main.join(segment_name(id))).unwrap();
+        let fail = FailAction::Error(io::ErrorKind::Other);
+
+        // Nothing to unlink: no call at all.
+        let dir_syncs = sim.op_count(SimOp::SyncDir);
+        unlink_trim_leftovers(&env, &main, &[]).unwrap();
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs);
+        assert_eq!(env.failpoints.hits("open.trim_leftovers.before_unlink"), 0);
+
+        // Given out of order, segment 1 goes first: the second unlink fails and only 1 is gone.
+        env.failpoints.set("open.trim_leftovers.before_unlink", fail, 1);
+        assert!(matches!(unlink_trim_leftovers(&env, &main, &[3, 1, 2]), Err(Error::Io { .. })));
+        assert_eq!((exists(1), exists(2), exists(3)), (false, true, true));
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs, "a directory sync after a failed unlink");
+
+        // A failure before the directory sync: the unlinks are made, the sync is not.
+        env.failpoints.set("open.trim_leftovers.before_dir_sync", fail, 0);
+        assert!(matches!(unlink_trim_leftovers(&env, &main, &[2]), Err(Error::Io { .. })));
+        assert!(!exists(2));
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs);
+
+        // Then one directory sync after the last unlink; after a power loss every unlink stays done.
+        unlink_trim_leftovers(&env, &main, &[3]).unwrap();
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs + 1);
+        let trace = sim.trace();
+        assert!(trace[trace.len() - 2].starts_with("remove ") && trace[trace.len() - 2].ends_with(&segment_name(3)));
+        assert!(trace[trace.len() - 1].starts_with("sync_dir ") && trace[trace.len() - 1].ends_with(MAIN_DIR));
+        sim.power_loss(9);
+        assert_eq!((1..=4).filter(|&id| exists(id)).collect::<Vec<u64>>(), vec![4]);
+    }
 }

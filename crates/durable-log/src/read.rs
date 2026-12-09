@@ -79,9 +79,12 @@ impl Journal {
     /// [`Journal::follow`]. It works also after the journal failed or closed: records already visible stay readable.
     ///
     /// Errors: `UnknownPosition` for a position this journal never issued; `PositionLost` for one lost in a crash;
-    /// `Corrupt` when the read meets damaged data (never a short or empty result instead); `Io`. `Start::AtOrAfter`
-    /// gives neither position error: it starts at the first record at or after its position, and a position beyond
-    /// the end gives an empty batch whose `next` is the same start.
+    /// `Trimmed` when `At(p)` or `After(p)` would start below the trim floor (`After` the position just below the
+    /// first kept one reads on); `Corrupt` when the read meets damaged data (never a short or empty result instead);
+    /// `Io`. `Start::AtOrAfter` gives no position error: it starts at the first record at or after its position, or
+    /// at the first kept one, and a position beyond the end gives an empty batch whose `next` is the same start.
+    /// `Start::Beginning` starts at the first kept record. A batch that a trim overtakes returns what it read
+    /// through the handles it holds.
     pub fn read(&self, start: Start, limits: Limits) -> Result<Batch> {
         read_batch(&self.inner, &start, &limits)
     }
@@ -134,7 +137,12 @@ fn latest_unskipped(inner: &Inner) -> Result<Option<Record>> {
         let limit = if sealed { seg.size } else { visible.end_offset };
         loop {
             walk.candidate = None;
-            let end = walk.segment(seg, sealed, limit, HEADER_LEN, seg.first_seq, Some(seg.generation))?;
+            let end = match walk.segment(seg, sealed, limit, HEADER_LEN, seg.first_seq, Some(seg.generation)) {
+                Ok(end) => end,
+                // A trim removed this segment after the snapshot: nothing kept below the segments walked so far.
+                Err(Error::Trimmed { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            };
             check_segment_end(inner, segments, i, sealed, &end, last)?;
             let Some(candidate) = walk.candidate.take() else { break };
             if let Some(record) = walk.read_candidate(seg, candidate)? {
@@ -185,44 +193,60 @@ const CHUNK: u64 = 64 << 10;
 
 /// One batch (spec 10). Shared by [`Journal::read`] and followers.
 pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Result<Batch> {
+    loop {
+        match read_batch_once(inner, start, limits)? {
+            Some(batch) => return Ok(batch),
+            // A trim dropped a segment of this read's catalog before the read passed anything: read again from a
+            // new snapshot, which has the new floor. Each retry follows a trim, so this ends.
+            None => continue,
+        }
+    }
+}
+
+/// One batch, or `None` when a trim removed its first segment under it before it passed anything.
+fn read_batch_once(inner: &Inner, start: &Start, limits: &Limits) -> Result<Option<Batch>> {
     let shared = &inner.shared;
     // Visible first, then the catalog: the catalog then covers every visible segment.
     let visible = *shared.visible.borrow();
     let catalog = lock(&shared.catalog).clone();
     let durable = shared.durable.borrow().durable;
     let empty = Batch { records: Vec::new(), next: *start };
+    let floor = catalog.first_kept();
 
+    // The table check comes first; then the floor (spec 10, R10).
     let target = match start {
         Start::Beginning => None,
         Start::At(p) => {
             check_position(inner, *p)?;
+            check_floor(*p, floor, 0)?;
             Some(p.seq())
         }
         Start::After(p) => {
             check_position(inner, *p)?;
+            check_floor(*p, floor, 1)?;
             Some(p.seq() + 1)
         }
         // Never an error (spec 10). A generation above the table may appear after a later crash open: nothing yet.
         Start::AtOrAfter(p) => match inner.generations.at_or_after_target(*p) {
             Some(target) => Some(target),
-            None => return Ok(empty),
+            None => return Ok(Some(empty)),
         },
     };
     let Some(last) = visible.last else {
-        return Ok(empty);
+        return Ok(Some(empty));
     };
     // Ids increase along the catalog, and first seqs never decrease.
     let segments = &catalog.main[..catalog.main.partition_point(|s| s.id <= visible.segment_id)];
     let Some(first) = segments.first() else {
-        return Ok(empty);
+        return Ok(Some(empty));
     };
     let target = match (start, target) {
-        // A target below the first segment starts at the first record kept.
+        // A target below the first kept segment (the trim floor) moves up to it (spec 10).
         (Start::AtOrAfter(_), Some(target)) => target.max(first.first_seq),
         (_, target) => target.unwrap_or(first.first_seq),
     };
     if target > last.seq() {
-        return Ok(empty);
+        return Ok(Some(empty));
     }
     // The last segment whose first seq is at or below the target holds it.
     let Some(mut i) = segments.partition_point(|s| s.first_seq <= target).checked_sub(1) else {
@@ -254,7 +278,14 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         let seg = segments[i];
         let sealed = seg.id < visible.segment_id;
         let limit = if sealed { seg.size } else { visible.end_offset };
-        let end = walk.segment(seg, sealed, limit, offset, expected, generation)?;
+        let end = match walk.segment(seg, sealed, limit, offset, expected, generation) {
+            Ok(end) => end,
+            // A trim removed this segment after the snapshot. The batch keeps what it read through its pinned
+            // handles; one that read nothing starts again (spec 10).
+            Err(Error::Trimmed { .. }) if walk.records.is_empty() => return Ok(None),
+            Err(Error::Trimmed { .. }) => break,
+            Err(e) => return Err(e),
+        };
         if walk.done {
             break;
         }
@@ -272,7 +303,18 @@ pub(crate) fn read_batch(inner: &Inner, start: &Start, limits: &Limits) -> Resul
         Some(at) => Start::After(at),
         None => *start,
     };
-    Ok(Batch { records: walk.records, next })
+    Ok(Some(Batch { records: walk.records, next }))
+}
+
+/// `Trimmed` for a surviving position whose read would start below the trim floor (spec 10, R10): `At(p)` when the
+/// seq of `p` is below the floor's, `After(p)` (`step` 1) unless it is one below. Seqs, not `Position` order:
+/// surviving positions have dense seqs across generations, so the last position of a generation can be just below
+/// the first position of the next.
+fn check_floor(p: Position, floor: Option<Position>, step: u64) -> Result<()> {
+    match floor {
+        Some(first_kept) if p.seq().saturating_add(step) < first_kept.seq() => Err(Error::Trimmed { first_kept }),
+        _ => Ok(()),
+    }
 }
 
 /// `UnknownPosition` or `PositionLost` for a position that was never issued or did not survive (spec 11).
@@ -340,7 +382,18 @@ impl Walk<'_> {
         let inner = self.inner;
         let path = seg_path(inner, seg.id);
         // Pinned for this segment's walk; it stays open after an eviction until the walk moves on.
-        let file = inner.read.handle(inner, SegmentKind::Main, seg.id, &path)?;
+        let file = match inner.read.handle(inner, SegmentKind::Main, seg.id, &path) {
+            Ok(file) => file,
+            // Gone after the snapshot: a trim raises the floor before it unlinks, so the floor covers it by now.
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                let catalog = lock(&inner.shared.catalog).clone();
+                return Err(match catalog.first_kept() {
+                    Some(first_kept) if seg.id <= catalog.trimmed_through => Error::Trimmed { first_kept },
+                    _ => Error::Io { path, source },
+                });
+            }
+            Err(e) => return Err(e),
+        };
         let mut reader = ChunkReader { file: &*file, path: &path, limit, buf: Vec::new(), at: 0 };
         let salt = inner.generations.salt;
         let mut notes = Notes::new(offset, inner.read.index_tail(seg.id));
@@ -624,15 +677,17 @@ impl ReadState {
             .storage
             .open(path, OpenMode::Read)
             .map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
-        if kind != SegmentKind::Reap {
-            return Ok(lock(&self.handles).insert(id, file));
-        }
         hit(&inner.env.failpoints, "read.before_cache_insert")
             .map_err(|source| Error::Io { path: path.to_path_buf(), source })?;
-        // The reaper raises `reaped_through` before it unlinks, then evicts. A segment covered by now may be gone
-        // already, after its eviction: its handle is used for this batch only, never cached (spec 10).
+        // The reaper raises `reaped_through`, and a trim the floor, before it unlinks, then evicts. A segment
+        // covered by now may be gone already, after its eviction: its handle is used for this batch only, never
+        // cached (spec 10). Lock order: the cache, then the reap state or the catalog.
         let mut handles = lock(&self.handles);
-        if id.1 <= lock(&inner.shared.reap).reaped_through {
+        let gone = match kind {
+            SegmentKind::Reap => id.1 <= lock(&inner.shared.reap).reaped_through,
+            SegmentKind::Main => id.1 <= lock(&inner.shared.catalog).trimmed_through,
+        };
+        if gone {
             return Ok(file);
         }
         Ok(handles.insert(id, file))

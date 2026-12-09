@@ -11,7 +11,7 @@ use crate::clock::{JournalClock, Kick};
 use crate::error::{Error, FailCause, Result};
 use crate::format::header::SegmentKind;
 use crate::journal::Class;
-use crate::position::Position;
+use crate::position::{Generation, Position};
 use crate::preparer::Dedicated;
 use crate::storage::StorageFile;
 
@@ -46,12 +46,30 @@ pub(crate) struct SegMeta {
     pub generation: u64,
     pub first_seq: u64,
     pub size: u64,
+    /// The header's activated-at, in journal time: what `trim_older_than` compares (spec 10). 0 until gate 3: unit
+    /// A's writer sets it when it activates a segment, unit B's recovery reads it from each kept segment's header.
+    pub activated_at: i64,
 }
 
-/// The segments readers can use, oldest first. Replaced, not mutated, on rollover.
+/// The segments readers can use, oldest first. Replaced, not mutated, on rollover and on a trim.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
+    /// The kept segments only: none at or below `trimmed_through`.
     pub main: Vec<SegMeta>,
+    /// The trim floor: main segments with an id at or below it are dropped (spec 10). 0 = nothing was trimmed.
+    pub trimmed_through: u64,
+}
+
+impl Catalog {
+    /// The lowest position that can still be read: the generation and first seq of the lowest kept segment.
+    /// `None` while nothing was trimmed.
+    pub fn first_kept(&self) -> Option<Position> {
+        if self.trimmed_through == 0 {
+            return None;
+        }
+        let first = self.main.first()?;
+        Some(Position::new(Generation::new(first.generation), first.first_seq))
+    }
 }
 
 /// One file the writer has written to and the sync thread has not yet fully synced.
@@ -144,6 +162,8 @@ pub(crate) enum InternalReq {
     Checkpoint(CheckpointReq, SyncSender<InternalReply>),
     /// `through`, which the writer clamps (spec 9).
     Reaped(u64, SyncSender<InternalReply>),
+    /// `through`, which the writer clamps below its active segment and the certified segment (spec 10).
+    Trimmed(u64, SyncSender<InternalReply>),
 }
 
 /// The priority slots: at most one pending request of each kind.
@@ -151,7 +171,11 @@ pub(crate) enum InternalReq {
 pub(crate) struct InternalSlots {
     pub checkpoint: Option<InternalReq>,
     pub reaped: Option<InternalReq>,
+    pub trimmed: Option<InternalReq>,
 }
+
+/// Picks the slot of one request kind.
+type SlotOf = fn(&mut InternalSlots) -> &mut Option<InternalReq>;
 
 /// What the writer's channel carries.
 pub(crate) enum WriterMsg {
@@ -202,18 +226,20 @@ impl WriterHandle {
     /// False if a request of that kind is already pending. Fills the slot, sends `Wake` and kicks `kick`.
     /// If the writer is gone, the request is dropped at once, so its reply channel closes and the requester sees it.
     pub fn internal(&self, req: InternalReq) -> bool {
-        let is_checkpoint = matches!(req, InternalReq::Checkpoint(..));
+        let slot_of: SlotOf = match req {
+            InternalReq::Checkpoint(..) => |s| &mut s.checkpoint,
+            InternalReq::Reaped(..) => |s| &mut s.reaped,
+            InternalReq::Trimmed(..) => |s| &mut s.trimmed,
+        };
         let mut slots = lock(&self.slots);
-        let slot = if is_checkpoint { &mut slots.checkpoint } else { &mut slots.reaped };
+        let slot = slot_of(&mut slots);
         if slot.is_some() {
             return false;
         }
         *slot = Some(req);
         drop(slots);
         if !self.send(WriterMsg::Wake) {
-            let mut slots = lock(&self.slots);
-            let slot = if is_checkpoint { &mut slots.checkpoint } else { &mut slots.reaped };
-            *slot = None;
+            *slot_of(&mut lock(&self.slots)) = None;
             return true;
         }
         self.kick.kick();
@@ -226,6 +252,13 @@ impl WriterHandle {
     pub fn reaped_pending_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let slots = self.slots.clone();
         move || lock(&slots).reaped.is_some()
+    }
+
+    /// The same check for a `Trimmed` request (tests of the close rule with a trim, spec 12).
+    #[cfg(feature = "fault-injection")]
+    pub fn trimmed_pending_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let slots = self.slots.clone();
+        move || lock(&slots).trimmed.is_some()
     }
 
     /// False if the writer is gone.
@@ -283,6 +316,12 @@ pub(crate) struct Shared {
     pub last_checkpoint_at: AtomicU64,
     /// Set when the writer has served the close request, whether or not it wrote the close mark (spec 12).
     pub close_served: AtomicBool,
+    /// Serializes trims (spec 10): held by a trim from before its `Trimmed` frame to the end of its unlinks.
+    /// `close` passes it before it releases `LOCK` (spec 12).
+    pub trim_gate: Mutex<()>,
+    /// The `through` of the last `Trimmed` frame the writer wrote, as it clamped it (spec 10). Set by the writer
+    /// before its reply; a trim reads it once it has the reply. Trims are serialized, so it is that trim's value.
+    pub trim_written: AtomicU64,
     /// Set by the writer under the lifecycle lock when it commits to the close mark (`commit_to_close_mark`). From
     /// then on a failure of a thread that writes no main segment (a preparer, the reaper) is not a journal failure
     /// (spec 12): it is kept here, and used only if the close mark then cannot be written because of it.
@@ -315,6 +354,16 @@ pub(crate) struct Synced {
     /// `(kind, id, synced offset)`.
     files: Mutex<Vec<(SegmentKind, u64, u64)>>,
     changed: Condvar,
+    /// Unit tests only: threads asleep in `wait_covers`, so a test can wait until a waiter really sleeps.
+    #[cfg(test)]
+    pub parked: std::sync::atomic::AtomicUsize,
+    /// Unit tests only: calls to `publish`, counted under the lock.
+    #[cfg(test)]
+    pub publishes: std::sync::atomic::AtomicUsize,
+    /// Unit tests only: the `publishes` count the last waiter saw as it went to sleep, under the lock. Equal to
+    /// `publishes` once a waiter sleeps after the last publish, so only a later `wake` can wake it.
+    #[cfg(test)]
+    pub parked_after: std::sync::atomic::AtomicUsize,
 }
 
 impl Synced {
@@ -329,6 +378,8 @@ impl Synced {
                 None => known.push((kind, id, offset)),
             }
         }
+        #[cfg(test)]
+        self.publishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(known);
         self.changed.notify_all();
     }
@@ -356,7 +407,16 @@ impl Synced {
             {
                 return Err(Error::Closed);
             }
+            // Counted under the lock: once a test sees the count, `wake` cannot notify before this thread sleeps.
+            #[cfg(test)]
+            {
+                self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let seen = self.publishes.load(std::sync::atomic::Ordering::SeqCst);
+                self.parked_after.store(seen, std::sync::atomic::Ordering::SeqCst);
+            }
             known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            self.parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }
@@ -391,6 +451,8 @@ impl Shared {
             sync_done: AtomicBool::new(false),
             last_checkpoint_at: AtomicU64::new(0),
             close_served: AtomicBool::new(false),
+            trim_gate: Mutex::new(()),
+            trim_written: AtomicU64::new(0),
             closing_mark: AtomicBool::new(false),
             late_failure: Mutex::new(None),
             counters: Counters::default(),
@@ -400,17 +462,27 @@ impl Shared {
     /// First call wins: sets `Lifecycle::Failed` and `durable.failed`. Never cleared. Wakes internal waiters and the
     /// sync thread, which exits.
     pub fn fail(&self, cause: FailCause) {
-        self.fail_with(Arc::new(cause), false);
+        self.fail_with(Arc::new(cause), Who::Journal);
     }
 
     /// `fail` for a thread that writes no main segment (a preparer, the reaper). After the writer committed to the
     /// close mark, the failure is kept for the writer and the journal does not fail: every record is certified by
     /// then, and the next open removes the temporary files (spec 12).
     pub fn fail_helper(&self, cause: FailCause) {
-        self.fail_with(Arc::new(cause), true);
+        self.fail_with(Arc::new(cause), Who::Helper);
     }
 
-    fn fail_with(&self, cause: Arc<FailCause>, helper: bool) {
+    /// `fail` for a step of a trim (spec 10). After the writer committed to the close mark, or once the journal is
+    /// `Closed` (a trim finishing its unlinks while `close` waits at the trim gate), the journal does not fail:
+    /// every record is certified, and the next open finishes the trim (spec 12, gate 3 decision). Returns the cause,
+    /// which the trim returns as its own error either way.
+    pub fn fail_trim(&self, cause: FailCause) -> Arc<FailCause> {
+        let cause = Arc::new(cause);
+        self.fail_with(cause.clone(), Who::Trim);
+        cause
+    }
+
+    fn fail_with(&self, cause: Arc<FailCause>, who: Who) {
         {
             let mut lifecycle = lock(&self.lifecycle);
             if matches!(*lifecycle, Lifecycle::Failed(_)) {
@@ -418,9 +490,14 @@ impl Shared {
             }
             // Read under the lifecycle lock, as `commit_to_close_mark` sets it: either the writer saw this failure
             // and writes no mark, or this sees the flag.
-            if helper && self.closing_mark.load(std::sync::atomic::Ordering::SeqCst) {
-                lock(&self.late_failure).get_or_insert(cause);
-                return;
+            let committed = self.closing_mark.load(std::sync::atomic::Ordering::SeqCst);
+            match who {
+                Who::Helper if committed => {
+                    lock(&self.late_failure).get_or_insert(cause);
+                    return;
+                }
+                Who::Trim if committed || matches!(*lifecycle, Lifecycle::Closed) => return,
+                _ => {}
             }
             *lifecycle = Lifecycle::Failed(cause.clone());
         }
@@ -449,7 +526,7 @@ impl Shared {
     /// that preparer reported after `commit_to_close_mark`, else with `cause`.
     pub fn fail_after_commit(&self, cause: FailCause) {
         let late = lock(&self.late_failure).take();
-        self.fail_with(late.unwrap_or_else(|| Arc::new(cause)), false);
+        self.fail_with(late.unwrap_or_else(|| Arc::new(cause)), Who::Journal);
     }
 
     /// Wakes barrier and internal waiters so they re-read the lifecycle (after `Closed` or `Failed` is set).
@@ -492,6 +569,17 @@ impl Shared {
             _ => None,
         }
     }
+}
+
+/// Who reports a failure to `Shared::fail_with`.
+#[derive(Clone, Copy)]
+enum Who {
+    /// The writer, the sync thread, or anything else that fails the journal at once.
+    Journal,
+    /// A thread that writes no main segment (a preparer, the reaper).
+    Helper,
+    /// A step of a trim.
+    Trim,
 }
 
 /// Locks, ignoring poison: a panicking thread already fails the journal through its guard.

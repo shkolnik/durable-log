@@ -23,7 +23,7 @@ use crate::position::{Generation, Position};
 use crate::preparer::{Ids, Preparer, Spare, SpareError, make_short};
 use crate::read::ReadState;
 use crate::reap::{ReaperOpts, run_reaper};
-use crate::recovery::{Mode, Recovered, TailState, recover};
+use crate::recovery::{Mode, Recovered, TailState, recover, unlink_trim_leftovers};
 use crate::state::{
     Catalog, DirtyFile, FrameAt, Lifecycle, ReapBook, SegMeta, Shared, SyncOpts, Visible, WriterHandle,
 };
@@ -287,6 +287,9 @@ fn crash_open(
     fs: FsInfo,
     rec: Recovered,
 ) -> Result<Journal> {
+    // Step 8, after recovery's step 7 sync and never before it: that sync is what makes durable a `Trimmed` frame
+    // the walk accepted from the page cache alone (review round 1, B1). Trim leftovers first, then the reap side.
+    unlink_trim_leftovers(&env, &dir.join(MAIN_DIR), &rec.trim_leftovers)?;
     reap_leftovers(&env, dir, &rec, None)?;
     // Step 9 begins here, before anything is certified: the create of this journal may have been cut by a kill or a
     // failed directory sync, so the entries of the journal directory, `generations`, `main/` and `reap/` may not be
@@ -392,7 +395,7 @@ pub(crate) struct Boot {
     pub active: Spare,
     /// The writer's frontier in `active`: the end of the last frame the open wrote, synced.
     pub end_offset: u64,
-    /// The writer's certified state.
+    /// The writer's certified state. Its `trimmed_through` is the trim floor readers start from.
     pub certified: CheckpointState,
     /// A main preparer the open already started (it took a spare from it), or `None`: `start_threads` then starts
     /// one with `kept_spares` as ready, at the id after `active` and the kept spares.
@@ -519,7 +522,13 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
             // Between the activation and the `GenerationStart`: a crash here leaves a segment activated for a
             // generation that never started.
             crate::failpoint::hit(&env.failpoints, "open.after_activate").map_err(io_err(&path))?;
-            catalog.push(SegMeta { id: spare.id, generation: st.generation, first_seq: st.next_seq, size: spare.size });
+            catalog.push(SegMeta {
+                id: spare.id,
+                generation: st.generation,
+                first_seq: st.next_seq,
+                size: spare.size,
+                activated_at: now,
+            });
             (true, spare, HEADER_LEN)
         }
     };
@@ -616,7 +625,7 @@ pub(crate) fn start_threads(
         book.visible_pos = last;
         book.visible_at = FrameAt { segment_id: active.id, end_offset: end };
     }
-    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog });
+    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog, trimmed_through: certified.trimmed_through });
     shared.visible.send_replace(Visible { last, segment_id: active.id, end_offset: end });
     // Everything up to E was synced by recovery (or by the clean open), and the opening frame certifies it.
     shared.durable.send_modify(|d| d.durable = last);
@@ -640,7 +649,7 @@ pub(crate) fn start_threads(
     let admission = Arc::new(tokio::sync::Semaphore::new(options.queue_bytes));
     let (writer, inbox) = WriterHandle::new();
     // Three threads: the writer (which joins the preparers as it exits), the sync thread and the reaper.
-    let exits = ThreadExits::new(3, shared.clone(), lock_guard);
+    let exits = ThreadExits::new(3, shared.clone(), lock_guard, env.failpoints.clone());
     let setup = WriterSetup {
         inbox,
         main_preparer: preparer.clone(),

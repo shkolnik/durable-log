@@ -22,6 +22,7 @@ mod reap;
 mod recovery;
 mod state;
 mod sync;
+mod trim;
 mod visible;
 mod writer;
 
@@ -37,6 +38,7 @@ pub use journal::{Class, Info, Journal};
 pub use options::{Options, Prefill};
 pub use position::{Generation, Position};
 pub use read::{Batch, Limits, Record, Start};
+pub use trim::TrimReport;
 
 #[cfg(feature = "fault-injection")]
 #[doc(hidden)]
@@ -45,5 +47,5 @@ pub use {
     env::{TestEnv, ThreadGuard, ThreadTracker},
     failpoint::{FailAction, FailPoints},
     inspect::inspect_with,
-    storage::{Crash, LockGuard, OpenMode, SimOp, SimStorage, Storage, StorageFile},
+    storage::{Crash, LockGuard, OpenMode, SimOp, SimStorage, Storage, StorageFile, UnlinkLoss},
 };
