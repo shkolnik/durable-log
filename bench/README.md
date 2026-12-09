@@ -143,7 +143,8 @@ goes to `target/open-v1`.
 checks. `bench/run-fill.sh OUTDIR [REPS]` runs, per cell x segment size, one `open --state new --prefill explicit`
 for the fill rate, then a `max` run per prefill mode x rate. Both use the settle step and the loads of
 `run-phase0.sh`, stop loads by PID only, delete the load files, and write `meta.txt`, one JSON per run and
-`tables.md`. Settings are environment variables, each a space-separated list:
+`tables.md`. A run that fails is named on the console and in `meta.txt` (`failed runs:`), and the script then exits
+1; so does `run-phase0.sh`. Paths in `meta.txt` are relative to the repository root. Settings are environment variables, each a space-separated list:
 
 | Script | Setting | Values | Default |
 |---|---|---|---|

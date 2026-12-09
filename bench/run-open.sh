@@ -72,6 +72,13 @@ cleanup() { stop_loads; remove_v1; }
 trap 'cleanup; exit 130' INT TERM
 trap cleanup EXIT
 
+# A path as meta.txt shows it: relative to the repository root, or only its file name if it is outside.
+rel() { case $1 in "$ROOT"/*) echo "${1#"$ROOT"/}" ;; *) echo "(outside the repository) ${1##*/}" ;; esac; }
+
+# A run that failed: named on the console now, listed in meta.txt at the end, and the script exits 1.
+FAILED=()
+failed() { echo "FAILED: $1"; FAILED+=("$1"); }
+
 {
   echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "kernel: $(uname -r)"
@@ -79,7 +86,7 @@ trap cleanup EXIT
   echo "filesystem: $(findmnt -n -o FSTYPE -T "$DATA")"
   echo "rustc: $(rustc --version)"
   echo "commit: $(git -C "$ROOT" rev-parse --short HEAD)"
-  echo "binary: $BIN"
+  echo "binary: $(rel "$BIN")"
   echo "open-stats: $OPEN_STATS"
   echo "reps: $REPS"
   echo "cells: ${CELLS[*]}"
@@ -97,7 +104,7 @@ if has durable-log-v1 "${STORES[@]}"; then
   git -C "$ROOT" worktree add --detach "$V1_SRC" "$V1_COMMIT" || exit 1
   (cd "$ROOT/bench/open-v1" && export CARGO_TARGET_DIR="$ROOT/target/open-v1" &&
     cargo clippy --release --locked -- -D warnings && cargo build --release --locked) || exit 1
-  echo "v1: commit $V1_COMMIT, binary $V1_BIN" >> "$OUT/meta.txt"
+  echo "v1: commit $V1_COMMIT, binary $(rel "$V1_BIN")" >> "$OUT/meta.txt"
   # v1 has no tail states, no prefill modes and no tail check. It runs once per state, in the background / probe
   # combination, which is what v1 does.
   skipped=()
@@ -146,10 +153,10 @@ for cell in "${CELLS[@]}"; do
               settle "$cell"
               if [ "$store" = durable-log-v1 ]; then
                 "$V1_BIN" --state "$state" --segment-mib "$seg" --cell "$cell" --rep "$rep" --dir "$dir" \
-                  --out "$OUT/$name.json" || echo "FAILED: $name"
+                  --out "$OUT/$name.json" || failed "$name"
               else
                 "$BIN" open --state "$state" --segment-mib "$seg" --prefill "$prefill" --tail-check "$tail" \
-                  --cell "$cell" --rep "$rep" --dir "$dir" --out "$OUT/$name.json" || echo "FAILED: $name"
+                  --cell "$cell" --rep "$rep" --dir "$dir" --out "$OUT/$name.json" || failed "$name"
               fi
               rm -rf "$dir"
             done
@@ -162,3 +169,9 @@ for cell in "${CELLS[@]}"; do
 done
 "$BIN" report "$OUT" > "$OUT/tables.md"
 echo "done: $OUT/tables.md"
+if [ ${#FAILED[@]} -gt 0 ]; then
+  echo "failed runs: ${FAILED[*]}" >> "$OUT/meta.txt"
+  echo "FAILED: ${#FAILED[@]} runs: ${FAILED[*]}" >&2
+  exit 1
+fi
+echo "failed runs: none" >> "$OUT/meta.txt"
