@@ -20,6 +20,9 @@ pub(crate) struct Env {
     /// The size of a short segment (spec 5.2): `SHORT_SEGMENT`, or smaller in tests. Users take
     /// `min(short_segment, options.segment_size)`.
     pub short_segment: u64,
+    /// A clean open runs the full scan of spec step 5d in place of the probe. For measuring only (Q2): false
+    /// outside a `TestEnv` that sets it.
+    pub full_tail_scan: bool,
 }
 
 impl Env {
@@ -32,6 +35,7 @@ impl Env {
             salt: None,
             threads: Arc::new(ThreadTracker::default()),
             short_segment: SHORT_SEGMENT,
+            full_tail_scan: false,
         }
     }
 
@@ -64,6 +68,10 @@ pub struct TestEnv {
     /// `None` means `SHORT_SEGMENT` (1 MiB). Every user takes `min(short_segment, options.segment_size)`, so a
     /// journal with segments of 1 MiB or less keeps a first segment of its full size.
     pub short_segment: Option<u64>,
+    /// A clean open runs the full scan of spec step 5d (every 8-byte offset after E in E's segment and in every
+    /// later segment) in place of the 1 MiB probe; a non-zero byte after E in E's segment still makes it a crash
+    /// open, as the probe would. For measuring the two against each other (Q2) only. False by default.
+    pub full_tail_scan: bool,
 }
 
 #[cfg(feature = "fault-injection")]
@@ -83,6 +91,7 @@ impl TestEnv {
             salt: Some(seed | 1),
             threads: Arc::new(ThreadTracker::default()),
             short_segment: None,
+            full_tail_scan: false,
         };
         (env, storage, clock)
     }
@@ -102,6 +111,7 @@ impl TestEnv {
             salt: None,
             threads: Arc::new(ThreadTracker::default()),
             short_segment: None,
+            full_tail_scan: false,
         }
     }
 }
@@ -116,6 +126,7 @@ impl From<&TestEnv> for Env {
             salt: t.salt,
             threads: t.threads.clone(),
             short_segment: t.short_segment.unwrap_or(SHORT_SEGMENT),
+            full_tail_scan: t.full_tail_scan,
         }
     }
 }

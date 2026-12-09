@@ -17,7 +17,8 @@
 //! `info().main_spares_ready >= 1`); `prepare_ms` (`--prefill explicit` only: one `prepare()` right after open);
 //! `disk_bytes_after_open` (allocated blocks of the journal directory once the first spare is ready);
 //! `disk_bytes_after_rollover` (`new` only: after appends that leave the first segment and the next spare is
-//! ready). `data_syncs` and `dir_syncs` need the crate's storage counters and are null for now.
+//! ready). `data_syncs` and `dir_syncs` (`open-stats` build only, null otherwise) are the crate's storage counters
+//! (`testing::CountingStorage`) as `open` returns: syncs threads the open started count if they ran by then.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::MetadataExt;
@@ -155,33 +156,46 @@ pub fn main(mut it: impl Iterator<Item = String>) -> Result<(), String> {
     run(a)
 }
 
-/// Ok when this build can make a clean open run the full tail scan. It needs the `open-stats` build and the crate's
-/// `TestEnv::full_tail_scan`, which the crate does not have yet.
+/// Ok when this build can make a clean open run the full tail scan: the `open-stats` build, whose crate has
+/// `TestEnv::full_tail_scan`.
 fn scan_available() -> Result<(), String> {
     if !HAS_OPEN_STATS {
         return Err("--tail-check scan needs a build with --features open-stats".into());
     }
-    Err("--tail-check scan is not available yet: the crate has no TestEnv::full_tail_scan; the crate-side step of \
-         gate 4 unit A adds it"
-        .into())
+    Ok(())
 }
 
-/// Opens the journal as the timed open does: `Probe` is the plain `Journal::open`; `Scan` will open through a
-/// `TestEnv` with `full_tail_scan` set.
-fn open_journal(dir: &Path, options: durable_log::Options, tail: TailCheck) -> Result<durable_log::Journal, String> {
-    match tail {
-        TailCheck::Probe => durable_log::Journal::open(dir, options).map_err(|e| format!("journal open: {e}")),
-        TailCheck::Scan => {
-            scan_available()?;
-            Err("--tail-check scan: no scan open in this build".into())
-        }
+/// Reads the crate's storage counters: `(data_syncs, dir_syncs)` since the open began.
+type OpenCounts = Box<dyn Fn() -> (u64, u64)>;
+
+/// Opens the journal as the timed open does. The plain build uses `Journal::open` and counts nothing. The
+/// `open-stats` build opens every tail check through a `TestEnv` with real storage, the system clock and no failure
+/// point armed (what `Journal::open` uses), its storage wrapped in `testing::CountingStorage`, so probe and scan opens
+/// differ only in `full_tail_scan`.
+fn open_journal(
+    dir: &Path,
+    options: durable_log::Options,
+    tail: TailCheck,
+) -> Result<(durable_log::Journal, Option<OpenCounts>), String> {
+    #[cfg(feature = "open-stats")]
+    {
+        use std::sync::atomic::Ordering;
+        let base = durable_log::TestEnv::real(durable_log::FailPoints::new());
+        let (storage, counts) = durable_log::testing::CountingStorage::wrap(base.storage.clone());
+        let env = durable_log::TestEnv { storage, full_tail_scan: tail == TailCheck::Scan, ..base };
+        let j = durable_log::Journal::open_with(dir, options, &env).map_err(|e| format!("journal open: {e}"))?;
+        let read: OpenCounts =
+            Box::new(move || (counts.data_syncs.load(Ordering::Relaxed), counts.dir_syncs.load(Ordering::Relaxed)));
+        Ok((j, Some(read)))
     }
-}
-
-/// The crate's storage counters across the timed open: `(data_syncs, dir_syncs)`. None until the crate has
-/// `testing::CountingStorage`; the crate-side step of gate 4 unit A fills this in for the `open-stats` build.
-fn open_counts() -> Option<(u64, u64)> {
-    None
+    #[cfg(not(feature = "open-stats"))]
+    {
+        if tail == TailCheck::Scan {
+            scan_available()?;
+        }
+        let j = durable_log::Journal::open(dir, options).map_err(|e| format!("journal open: {e}"))?;
+        Ok((j, None))
+    }
 }
 
 fn run(a: OpenArgs) -> Result<(), String> {
@@ -214,10 +228,11 @@ fn run(a: OpenArgs) -> Result<(), String> {
     // The timed open.
     let io0 = proc_io()?;
     let t0 = Instant::now();
-    let journal = open_journal(&jdir, options, a.tail_check)?;
+    let (journal, counter) = open_journal(&jdir, options, a.tail_check)?;
     let open_time = t0.elapsed();
     let io1 = proc_io()?;
-    let counts = open_counts();
+    // Read as the open returns; threads the open started may add to them later.
+    let counts = counter.map(|read| read());
 
     // After the open: the first spare, the fill rate, disk use.
     let mut prepare_ms = None;

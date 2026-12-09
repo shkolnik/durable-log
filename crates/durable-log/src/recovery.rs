@@ -471,14 +471,20 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         )?;
     }
     // Step 5d: conditions a to d from what the walk read, then the probe. A clean state skips the full scan,
-    // except in inspect mode, which always runs it.
-    let tail = match end {
-        Some(_) => tail_state(&segs, &generations, &walk, e_at, last)?,
+    // except in inspect mode, which always runs it. `full_tail_scan` (a test environment's, for measuring Q2 only)
+    // runs the full scan in place of the probe: a non-zero byte after E in E's segment is then condition e's crash.
+    let probe = !env.full_tail_scan;
+    let mut tail = match end {
+        Some(_) => tail_state(&segs, &generations, &walk, e_at, last, probe)?,
         None => TailState::Crash(CrashReason::NoCloseMark),
     };
-    if tail != TailState::Clean || mode == Mode::Inspect {
-        let scan = scan_after(&segs, e_at, salt, last, &mut ctx)?;
+    let scan_for_e = tail == TailState::Clean && !probe;
+    if tail != TailState::Clean || mode == Mode::Inspect || scan_for_e {
+        let scan = scan_after(&segs, e_at, salt, last, mode == Mode::Inspect || scan_for_e, &mut ctx)?;
         max_generation = max_generation.max(scan.max_gen);
+        if scan_for_e && scan.torn_tail {
+            tail = TailState::Crash(CrashReason::ProbeNotZero);
+        }
         if mode == Mode::Inspect
             && let Some(e) = end
             && scan.torn_tail
@@ -1104,13 +1110,14 @@ impl Walk {
 
 /// Spec 8, "Clean or crash": the state is clean only if conditions a to e hold. Conditions a to d use only what the
 /// walk read; the probe (e) is read only when they hold. `e` is where the walk ended, `last` the last position of
-/// the valid prefix.
+/// the valid prefix. With `probe` false (`TestEnv::full_tail_scan`) condition e is left to the full scan.
 fn tail_state(
     segs: &BTreeMap<u64, Seg>,
     generations: &Generations,
     walk: &Walk,
     e: FrameAt,
     last: Option<Position>,
+    probe: bool,
 ) -> Result<TailState> {
     // a: the last frame accepted is the close mark, and E is its end.
     let Some((_, mark)) = walk.close_mark.filter(|(at, _)| *at == e) else {
@@ -1132,7 +1139,7 @@ fn tail_state(
     // e: the probe, from E to `min(E + 1 MiB, end of the segment)`.
     let seg = &segs[&e.segment_id];
     let to = e.end_offset.saturating_add(PROBE).min(seg.size);
-    if e.end_offset < to {
+    if probe && e.end_offset < to {
         let mut buf = vec![0u8; (to - e.end_offset) as usize];
         seg.file.read_exact_at(&mut buf, e.end_offset).map_err(io_err(&seg.path))?;
         if buf.iter().any(|&b| b != 0) {
@@ -1159,19 +1166,27 @@ fn rest_is_zero(seg: &Seg, off: u64) -> Result<bool> {
 /// What the step 5 scan found after E.
 struct Scan {
     max_gen: u64,
-    /// A non-zero byte after E in E's segment. Only the inspector's report uses it: repair zeroes that range on
-    /// every open whatever it reads (step 6).
+    /// A non-zero byte after E in E's segment, looked for only when the caller asks (`check_torn`). The inspector's
+    /// report uses it, and a clean open that runs this scan in place of the probe (`TestEnv::full_tail_scan`).
+    /// Otherwise repair zeroes that range on every crash open whatever it reads (step 6).
     torn_tail: bool,
 }
 
 /// Step 5: every 8-byte offset after E in E's segment and in every later segment, whatever its header: a valid
 /// `Checkpoint` (or `GenerationStart`) naming a position above E means certified records were lost.
-fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Position>, ctx: &mut Ctx) -> Result<Scan> {
+fn scan_after(
+    segs: &BTreeMap<u64, Seg>,
+    e: FrameAt,
+    salt: u64,
+    last: Option<Position>,
+    check_torn: bool,
+    ctx: &mut Ctx,
+) -> Result<Scan> {
     let mut scan = Scan { max_gen: 0, torn_tail: false };
     for seg in segs.values().filter(|s| s.id >= e.segment_id) {
         let from = if seg.id == e.segment_id { e.end_offset.max(HEADER_LEN) } else { HEADER_LEN };
         let mut w = Window::new(&*seg.file, seg.size);
-        if seg.id == e.segment_id && ctx.mode == Mode::Inspect {
+        if seg.id == e.segment_id && check_torn {
             let mut at = from;
             while at < seg.size && !scan.torn_tail {
                 let n = (seg.size - at).min(CHUNK as u64) as usize;

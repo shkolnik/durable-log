@@ -118,10 +118,15 @@ fill the preparer does inside `open` counts); `first_spare_ready_ms`, from the s
 `main_spares_ready >= 1`; `prepare_ms`, one `prepare()` right after open with `--prefill explicit` (the fill rate R is
 the segment size over it); `disk_bytes_after_open`, allocated blocks of the journal once the first spare is ready;
 `disk_bytes_after_rollover` (`new` only), after appends that leave the first segment and the next spare is ready;
-`data_syncs` and `dir_syncs` (null for now, see the last section); `opened_clean` and `child_bytes` as checks.
+`data_syncs` and `dir_syncs`, the crate's counts of file and directory syncs as `open` returns (`open-stats` build
+only, null otherwise; syncs of threads the open started count if they ran by then); `opened_clean` and
+`child_bytes` as checks.
 
 The feature `open-stats` (`cargo build --release -p write-speed --features open-stats`) turns on the crate's
-`fault-injection` feature for the storage counters and the full tail scan. Latency runs use the build without it.
+`fault-injection` feature for the storage counters and the full tail scan. That build opens through a `TestEnv` with
+real storage wrapped in `testing::CountingStorage`, for every tail check, so a probe open and a scan open differ only
+in `TestEnv::full_tail_scan`. With it, a clean open runs the full scan of spec step 5d (the rest of E's segment and
+every later segment) in place of the 1 MiB probe. Latency runs use the build without it.
 
 ### The v1 comparison: `bench/open-v1`
 
@@ -166,13 +171,9 @@ CELLS="quiet cpu-fsync" SEGMENT_MIB="32 4" RATES_MIB="5 10 20 40 80 max" \
   PREFILL="background explicit explicit-prepared" bench/run-fill.sh target/bench-results/fill 3
 ```
 
-### Left for the crate-side step
+### Idle writes from the test clock
 
-The bench side was written while gate 2 was still being built. These parts wait for the crate items of gate 4
-unit A, after gates 2 and 3 merge:
-
-- `testing::CountingStorage` and `StorageCounts` in the crate. Then `open_counts` in `bench/write-speed/src/open.rs`
-  fills `data_syncs` and `dir_syncs` in the `open-stats` build (they are null now).
-- `TestEnv::full_tail_scan` and its switch in `recovery.rs`. Then `scan_available` and the `Scan` arm of
-  `open_journal` in `open.rs` open through a `TestEnv` with it set (`--tail-check scan` returns an error now).
-- `tests/reap.rs`: the `idle_writes_per_hour` test.
+Spec 21 item 6 counts from the test clock, not from a timed run: `cargo test -p durable-log --features
+fault-injection --test reap idle_writes_per_hour -- --nocapture` prints the `Checkpoint` frames, writes and data
+syncs of one idle hour with one unreaped reap segment, at `clock_checkpoint_interval` 30 s and 5 min. `run --mode
+idle` is the real-time spot check.
