@@ -17,7 +17,7 @@ use crate::format::frame::{
     CLOSE_MARK, CheckpointState, MainFrame, Payload, RESERVED_TAIL, ReapRef, Reaped, encode_main, encode_reap_body,
     frame_len,
 };
-use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
+use crate::format::header::{Activation, HEADER_LEN, HEADER_VERSION, SegmentHeader, SegmentKind};
 use crate::format::names::segment_name;
 use crate::journal::Class;
 use crate::position::{Generation, Position};
@@ -302,7 +302,7 @@ impl Writer {
                     // issued, so a barrier on it must see it unknown, not wait for the next record to take the seq.
                     self.shared.offered.store(before, Ordering::SeqCst);
                     if let Some(req) = self.batch.pop_front() {
-                        self.finish(req, Err(Error::ObserverPanicked));
+                        self.finish(req, Err(Error::ObserverPanicked { position }));
                     }
                     continue;
                 }
@@ -402,7 +402,14 @@ impl Writer {
             activated_at: self.shared.journal_clock.now_wall(),
             expires_at,
         };
-        SegmentHeader { kind: SegmentKind::Reap, id, salt: self.salt, activation: Some(activation) }.encode()
+        SegmentHeader {
+            version: HEADER_VERSION,
+            kind: SegmentKind::Reap,
+            id,
+            salt: self.salt,
+            activation: Some(activation),
+        }
+        .encode()
     }
 
     /// Retires the active reap segment and activates the next spare, waiting for one if none is ready.
@@ -747,6 +754,7 @@ impl Writer {
         let path = self.main_dir.join(segment_name(spare.id));
         let now = self.shared.journal_clock.now_wall();
         let header = SegmentHeader {
+            version: HEADER_VERSION,
             kind: SegmentKind::Main,
             id: spare.id,
             salt: self.salt,
@@ -884,7 +892,18 @@ mod tests {
             active: true,
         });
         let on_failure: Arc<dyn Fn(FailCause) + Send + Sync> = Arc::new(|c| panic!("preparer failed: {c}"));
-        let preparer = Arc::new(Preparer::start(&env, main, SegmentKind::Main, 7, Ids::Local(2), SIZE, 1, on_failure));
+        let preparer = Arc::new(Preparer::start(
+            &env,
+            main,
+            SegmentKind::Main,
+            7,
+            Ids::Local(2),
+            SIZE,
+            1,
+            on_failure,
+            crate::options::Prefill::Background,
+            Vec::new(),
+        ));
         let (handle, inbox) = WriterHandle::new();
         let setup = WriterSetup {
             inbox,

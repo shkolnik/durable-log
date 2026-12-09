@@ -185,7 +185,7 @@ fn positions_are_dense_and_ordered() {
                         // Refused before acceptance and at the writer: neither may take or reuse a seq.
                         assert!(matches!(j.append(vec![0; 1025], Class::Durable).await, Err(Error::TooLarge { .. })));
                         let refused = j.append_observed(vec![1], Class::Durable, |_| panic!("observer refuses"));
-                        assert!(matches!(refused.await, Err(Error::ObserverPanicked)));
+                        assert!(matches!(refused.await, Err(Error::ObserverPanicked { .. })));
                     }
                     got.push(j.append(record(t, i), Class::Durable).await.unwrap());
                 }
@@ -260,7 +260,7 @@ fn observer_panic_refuses_without_consuming_seq() {
     let fx = open(5, Options::default());
     assert_eq!(fx.append(record(5, 0)).unwrap(), g1(1));
     let refused = fx.block(fx.journal.append_observed(b"refused".to_vec(), Class::Durable, |_| panic!("no")));
-    assert!(matches!(refused, Err(Error::ObserverPanicked)), "{refused:?}");
+    assert!(matches!(refused, Err(Error::ObserverPanicked { .. })), "{refused:?}");
     assert_eq!(fx.append(record(5, 1)).unwrap(), g1(2));
     let recs: Vec<(u64, Vec<u8>)> = records(&fx.cache_frames()).iter().map(|f| (f.seq, f.payload.clone())).collect();
     assert_eq!(recs, vec![(1, record(5, 0)), (2, record(5, 1))]);
@@ -929,7 +929,7 @@ fn observer_panic_withdraws_the_offered_position() {
         panic!("observer");
     };
     let refused = fx.block(fx.journal.append_observed(record(30, 1), Class::Durable, observer));
-    assert!(matches!(refused, Err(Error::ObserverPanicked)), "{refused:?}");
+    assert!(matches!(refused, Err(Error::ObserverPanicked { .. })), "{refused:?}");
     let p = pos_rx.recv_timeout(HANG).expect("the observer never ran");
     assert_eq!(p, g1(2));
     let mut barrier = Box::pin(fx.journal.wait_durable(p));

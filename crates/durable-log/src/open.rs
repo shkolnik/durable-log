@@ -10,14 +10,14 @@ use crate::clock::JournalClock;
 use crate::env::Env;
 use crate::error::{CorruptDetail, Error, FailCause, Result};
 use crate::format::frame::{
-    CheckpointState, GenerationStart, MainFrame, Payload, RESERVED_TAIL, encode_main, frame_len,
+    CheckpointState, GENERATION_START_LEN, GenerationStart, MainFrame, Payload, RESERVED_TAIL, encode_main, frame_len,
 };
 use crate::format::generations::{GenEntry, Generations};
-use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
+use crate::format::header::{Activation, HEADER_LEN, HEADER_VERSION, HeaderParse, SegmentHeader, SegmentKind};
 use crate::format::names::{GENERATIONS, LOCK, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
 use crate::fsclass::FsClass;
 use crate::journal::{Inner, Journal, ThreadExits};
-use crate::options::Options;
+use crate::options::{Options, Prefill};
 use crate::position::{Generation, Position};
 use crate::preparer::{Ids, Preparer, Spare, SpareError};
 use crate::read::ReadState;
@@ -256,7 +256,7 @@ fn open_existing(
 /// stop, so there is no bump: repeated clean restarts never move journal time ahead.
 fn start_reading(env: &Env, options: &Options, rec: &crate::recovery::Recovered) -> i64 {
     let reading = rec.certified.clock_reading.max(rec.reap_clock);
-    if rec.clean_close || rec.reap_activated.is_empty() || env.clock.wall_nanos() >= reading {
+    if rec.was_clean() || rec.reap_activated.is_empty() || env.clock.wall_nanos() >= reading {
         return reading;
     }
     let interval = options.effective_clock_checkpoint_interval();
@@ -328,8 +328,9 @@ fn start_generation(
         reaped_through: st.base.reaped_through,
         next_reap_id,
         clock_reading: now,
+        trimmed_through: st.base.trimmed_through,
     };
-    let gs_len = frame_len(88) as u64;
+    let gs_len = frame_len(GENERATION_START_LEN) as u64;
     let start_preparer = |next_id: u64| {
         // On an error from here on, dropping the preparer stops and joins its thread.
         Arc::new(Preparer::start(
@@ -341,6 +342,8 @@ fn start_generation(
             options.segment_size,
             options.spare_segments,
             on_failure.clone(),
+            Prefill::Background,
+            Vec::new(),
         ))
     };
     let mut catalog = st.catalog;
@@ -360,6 +363,7 @@ fn start_generation(
             };
             let path = main_dir.join(segment_name(spare.id));
             let header = SegmentHeader {
+                version: HEADER_VERSION,
                 kind: SegmentKind::Main,
                 id: spare.id,
                 salt,
@@ -389,6 +393,7 @@ fn start_generation(
         prev_generation: certified.certified_generation,
         prev_last_seq: certified.certified_seq,
         state: certified,
+        flags: 0,
     };
     let mut buf = Vec::new();
     let frame = MainFrame { generation: st.generation, seq: 0, payload: Payload::GenerationStart(start) };
@@ -431,6 +436,8 @@ fn start_generation(
             options.reap_segment_size,
             1,
             on_failure.clone(),
+            Prefill::Background,
+            Vec::new(),
         ))
     });
 
@@ -507,6 +514,7 @@ fn start_generation(
             dir: dir.to_path_buf(),
             fs_type,
             fs_class,
+            opened_clean: false,
             exits,
             read,
         }),

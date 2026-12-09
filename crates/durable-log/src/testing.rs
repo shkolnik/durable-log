@@ -152,6 +152,12 @@ pub fn all_synced(journal: &crate::Journal) -> bool {
     book.files.iter().all(|f| f.written == f.synced)
 }
 
+/// Main spare fills registered and not yet finished (R8): with `Prefill::Explicit`, 1 after an append found no
+/// spare ready, until that fill is done.
+pub fn pending_main_fills(journal: &crate::Journal) -> usize {
+    journal.inner.main_preparer.pending_fills()
+}
+
 /// The reap segment ids whose read handles the journal's handle cache holds, in cache order.
 pub fn cached_reap_handles(journal: &crate::Journal) -> Vec<u64> {
     journal.inner.read.cached(crate::format::header::SegmentKind::Reap)
@@ -216,7 +222,7 @@ mod tests {
     };
     use crate::format::generations::Generations;
     use crate::format::generations::mem::MemStorage;
-    use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
+    use crate::format::header::{Activation, HEADER_LEN, HEADER_VERSION, SegmentHeader, SegmentKind};
     use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, segment_name, temp_name};
     use crate::storage::OpenMode;
 
@@ -225,6 +231,7 @@ mod tests {
     /// Writes a segment: header, the given frame bytes, then `zeros` zero bytes.
     fn write_segment(storage: &MemStorage, path: &Path, kind: SegmentKind, id: u64, frames: &[u8], zeros: usize) {
         let header = SegmentHeader {
+            version: HEADER_VERSION,
             kind,
             id,
             salt: SALT,

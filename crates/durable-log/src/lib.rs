@@ -33,7 +33,7 @@ pub use follow::Follower;
 pub use fsclass::FsClass;
 pub use inspect::{InspectReport, SegmentReport, inspect};
 pub use journal::{Class, Info, Journal};
-pub use options::Options;
+pub use options::{Options, Prefill};
 pub use position::{Generation, Position};
 pub use read::{Batch, Limits, Record, Start};
 

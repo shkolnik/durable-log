@@ -12,8 +12,8 @@ use crate::env::Env;
 use crate::error::{CorruptDetail, Error, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    CLOSE_MARK, CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload,
-    frame_len, parse_head,
+    CLOSE_MARK, CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, PayloadParse, ReapRef, check_frame,
+    decode_payload, frame_len, parse_head,
 };
 use crate::format::generations::Generations;
 use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
@@ -54,8 +54,17 @@ pub(crate) struct Recovered {
     /// The highest `activated_at` among `reap_activated`, or 0: a journal clock reading too (spec 9).
     pub reap_clock: i64,
     /// The valid prefix ends with the close-marked `Checkpoint` of a clean close, so its clock reading is the time
-    /// the previous run stopped (spec 9).
-    pub clean_close: bool,
+    /// the previous run stopped (spec 9). Read only through `was_clean`; gate 2 unit D replaces it with `tail`.
+    clean_close: bool,
+    /// Whether the previous run stopped cleanly, and if not, why (spec 8, "Clean or crash").
+    #[expect(dead_code, reason = "gate 2 unit 0b dispatches on it")]
+    pub tail: TailState,
+    /// `(id, size)` of the valid spares after E's segment, for a clean open to keep.
+    #[expect(dead_code, reason = "gate 2 unit D uses it")]
+    pub later_spares: Vec<(u64, u64)>,
+    /// The highest `Trimmed.through` or `trimmed_through` in the valid prefix. Always 0 until gate 3.
+    #[expect(dead_code, reason = "gate 3 uses it")]
+    pub trimmed_through: u64,
     /// Inspect mode only.
     pub problems: Vec<String>,
     /// The seq the next record gets.
@@ -64,6 +73,40 @@ pub(crate) struct Recovered {
     pub max_generation: u64,
     /// Inspect mode only: one entry per segment file.
     pub segments: Vec<SegInfo>,
+}
+
+impl Recovered {
+    /// Whether the previous run stopped cleanly. Until gate 2 unit D: the walk ended on a close mark.
+    pub fn was_clean(&self) -> bool {
+        self.clean_close
+    }
+}
+
+/// Why an open is a crash open: conditions a to e of spec 8, "Clean or crash".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CrashReason {
+    /// a: the last frame the walk accepted is not the close mark.
+    NoCloseMark,
+    /// b: the close mark does not certify the last position of the walk.
+    #[expect(dead_code, reason = "gate 2 unit D uses it")]
+    MarkDoesNotCertifyLast,
+    /// c: E's segment is not the last activated one, or a later main segment is not a valid spare.
+    #[expect(dead_code, reason = "gate 2 unit D uses it")]
+    LaterSegmentNotSpare,
+    /// d: the `generations` table has a torn last entry, or its last generation is not the walk's.
+    #[expect(dead_code, reason = "gate 2 unit D uses it")]
+    TableTornOrBehind,
+    /// e: the clean probe found a non-zero byte after E.
+    #[expect(dead_code, reason = "gate 2 unit D uses it")]
+    ProbeNotZero,
+}
+
+/// How the previous run stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TailState {
+    #[expect(dead_code, reason = "gate 2 unit D sets it")]
+    Clean,
+    Crash(CrashReason),
 }
 
 /// One segment as the inspector reports it.
@@ -447,6 +490,9 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         reap_activated,
         reap_clock,
         clean_close: end.is_some() && walk.closed,
+        tail: TailState::Crash(CrashReason::NoCloseMark),
+        later_spares: Vec::new(),
+        trimmed_through: 0,
         problems: ctx.problems,
         next_seq,
         max_generation,
@@ -683,10 +729,10 @@ fn opening_state(s: &Seg, salt: u64, ctx: &mut Ctx) -> Result<Option<CheckpointS
         return Ok(None);
     }
     match decode_payload(kind, payload) {
-        Some(Payload::Checkpoint(state)) => Ok(Some(state)),
-        Some(Payload::GenerationStart(g)) => Ok(Some(g.state)),
-        Some(_) => Ok(None),
-        None => {
+        PayloadParse::Ok(Payload::Checkpoint(state)) => Ok(Some(state)),
+        PayloadParse::Ok(Payload::GenerationStart(g)) => Ok(Some(g.state)),
+        PayloadParse::Ok(_) => Ok(None),
+        PayloadParse::Unsupported(_) => {
             ctx.unsupported(&s.path, format!("frame kind {kind} with {len} payload bytes at offset {off}"))?;
             Ok(None)
         }
@@ -815,7 +861,7 @@ impl Walk {
                 ctx.unsupported(&seg.path, format!("frame codec {codec} at offset {off}"))?;
                 return Ok(SegEnd::Stop(off));
             }
-            let Some(payload) = decode_payload(kind, payload) else {
+            let PayloadParse::Ok(payload) = decode_payload(kind, payload) else {
                 ctx.unsupported(&seg.path, format!("frame kind {kind} with {len} payload bytes at offset {off}"))?;
                 return Ok(SegEnd::Stop(off));
             };
@@ -869,6 +915,8 @@ impl Walk {
                     *need_gs = None;
                     self.gs_seen.push((g.generation, g.first_seq));
                 }
+                // Never decoded yet (gate 2 unit A); skipped like an internal frame.
+                Payload::Withdrawn | Payload::Trimmed(_) => {}
             }
             off = end;
         }
@@ -933,8 +981,8 @@ fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Pos
             // continued the prefix would have stopped the walk at E, and the walk reports it there. One found after
             // E lies in the lost tail, which step 6 zeroes; refusing to open over it would refuse a legal crash state.
             let state = match decode_payload(kind, payload) {
-                Some(Payload::Checkpoint(s)) => s,
-                Some(Payload::GenerationStart(g)) if kind == FrameKind::GenerationStart as u8 => g.state,
+                PayloadParse::Ok(Payload::Checkpoint(s)) => s,
+                PayloadParse::Ok(Payload::GenerationStart(g)) if kind == FrameKind::GenerationStart as u8 => g.state,
                 _ => continue,
             };
             if cert_pos(&state) > last {

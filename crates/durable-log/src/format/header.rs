@@ -5,6 +5,8 @@
 //! first_seq u64 @40 | activated_at i64 @48 | expires_at i64 @56. Little-endian.
 
 pub(crate) const HEADER_LEN: u64 = 64;
+/// The format version this build writes into a new segment header. Decode accepts only this version.
+pub(crate) const HEADER_VERSION: u16 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SegmentKind {
@@ -23,6 +25,8 @@ pub(crate) struct Activation {
 /// `activation` is `None` exactly when the four activation fields are all zero (a spare).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SegmentHeader {
+    /// The format version of the build that prepared the file (spec 5.2).
+    pub version: u16,
     pub kind: SegmentKind,
     pub id: u64,
     pub salt: u64,
@@ -41,7 +45,7 @@ impl SegmentHeader {
     pub(crate) fn encode(&self) -> [u8; 64] {
         let mut b = [0u8; 64];
         b[0..8].copy_from_slice(MAGIC);
-        b[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        b[8..10].copy_from_slice(&self.version.to_le_bytes());
         b[10] = self.kind as u8;
         b[16..24].copy_from_slice(&self.id.to_le_bytes());
         b[24..32].copy_from_slice(&self.salt.to_le_bytes());
@@ -66,7 +70,7 @@ impl SegmentHeader {
             return HeaderParse::Damaged;
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != VERSION {
+        if version != HEADER_VERSION {
             return HeaderParse::UnsupportedVersion(version);
         }
         let kind = match bytes[10] {
@@ -79,12 +83,11 @@ impl SegmentHeader {
         let activation =
             Activation { generation: u(32), first_seq: u(40), activated_at: u(48) as i64, expires_at: u(56) as i64 };
         let activation = if bytes[32..64].iter().all(|&b| b == 0) { None } else { Some(activation) };
-        HeaderParse::Valid(SegmentHeader { kind, id: u(16), salt: u(24), activation })
+        HeaderParse::Valid(SegmentHeader { version, kind, id: u(16), salt: u(24), activation })
     }
 }
 
 const MAGIC: &[u8; 8] = b"DLOGSEG\0";
-const VERSION: u16 = 1;
 
 /// Salted with the salt stored in the header itself, over everything but the CRC field.
 fn header_crc(b: &[u8; 64]) -> u32 {
@@ -98,6 +101,7 @@ mod tests {
 
     fn active() -> SegmentHeader {
         SegmentHeader {
+            version: HEADER_VERSION,
             kind: SegmentKind::Reap,
             id: 7,
             salt: 0x1234_5678_9abc_def0,
@@ -106,7 +110,7 @@ mod tests {
     }
 
     fn spare() -> SegmentHeader {
-        SegmentHeader { kind: SegmentKind::Main, id: 1, salt: 99, activation: None }
+        SegmentHeader { version: HEADER_VERSION, kind: SegmentKind::Main, id: 1, salt: 99, activation: None }
     }
 
     #[test]

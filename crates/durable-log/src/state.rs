@@ -93,6 +93,9 @@ pub(crate) enum InternalReply {
     NoRoom,
     /// A `Reaped` request that, once clamped, covers nothing new: no frame was written.
     Unchanged,
+    /// The writer has served the close request: nothing more is written (spec 12).
+    #[expect(dead_code, reason = "gate 2 unit B sends it")]
+    Closed,
 }
 
 /// Reap segment ids and what the writer, the preparer and the reaper know about them (spec 9). Held for
@@ -271,6 +274,9 @@ pub(crate) struct Shared {
     pub sync_done: AtomicBool,
     /// Monotonic nanos of the last `Checkpoint` the writer wrote; 0 = none yet (R13).
     pub last_checkpoint_at: AtomicU64,
+    /// Set when the writer has served the close request, whether or not it wrote the close mark (spec 12).
+    #[expect(dead_code, reason = "gate 2 unit B uses it")]
+    pub close_served: AtomicBool,
     pub counters: Counters,
 }
 
@@ -280,6 +286,8 @@ pub(crate) struct Counters {
     pub syncs: AtomicU64,
     pub appends: AtomicU64,
     pub spare_waits: AtomicU64,
+    /// Total time the writer waited for a spare (R8).
+    pub spare_wait_nanos: AtomicU64,
     pub skipped_checkpoints: AtomicU64,
     /// Sync pass time (R16), from the capture to the end of the pass's last `sync_data`.
     pub sync_nanos_total: AtomicU64,
@@ -371,6 +379,7 @@ impl Shared {
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),
             last_checkpoint_at: AtomicU64::new(0),
+            close_served: AtomicBool::new(false),
             counters: Counters::default(),
         })
     }

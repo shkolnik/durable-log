@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::error::{CorruptDetail, Error, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    FRAME_HEAD, FrameKind, HeadParse, Payload, ReapRef, check_frame, decode_payload, parse_head,
+    FRAME_HEAD, FrameKind, HeadParse, Payload, PayloadParse, ReapRef, check_frame, decode_payload, parse_head,
 };
 use crate::format::generations::PosClass;
 use crate::format::header::{HEADER_LEN, SegmentKind};
@@ -373,7 +373,7 @@ impl Walk<'_> {
             if codec != 0 {
                 break Err(unsupported(&path, format!("frame codec {codec} at offset {offset}")));
             }
-            let Some(decoded) = decode_payload(kind, payload) else {
+            let PayloadParse::Ok(decoded) = decode_payload(kind, payload) else {
                 if kind > FrameKind::GenerationStart as u8 || kind == 0 {
                     break Err(unsupported(&path, format!("frame kind {kind} at offset {offset}")));
                 }
@@ -460,7 +460,8 @@ impl Walk<'_> {
                     }
                     expected += 1;
                 }
-                Payload::Checkpoint(_) | Payload::Reaped(_) => {}
+                // `Withdrawn` and `Trimmed` are never decoded yet (gate 2 unit A); skipped like internal frames.
+                Payload::Checkpoint(_) | Payload::Reaped(_) | Payload::Withdrawn | Payload::Trimmed(_) => {}
                 Payload::GenerationStart(start) => {
                     if generation.is_some_and(|g| frame_gen < g) || start.first_seq != expected {
                         break Err(corrupt(&path, offset, None, "a GenerationStart out of order".into()));

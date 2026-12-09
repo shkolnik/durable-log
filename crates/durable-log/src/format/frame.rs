@@ -8,16 +8,40 @@
 pub(crate) const FRAME_HEAD: usize = 28;
 /// Room for one `Checkpoint` (88 bytes) and one `Reaped` (48 bytes) frame.
 pub(crate) const RESERVED_TAIL: u64 = 136;
+/// The reserve v1 kept: one v1 `Checkpoint` (88 bytes) and one `Reaped` (48 bytes) frame.
+#[expect(dead_code, reason = "gate 2 unit A uses it")]
+pub(crate) const V1_RESERVED_TAIL: u64 = 136;
 /// The seq field of the `Checkpoint` that `close` writes as its last frame (spec 5.2, 9). Every other seq-less
 /// frame carries 0. Readers that do not know the mark see an ordinary `Checkpoint`.
 pub(crate) const CLOSE_MARK: u64 = 1;
+/// The seq field of the `Checkpoint` that a clean open writes first (spec 5.2, 8).
+#[expect(dead_code, reason = "gate 2 unit A uses it")]
+pub(crate) const OPEN_MARK: u64 = 2;
+/// A clean open writes the open mark and zeros up to `E + OPEN_PAD` (spec 8, C7).
+pub(crate) const OPEN_PAD: u64 = 4096;
+/// Payload size of a `Checkpoint`.
+pub(crate) const CHECKPOINT_LEN: usize = 56;
+/// Payload size of a `Checkpoint` that v1 wrote.
+#[expect(dead_code, reason = "gate 2 unit A uses it")]
+pub(crate) const V1_CHECKPOINT_LEN: usize = 56;
+/// Payload size of a `GenerationStart`.
+pub(crate) const GENERATION_START_LEN: usize = 88;
+/// Payload size of a `GenerationStart` that v1 wrote.
+#[expect(dead_code, reason = "gate 2 unit A uses it")]
+pub(crate) const V1_GENERATION_START_LEN: usize = 88;
+/// `GenerationStart` flag bit 0: the frame seals the segment its state names (spec 5.2).
+#[expect(dead_code, reason = "gate 2 unit A uses it")]
+pub(crate) const GEN_FLAG_SEALS: u64 = 1;
 pub(crate) const MAIN_MAGIC: u16 = 0xD1A6;
 pub(crate) const REAP_MAGIC: u16 = 0xD1A7;
 
 /// `align8(FRAME_HEAD + payload_len)`
-pub(crate) fn frame_len(payload_len: usize) -> usize {
+pub(crate) const fn frame_len(payload_len: usize) -> usize {
     (FRAME_HEAD + payload_len).next_multiple_of(8)
 }
+
+// Spec C7: the open pad holds at least a `GenerationStart`.
+const _: () = assert!(OPEN_PAD as usize >= frame_len(GENERATION_START_LEN));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FrameKind {
@@ -26,6 +50,10 @@ pub(crate) enum FrameKind {
     Checkpoint = 3,
     Reaped = 4,
     GenerationStart = 5,
+    /// Revision 2: a position given to an observer that panicked (spec 6.2).
+    Withdrawn = 6,
+    /// Revision 2: main segments up to an id are intentionally deleted (spec 10).
+    Trimmed = 7,
 }
 
 /// 28 bytes.
@@ -37,7 +65,7 @@ pub(crate) struct ReapRef {
     pub expiry: i64,
 }
 
-/// 56 bytes.
+/// `CHECKPOINT_LEN` bytes. Revision 2 adds `trimmed_through` (64 bytes); v1 wrote the first 56.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct CheckpointState {
     pub certified_generation: u64,
@@ -47,9 +75,11 @@ pub(crate) struct CheckpointState {
     pub reaped_through: u64,
     pub next_reap_id: u64,
     pub clock_reading: i64,
+    /// Main segments with an id at or below this are trimmed (spec 10). Not yet encoded; decodes as 0.
+    pub trimmed_through: u64,
 }
 
-/// 88 bytes.
+/// `GENERATION_START_LEN` bytes. Revision 2 adds `flags` (104 bytes); v1 wrote 88.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct GenerationStart {
     pub generation: u64,
@@ -57,11 +87,20 @@ pub(crate) struct GenerationStart {
     pub prev_generation: u64,
     pub prev_last_seq: u64,
     pub state: CheckpointState,
+    /// `GEN_FLAG_SEALS` and reserved bits. Not yet encoded; decodes as 0.
+    pub flags: u64,
 }
 
 /// 16 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Reaped {
+    pub through: u64,
+    pub clock_reading: i64,
+}
+
+/// 16 bytes. Main segments with an id at or below `through` are intentionally deleted (spec 10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Trimmed {
     pub through: u64,
     pub clock_reading: i64,
 }
@@ -73,6 +112,20 @@ pub(crate) enum Payload<'a> {
     Checkpoint(CheckpointState),
     Reaped(Reaped),
     GenerationStart(GenerationStart),
+    /// Empty: the position in the frame's head was burned by an observer panic (spec 6.2).
+    #[expect(dead_code, reason = "gate 2 unit A decodes it")]
+    Withdrawn,
+    #[expect(dead_code, reason = "gate 2 unit A decodes it")]
+    Trimmed(Trimmed),
+}
+
+/// What `decode_payload` makes of a frame with a valid CRC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PayloadParse<'a> {
+    Ok(Payload<'a>),
+    /// An unknown kind, a wrong payload size for a known kind, or an unknown flag: `UnsupportedFormat`, never a
+    /// torn tail. The text says which.
+    Unsupported(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -121,6 +174,11 @@ pub(crate) fn encode_main(salt: u64, frame: &MainFrame<'_>, out: &mut Vec<u8>) {
             put_state(&mut fixed, &g.state);
             (FrameKind::GenerationStart, &fixed)
         }
+        Payload::Withdrawn => (FrameKind::Withdrawn, &[]),
+        Payload::Trimmed(t) => {
+            put_u64s(&mut fixed, &[t.through, t.clock_reading as u64]);
+            (FrameKind::Trimmed, &fixed)
+        }
     };
     let head = head_bytes(MAIN_MAGIC, [kind as u8, 0], payload.len(), frame.generation, frame.seq);
     write_frame(salt, head, payload, out);
@@ -156,8 +214,8 @@ pub(crate) fn check_frame(salt: u64, head: &[u8; FRAME_HEAD], payload: &[u8]) ->
     payload.len() as u64 == u64::from(len) && stored == crate::format::crc::salted(salt, &[&head[0..24], payload])
 }
 
-/// `None` for an unknown kind or a payload of the wrong size.
-pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> Option<Payload<'_>> {
+/// `Unsupported` for an unknown kind or a payload of the wrong size.
+pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> PayloadParse<'_> {
     let u = |i: usize| le_u64(payload, 8 * i);
     let state = |at: usize| CheckpointState {
         certified_generation: u(at),
@@ -167,6 +225,7 @@ pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> Option<Payload<'_>> {
         reaped_through: u(at + 4),
         next_reap_id: u(at + 5),
         clock_reading: u(at + 6) as i64,
+        trimmed_through: 0,
     };
     let p = match (kind, payload.len()) {
         (k, _) if k == FrameKind::Record as u8 => Payload::Record(payload),
@@ -176,20 +235,26 @@ pub(crate) fn decode_payload(kind: u8, payload: &[u8]) -> Option<Payload<'_>> {
             len: u32::from_le_bytes(payload[16..20].try_into().unwrap()),
             expiry: le_u64(payload, 20) as i64,
         }),
-        (k, 56) if k == FrameKind::Checkpoint as u8 => Payload::Checkpoint(state(0)),
+        (k, CHECKPOINT_LEN) if k == FrameKind::Checkpoint as u8 => Payload::Checkpoint(state(0)),
         (k, 16) if k == FrameKind::Reaped as u8 => {
             Payload::Reaped(Reaped { through: u(0), clock_reading: u(1) as i64 })
         }
-        (k, 88) if k == FrameKind::GenerationStart as u8 => Payload::GenerationStart(GenerationStart {
-            generation: u(0),
-            first_seq: u(1),
-            prev_generation: u(2),
-            prev_last_seq: u(3),
-            state: state(4),
-        }),
-        _ => return None,
+        (k, GENERATION_START_LEN) if k == FrameKind::GenerationStart as u8 => {
+            Payload::GenerationStart(GenerationStart {
+                generation: u(0),
+                first_seq: u(1),
+                prev_generation: u(2),
+                prev_last_seq: u(3),
+                state: state(4),
+                flags: 0,
+            })
+        }
+        (k, _) if (FrameKind::Record as u8..=FrameKind::GenerationStart as u8).contains(&k) => {
+            return PayloadParse::Unsupported("wrong payload size for its frame kind");
+        }
+        _ => return PayloadParse::Unsupported("unknown frame kind"),
     };
-    Some(p)
+    PayloadParse::Ok(p)
 }
 
 fn le_u64(b: &[u8], at: usize) -> u64 {
@@ -258,6 +323,7 @@ mod tests {
             reaped_through: 3,
             next_reap_id: 9,
             clock_reading: -77,
+            trimmed_through: 0,
         }
     }
 
@@ -272,6 +338,8 @@ mod tests {
             Payload::Checkpoint(_) => 56,
             Payload::Reaped(_) => 16,
             Payload::GenerationStart(_) => 88,
+            Payload::Withdrawn => 0,
+            Payload::Trimmed(_) => 16,
         };
         assert_eq!(buf.len(), frame_len(payload_len));
         assert!(buf[FRAME_HEAD + payload_len..].iter().all(|&b| b == 0), "padding is zero");
@@ -282,7 +350,7 @@ mod tests {
         assert_eq!((len as usize, generation, seq), (payload_len, frame.generation, frame.seq));
         let payload = &buf[FRAME_HEAD..FRAME_HEAD + payload_len];
         assert!(check_frame(SALT, &head, payload));
-        assert_eq!(decode_payload(kind, payload), Some(frame.payload));
+        assert_eq!(decode_payload(kind, payload), PayloadParse::Ok(frame.payload));
         assert_eq!(parse_head(&head, true), HeadParse::Invalid, "main frame is not a reap frame");
     }
 
@@ -302,6 +370,7 @@ mod tests {
                 prev_generation: 4,
                 prev_last_seq: 1000,
                 state: state(),
+                flags: 0,
             }),
         ] {
             let seq = if matches!(payload, Payload::Record(_) | Payload::ReapRef(_)) { 1000 } else { 0 };
@@ -378,14 +447,14 @@ mod tests {
 
     #[test]
     fn unknown_kind_decodes_none() {
-        assert_eq!(decode_payload(0, b""), None);
-        assert_eq!(decode_payload(6, b""), None);
-        assert_eq!(decode_payload(255, &[0; 56]), None);
+        assert!(matches!(decode_payload(0, b""), PayloadParse::Unsupported(_)));
+        assert!(matches!(decode_payload(6, b""), PayloadParse::Unsupported(_)));
+        assert!(matches!(decode_payload(255, &[0; 56]), PayloadParse::Unsupported(_)));
         // Known kinds with the wrong payload size.
-        assert_eq!(decode_payload(FrameKind::ReapRef as u8, &[0; 27]), None);
-        assert_eq!(decode_payload(FrameKind::Checkpoint as u8, &[0; 57]), None);
-        assert_eq!(decode_payload(FrameKind::Reaped as u8, &[0; 15]), None);
-        assert_eq!(decode_payload(FrameKind::GenerationStart as u8, &[0; 56]), None);
+        assert!(matches!(decode_payload(FrameKind::ReapRef as u8, &[0; 27]), PayloadParse::Unsupported(_)));
+        assert!(matches!(decode_payload(FrameKind::Checkpoint as u8, &[0; 57]), PayloadParse::Unsupported(_)));
+        assert!(matches!(decode_payload(FrameKind::Reaped as u8, &[0; 15]), PayloadParse::Unsupported(_)));
+        assert!(matches!(decode_payload(FrameKind::GenerationStart as u8, &[0; 56]), PayloadParse::Unsupported(_)));
         // A frame with an unknown kind and a valid CRC still parses and checks, so callers can report it.
         let mut buf = Vec::new();
         encode_main(SALT, &MainFrame { generation: 1, seq: 1, payload: Payload::Record(b"abcd") }, &mut buf);
@@ -395,7 +464,7 @@ mod tests {
         let head = head_of(&buf);
         assert!(matches!(parse_head(&head, false), HeadParse::Frame { kind: 9, .. }));
         assert!(check_frame(SALT, &head, &buf[FRAME_HEAD..FRAME_HEAD + 4]));
-        assert_eq!(decode_payload(9, &buf[FRAME_HEAD..FRAME_HEAD + 4]), None);
+        assert!(matches!(decode_payload(9, &buf[FRAME_HEAD..FRAME_HEAD + 4]), PayloadParse::Unsupported(_)));
     }
 
     #[test]

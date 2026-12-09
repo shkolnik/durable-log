@@ -200,7 +200,8 @@ fn checkpoint(shared: &Shared, writer: &WriterHandle, req: CheckpointReq) -> boo
     }
     match rx.recv() {
         Ok(InternalReply::Written(_)) => true,
-        Ok(InternalReply::NoRoom | InternalReply::Unchanged) => {
+        // `Closed` is never sent yet; until gate 2 unit B it counts as `NoRoom`.
+        Ok(InternalReply::NoRoom | InternalReply::Unchanged | InternalReply::Closed) => {
             shared.counters.skipped_checkpoints.fetch_add(1, Ordering::Relaxed);
             true
         }

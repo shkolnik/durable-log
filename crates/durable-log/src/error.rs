@@ -21,8 +21,9 @@ pub enum Error {
     TooLarge { len: usize, max: usize },
     /// A reapable record was appended but no `Options::reap_ttl` is set.
     NoReapTtl,
-    /// The caller's observer panicked; the record was not appended.
-    ObserverPanicked,
+    /// The caller's observer panicked; the record was not appended. `position` is the position the observer was
+    /// given.
+    ObserverPanicked { position: Position },
     /// The position was issued but lost in a crash before it became durable.
     PositionLost { position: Position, generation_ended_at: Option<Position> },
     /// The position was never issued by this journal.
@@ -72,7 +73,9 @@ impl std::fmt::Display for Error {
             Error::NoSpace => f.write_str("no space left on the device"),
             Error::TooLarge { len, max } => write!(f, "record of {len} bytes is larger than max_record ({max})"),
             Error::NoReapTtl => f.write_str("reapable record appended but no reap_ttl is set"),
-            Error::ObserverPanicked => f.write_str("the observer panicked; the record was not appended"),
+            Error::ObserverPanicked { position } => {
+                write!(f, "the observer panicked at position {position}; the record was not appended")
+            }
             Error::PositionLost { position, generation_ended_at: Some(end) } => {
                 write!(f, "position {position} was lost in a crash; its generation ended at {end}")
             }
@@ -165,7 +168,7 @@ mod tests {
             Error::NoSpace,
             Error::TooLarge { len: 10, max: 5 },
             Error::NoReapTtl,
-            Error::ObserverPanicked,
+            Error::ObserverPanicked { position: p },
             Error::PositionLost { position: p, generation_ended_at: Some(p) },
             Error::PositionLost { position: p, generation_ended_at: None },
             Error::UnknownPosition(p),
@@ -218,7 +221,7 @@ mod tests {
             ("NoSpace", Error::NoSpace),
             ("TooLarge", Error::TooLarge { len: 2, max: 1 }),
             ("NoReapTtl", Error::NoReapTtl),
-            ("ObserverPanicked", Error::ObserverPanicked),
+            ("ObserverPanicked", Error::ObserverPanicked { position: p }),
             ("PositionLost", Error::PositionLost { position: p, generation_ended_at: None }),
             ("UnknownPosition", Error::UnknownPosition(p)),
             (
@@ -250,7 +253,7 @@ mod tests {
             | Error::NoSpace
             | Error::TooLarge { .. }
             | Error::NoReapTtl
-            | Error::ObserverPanicked
+            | Error::ObserverPanicked { .. }
             | Error::PositionLost { .. }
             | Error::UnknownPosition(_)
             | Error::Corrupt(_)

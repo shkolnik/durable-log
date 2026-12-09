@@ -114,7 +114,8 @@ impl Reaper {
         let at = match rx.recv() {
             Ok(InternalReply::Written(at)) => at,
             // No room in the active segment, or the writer clamped it to nothing new: try at the next pass.
-            Ok(InternalReply::NoRoom | InternalReply::Unchanged) => return Step::Continue,
+            // `Closed` is never sent yet; until gate 2 unit B it counts as `NoRoom`.
+            Ok(InternalReply::NoRoom | InternalReply::Unchanged | InternalReply::Closed) => return Step::Continue,
             Err(_) => return Step::Exit,
         };
         // The writer clamps; the book holds what the frame covers.

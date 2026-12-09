@@ -24,8 +24,10 @@ use crate::clock::{Clock, Kick, Wake};
 use crate::env::Env;
 use crate::error::FailCause;
 use crate::failpoint::{FailPoints, hit};
-use crate::format::header::{HEADER_LEN, SegmentHeader, SegmentKind};
+use crate::format::header::{HEADER_LEN, HEADER_VERSION, SegmentHeader, SegmentKind};
 use crate::format::names::{segment_name, temp_name};
+use crate::journal::Journal;
+use crate::options::Prefill;
 use crate::state::ReapBook;
 use crate::storage::{OpenMode, Storage, StorageFile};
 
@@ -115,6 +117,8 @@ struct PrepShared {
     dir: PathBuf,
     /// Reap preparers only: the id source.
     reap: Option<Arc<Mutex<ReapBook>>>,
+    /// Spares the thread keeps ready.
+    spares: usize,
 }
 
 /// Guarded by `PrepShared::state`.
@@ -407,7 +411,8 @@ impl Job {
     /// Writes the spare header and zeros up to `size`, syncing every `SYNC_EVERY` bytes.
     fn fill(&self, file: &dyn StorageFile, id: u64, size: u64, path: &Path) -> Result<(), PrepError> {
         debug_assert!(size >= HEADER_LEN, "segment smaller than its header");
-        let header = SegmentHeader { kind: self.kind, id, salt: self.salt, activation: None }.encode();
+        let header =
+            SegmentHeader { version: HEADER_VERSION, kind: self.kind, id, salt: self.salt, activation: None }.encode();
         let mut buf = vec![0u8; CHUNK.min(size) as usize];
         let head = header.len().min(buf.len());
         buf[..head].copy_from_slice(&header[..head]);
@@ -441,6 +446,9 @@ impl Preparer {
     ///
     /// A panic in the thread also goes to `on_failure`. On any exit the thread marks the preparer stopped after
     /// calling `on_failure`, so a blocked `take` returns `Stopped` and finds the cause already reported.
+    ///
+    /// `mode` says when spares are filled; `ready` holds spares a clean open kept, served first. Both are ignored
+    /// until gate 2 unit C: the preparer fills as `Background` does, and callers pass an empty list.
     // The arguments mirror the plan's signature; a settings struct would only rename them.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -452,7 +460,11 @@ impl Preparer {
         size: u64,
         spares: usize,
         on_failure: Arc<dyn Fn(FailCause) + Send + Sync>,
+        mode: Prefill,
+        ready: Vec<Spare>,
     ) -> Preparer {
+        let _ = (mode, ready);
+        let spares = spares.max(1);
         let (next_id, reap) = match ids {
             Ids::Local(id) => (id, None),
             Ids::Reap(book) => (0, Some(book)),
@@ -471,16 +483,10 @@ impl Preparer {
             storage: env.storage.clone(),
             dir: dir.to_path_buf(),
             reap,
+            spares,
         });
-        let job = Job {
-            shared: shared.clone(),
-            failpoints: env.failpoints.clone(),
-            kind,
-            salt,
-            size,
-            spares: spares.max(1),
-            on_failure,
-        };
+        let job =
+            Job { shared: shared.clone(), failpoints: env.failpoints.clone(), kind, salt, size, spares, on_failure };
         let handle = env
             .spawn("durable-log-preparer", move || {
                 if catch_unwind(AssertUnwindSafe(|| job.run(next_id))).is_err() {
@@ -549,6 +555,35 @@ impl Preparer {
         lock(&self.shared.state).disk_full
     }
 
+    /// Spares ready now.
+    pub fn ready_count(&self) -> usize {
+        lock(&self.shared.state).ready.len()
+    }
+
+    /// Fills registered and not yet finished: the spares the thread still has to make to keep `spares` ready, or 0
+    /// once it stopped.
+    #[cfg_attr(
+        not(feature = "fault-injection"),
+        expect(dead_code, reason = "only testing::pending_main_fills calls it until gate 2 unit C")
+    )]
+    pub fn pending_fills(&self) -> usize {
+        let state = lock(&self.shared.state);
+        if state.stopped { 0 } else { self.shared.spares.saturating_sub(state.ready.len()) }
+    }
+
+    /// Blocks until `spares` are ready, at once if they are. `DiskFull` when a fill reports it, `Stopped` when the
+    /// preparer stops first.
+    #[expect(dead_code, reason = "gate 2 unit C writes it")]
+    pub fn prepare_now(&self) -> Result<(), SpareError> {
+        todo!("gate 2 unit C")
+    }
+
+    /// Asks the thread for one short segment with the next main id, ahead of queued fills.
+    #[expect(dead_code, reason = "gate 2 unit C writes it")]
+    pub fn request_short(&self) -> std::sync::mpsc::Receiver<Result<Spare, SpareError>> {
+        todo!("gate 2 unit C")
+    }
+
     /// Removes the spare's file. Best effort: a spare left behind is never activated, so it holds no records.
     pub fn discard(&self, spare: Spare) {
         let path = self.shared.dir.join(segment_name(spare.id));
@@ -603,6 +638,24 @@ impl Preparer {
 impl Drop for Preparer {
     fn drop(&mut self) {
         self.join();
+    }
+}
+
+/// Makes one short segment on the calling thread (spec 6.3): `<id>.seg.tmp`, the spare header, zeros up to
+/// `env.short_segment`, `sync_data`, rename to `<id>.seg`, `sync_dir`. On ENOSPC the temp file is removed and the
+/// error is `SpareError::DiskFull`.
+#[expect(dead_code, reason = "gate 2 unit C writes it")]
+pub(crate) fn make_short(env: &Env, dir: &Path, salt: u64, id: u64) -> Result<Spare, SpareError> {
+    let _ = (env, dir, salt, id);
+    todo!("gate 2 unit C")
+}
+
+impl Journal {
+    /// Fills the spare segments now and returns once they are ready (R8). Blocking: tokio callers wrap it in
+    /// `spawn_blocking`. With `Prefill::Explicit` this is when the spares are made; in the other modes it returns
+    /// at once if they are ready. Returns `NoSpace` if the disk is full, and `Closed` or `Failed` as appends do.
+    pub fn prepare(&self) -> crate::error::Result<()> {
+        todo!("gate 2 unit C")
     }
 }
 
@@ -662,6 +715,8 @@ mod tests {
                 size,
                 spares,
                 on_failure,
+                Prefill::Background,
+                Vec::new(),
             ))
         }
         fn failures(&self) -> usize {
@@ -697,7 +752,7 @@ mod tests {
     fn assert_spare_bytes(bytes: &[u8], id: u64, size: u64) {
         assert_eq!(bytes.len() as u64, size, "spare {id} length");
         let head: [u8; 64] = bytes[..64].try_into().unwrap();
-        let want = SegmentHeader { kind: SegmentKind::Main, id, salt: SALT, activation: None };
+        let want = SegmentHeader { version: HEADER_VERSION, kind: SegmentKind::Main, id, salt: SALT, activation: None };
         assert_eq!(SegmentHeader::decode(&head), HeaderParse::Valid(want));
         assert!(bytes[64..].iter().all(|&b| b == 0), "spare {id} body is not zero");
     }

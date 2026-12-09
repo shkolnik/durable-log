@@ -6,6 +6,7 @@ use std::thread::JoinHandle;
 
 use crate::clock::{Clock, SystemClock};
 use crate::failpoint::{FailPoints, hit};
+use crate::options::SHORT_SEGMENT;
 use crate::storage::{RealStorage, Storage};
 
 #[derive(Clone)]
@@ -16,6 +17,10 @@ pub(crate) struct Env {
     /// Fixed in tests so runs replay; `None` picks a random salt for a new journal.
     pub salt: Option<u64>,
     pub threads: Arc<ThreadTracker>,
+    /// The size of a short segment (spec 5.2): `SHORT_SEGMENT`, or smaller in tests. Users take
+    /// `min(short_segment, options.segment_size)`.
+    #[expect(dead_code, reason = "gate 2 unit C uses it")]
+    pub short_segment: u64,
 }
 
 impl Env {
@@ -27,6 +32,7 @@ impl Env {
             failpoints: FailPoints::new(),
             salt: None,
             threads: Arc::new(ThreadTracker::default()),
+            short_segment: SHORT_SEGMENT,
         }
     }
 
@@ -55,6 +61,10 @@ pub struct TestEnv {
     pub failpoints: Arc<FailPoints>,
     pub salt: Option<u64>,
     pub threads: Arc<ThreadTracker>,
+    /// The size of short segments, so a simulated journal can use short segments below its `segment_size`.
+    /// `None` means `SHORT_SEGMENT` (1 MiB). Every user takes `min(short_segment, options.segment_size)`, so a
+    /// journal with segments of 1 MiB or less keeps a first segment of its full size.
+    pub short_segment: Option<u64>,
 }
 
 #[cfg(feature = "fault-injection")]
@@ -73,6 +83,7 @@ impl TestEnv {
             failpoints: FailPoints::new(),
             salt: Some(seed | 1),
             threads: Arc::new(ThreadTracker::default()),
+            short_segment: None,
         };
         (env, storage, clock)
     }
@@ -91,6 +102,7 @@ impl TestEnv {
             failpoints,
             salt: None,
             threads: Arc::new(ThreadTracker::default()),
+            short_segment: None,
         }
     }
 }
@@ -104,6 +116,7 @@ impl From<&TestEnv> for Env {
             failpoints: t.failpoints.clone(),
             salt: t.salt,
             threads: t.threads.clone(),
+            short_segment: t.short_segment.unwrap_or(SHORT_SEGMENT),
         }
     }
 }
