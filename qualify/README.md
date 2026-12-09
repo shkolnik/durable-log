@@ -50,10 +50,12 @@ The same replay for the paths v0.2 adds (spec 16.2), on ext4 and XFS, with two w
   the tail (without R7). Each half runs in a child process that kills itself with `SIGKILL` after its last append,
   so nothing is closed and what reached the page cache stays, as in a process kill.
 - `trim-clean`: appends with barriers, a trim, clean close, clean open, more appends with barriers, kill. It covers
-  the close mark, the open mark and its pad, the kept spare, and the marker-before-unlink order of a trim. It needs
-  the trim call of gate 3; until then the workload stops with an error that says so.
+  the close mark, the open mark and its pad, the kept spare, and the marker-before-unlink order of a trim. The first
+  half (records `0..N/2`) runs in a child that certifies its records, calls `trim_before` with the position of record
+  `3N/8` and closes; the workload fails if that trim removes no segment. The second half runs in a child that must
+  open clean with the same generation and kills itself after its last append.
 
-It shows the same as `dm-log-writes.sh` for these paths, at every flush point.
+It shows the same as `dm-log-writes.sh` for these paths, at every flush point, and the trim rule (below).
 
 ### `btrfs.sh`
 
@@ -79,27 +81,62 @@ images mounts the filesystem, opens the journal and checks the witness.
 It shows a whole-machine crash at a random moment, including in-flight disk writes, under power-loss rules: barrier
 and durable records survive, and acknowledged ones may be lost only as a suffix.
 
+### `guest-speed.sh`
+
+A benchmark, not qualification: no number passes or fails; the script fails only when a run fails. Every number
+comes from one binary, the static musl build of `write-speed` with `--features open-stats`, which `lib.sh` builds and
+puts into the initramfs (`GUEST_WRITE_SPEED=1`). The guest's disks are image files with `cache=none`, so a guest
+flush reaches the host's disk. In the guest:
+
+- on ext4, and on an overlay with its upper layer on that ext4: bursty appends of `durable-log-crate` (the plain
+  p99, and the barrier p50 and p99 from its 1 append in 50 with `append_durable`); quiet, and with `LOAD=1` again
+  under an fsync load. `bench/load/fsync-load.sh` needs bash, which the guest does not have, so `guest/speed.sh`
+  runs the same load in busybox sh: six writers, each rewriting its own 256 MiB file with `dd conv=fsync`, stopped by
+  exact PID after reading each command line;
+- on btrfs (when the host kernel has the module), copy-on-write on and with `chattr +C` on an empty directory:
+  `durable-log-prewritten` against `durable-log-bare` (a growing file);
+- unless `GUEST_COLD_OPEN=0`: the clean open with a cold page cache, at 32 MiB and 4 MiB segments, with the probe
+  and with the full tail scan (Q2). `write-speed open --drop-caches` runs `sync` and drops the page cache between
+  building the state and the timed open. The guest is the one place where dropping the cache disturbs nothing else.
+  A build of the crate without `TestEnv::full_tail_scan` refuses the scan; the summary says `SKIPPED` for it.
+
+Each run's JSON comes back on the console; the host writes one file per run, `meta.txt` and `tables.md` (from
+`write-speed report`) into `guest-speed/`, and the guest's summary lines into `guest-speed.txt`. The cells are named
+`guest-ext4`, `guest-overlay`, `guest-ext4-fsync`, `guest-overlay-fsync`, `guest-btrfs`, `guest-btrfs-nocow` and
+`guest-ext4-cold`, so no guest number is mistaken for a host one.
+
 ### `run-all.sh`
 
-Runs the four v1 scripts on the current crate, then `replay-v02.sh` and `btrfs.sh`, in turn. Each script writes into
-its own directory under `QUALIFY_OUT` (default `docs/results/phase2-data/qualify`).
+Runs the four v1 scripts on the current crate, then `replay-v02.sh`, `btrfs.sh` and `guest-speed.sh`, in turn. Each
+script writes into its own directory under `QUALIFY_OUT` (default `docs/results/phase2-data/qualify`).
 
 ### The witness at a flush point
 
 `dlog-qualify workload` appends `record(seed, i)` one at a time (the records and witness rules of
-`crates/durable-log/tests/support/mod.rs`, included by path), with a barrier every 50 records. It writes `OPENED`
-(with the generation and whether the open was clean), `ACK`, `BARRIER` and `DURABLE` (the journal's published durable
-position) lines, `CLOSING` before a clean close and `DONE` after it, and `KILL` before a process kills itself. After
-each `OPENED`, `BARRIER`, `DURABLE` and `DONE` line it puts a numbered mark in the block log
-(`dmsetup message ... mark m<n>`). The mark is issued after the call returned, so its flush is earlier in the log. At
-a flush point, `dlog-qualify check --upto-mark` requires only the barriers and durable positions whose mark comes
-before that point, and counts only the appends made before the first open whose mark comes after it. Before the
-journal's first open is marked, nothing was appended yet, and the check expects an empty journal.
+`crates/durable-log/tests/support/mod.rs`, included by path), with a barrier every 50 records. It writes `OPENING`
+before each open, `OPENED` (with the generation and whether the open was clean), `ACK`, `BARRIER` and `DURABLE` (the
+journal's published durable position) lines, `TRIM` (the target) before a trim call and `TRIMMED` (the `first_kept`
+it returned) after it, `CLOSING` before a clean close and `DONE` after it, and `KILL` before a process kills itself.
+With each `OPENING`, `OPENED`, `BARRIER`, `DURABLE`, `TRIM`, `TRIMMED` and `DONE` line it puts a numbered mark in
+the block log (`dmsetup message ... mark m<n>`). `OPENING` and `TRIM` are marked before their call starts, so a point
+before the mark holds no write of that call. The others are marked after their call returned, so the call's flush is
+earlier in the log. At a flush point, `dlog-qualify check --upto-mark` requires only the barriers and durable
+positions whose mark comes before that point, and counts only the appends made before the first open whose mark
+comes after it. Before the journal's first open is marked, nothing was appended yet, and the check expects an empty
+journal.
 
 The generation rule: a clean open keeps the generation of the open before it; a crash open starts a higher one. The
 checker opens the journal twice. The first open may be clean only if a clean close began after the last open the
-point reached, and must be clean once the `DONE` mark is reached. The checker's own close is clean, so its second
-open must be clean and keep the generation of the first.
+point reached, and must be clean once the `DONE` mark is reached and no later `OPENING` mark is (a later open may
+already have written its open mark). The checker's own close is clean, so its second open must be clean and keep the
+generation of the first.
+
+The trim rule (gate 3), as the crate's `crash_sim` states it through `Witness::trim_called` and `trim_returned`: a
+record, barrier-confirmed or certified, may be absent only below a floor a trim call could have set, that is below
+the call's target, issued before the call, and below every record left. A call whose `TRIM` mark the point reaches
+counts as called; one whose `TRIMMED` mark it reaches counts as completed, so nothing below the `first_kept` it
+returned may be left. After each of its opens the checker also requires the main segment files to run without a gap
+from the floor the open reports (`support::main_ids_check`).
 
 ### The kill test's witness and cache modes
 
@@ -130,7 +167,7 @@ xfsprogs and libinih1 are fetched and unpacked without root; `btrfs.sh` also fet
 runs under TCG, much slower.
 
 ```sh
-qualify/run-all.sh                     # all six; outputs in docs/results/phase2-data/qualify/<script>/
+qualify/run-all.sh                     # all seven; outputs in docs/results/phase2-data/qualify/<script>/
 qualify/overlayfs.sh
 qualify/xfs-loop.sh                    # LAT_SECONDS=10 LAT_RUNS=3
 qualify/dm-log-writes.sh               # FILESYSTEMS="ext4 xfs" SEEDS="1 2 3" RECORDS=1500  (results used SEEDS="1 2 3 4 5 6")
@@ -138,6 +175,7 @@ qualify/guest-kill.sh                  # FILESYSTEMS="ext4 xfs" KILLS=20 RECORDS
 qualify/replay-v02.sh                  # FILESYSTEMS="ext4 xfs" WORKLOADS="trim-clean crash-open" SEEDS="1 2 3 4 5 6"
                                        #   RECORDS=1500
 qualify/btrfs.sh                       # WORKLOADS="v1 trim-clean" SEEDS="1 2" RECORDS=1500 NOCOW="0 1" PROBE=1
+qualify/guest-speed.sh                 # SECS=30 REPS=3 LOAD=1 GUEST_COLD_OPEN=1
 ```
 
 `QUALIFY_WORK` sets the scratch directory (default `$TMPDIR/durable-log-qualify`); disk images are created there and
@@ -152,6 +190,9 @@ workspace member, not part of the library).
 
 - `dm-log-writes` replays in write order, and only to flush and FUA points. It never shows writes reordered by a disk
   cache or a write that reached the disk before its flush. The storage model covers reordering and partial pages.
+  The checker's teeth (`docs/results/phase2-data/qualify/teeth.txt`) show one such case: with the trim's unlinks
+  seeded before its marker is synced, the marker still reached the disk first in every run, so the replay passed;
+  `trimmed_frame_is_synced_before_the_first_unlink` in the simulated suite catches that bug.
 - The QEMU kill keeps every write the virtual disk completed, in order. A real disk can lose or reorder writes in
   its volatile cache. The kill test adds random timing and torn in-flight requests, not cache reordering.
 - The guest's disks are files on the host, so timing in the guest is not the timing of real hardware. The

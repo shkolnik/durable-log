@@ -3,19 +3,21 @@
 //! append latency probe.
 //!
 //! - `workload [--kind K] --dir D --witness W --seed S --records N [--direct] [--mark DM_NAME]` appends
-//!   `record(S, i)` one at a time, as `crash_process` does, and writes `OPENED`, `ACK`, `BARRIER` and `DURABLE` lines
-//!   to `W`. `--direct` writes each line with `O_DIRECT` to a raw block device before the next append, so the line
-//!   survives a kill of the whole virtual machine. `--mark` issues a `dm-log-writes` mark after each `OPENED`,
-//!   `BARRIER`, `DURABLE` and `DONE` line, which places it in the block log; the checker then knows which flush points
-//!   come after it. The kinds (spec 16.2):
+//!   `record(S, i)` one at a time, as `crash_process` does, and writes `OPENING`, `OPENED`, `ACK`, `BARRIER`,
+//!   `DURABLE`, `TRIM` and `TRIMMED` lines to `W`. `--direct` writes each line with `O_DIRECT` to a raw block device
+//!   before the next append, so the line survives a kill of the whole virtual machine. `--mark` issues a
+//!   `dm-log-writes` mark with each line that carries a number, which places it in the block log; the checker then
+//!   knows which flush points come after it. `OPENING` and `TRIM` are marked before their call starts, the others
+//!   after their call returned. The kinds (spec 16.2):
 //!   - `v1` (the default): one open, the appends with barriers, a clean close (`CLOSING`, then `DONE`).
 //!   - `crash-open`: appends, kill, a crash open, more appends with barriers, kill. Each half runs in a child
 //!     process (`phase`) that kills itself with `SIGKILL` after its last append (`KILL`). The second open must be a
 //!     crash open with a higher generation.
-//!   - `trim-clean`: appends with barriers, a trim, clean close, clean open, more appends with barriers, kill. It
-//!     needs `Journal::trim_before` (gate 3) and stops with an error until then.
-//! - `check --dir D --witness W [--upto-mark M]` opens the journal, checks the witness rules of spec 16 and the
-//!   generation rule, and reads every record back; then it closes, opens again and checks again. With
+//!   - `trim-clean`: appends with barriers, a `trim_before`, clean close, clean open, more appends with barriers,
+//!     kill. The first half runs in a child that closes cleanly; the second in a child that must open clean with the
+//!     same generation and kills itself after its last append.
+//! - `check --dir D --witness W [--upto-mark M]` opens the journal, checks the witness rules of spec 16, the trim
+//!   rule and the generation rule, and reads every record back; then it closes, opens again and checks again. With
 //!   `--upto-mark M`, only the events whose mark is at or below `M` must be on disk (the journal is a replayed flush
 //!   point). Without it, all of them must be (a crash at the end of the witness).
 //! - `enospc --dir D --filler F` is the btrfs probe of spec 16.2: with spares ready, fill the filesystem with `F`,
@@ -24,13 +26,23 @@
 //!   100, and prints the append latency distribution.
 //!
 //! The generation rule: a clean open keeps the generation of the open before it; a crash open starts a generation
-//! higher than every one before it. After the checker's own clean close, the next open must be clean.
+//! higher than every one before it. After the checker's own clean close, the next open must be clean, and so must
+//! the first open at a point after a clean close returned, unless a later open had begun (its `OPENING` mark).
 //!
-//! The witness rules are the crash tests' own (`crates/durable-log/tests/support/mod.rs`), included by path.
+//! The trim rule (gate 3): a record, barrier-confirmed or certified, may be absent only below a floor a trim call
+//! could have set: below the call's target, issued before the call, and below every record left. A call whose `TRIM`
+//! mark the point does not reach wrote nothing yet. A call whose `TRIMMED` mark it reaches completed: its unlinks are
+//! durable, and nothing below the `first_kept` it returned may be left. Otherwise the call was cut and may have
+//! dropped what its target allows, or nothing. The main segment files must also run without a gap from the floor the
+//! open reports (`support::main_ids_check`).
+//!
+//! The witness rules are the crash tests' own (`crates/durable-log/tests/support/mod.rs`), included by path: the trim
+//! rule is `Witness::trim_called` and `Witness::trim_returned`, as `crash_sim` uses them.
 
 #[path = "../../../../crates/durable-log/tests/support/mod.rs"]
 mod support;
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -41,11 +53,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use durable_log::testing::ScannedKind;
 use durable_log::{Class, Error, FailPoints, Journal, Options, Position, TestEnv};
-use support::{KIB, MIB, Scan, Witness, class_of, read_back, record};
-
-/// What the `trim-clean` workload and a `TRIM` witness line answer until gate 3 adds the trim call.
-const NEEDS_GATE_3: &str = "needs gate 3: Journal::trim_before and the trim witness rule (the floor a trim call \
-                            could have set) are not built yet";
+use support::{KIB, MIB, Scan, TrimTarget, Witness, class_of, main_ids_check, read_back, record};
 
 /// The `crash_process` options: 1 MiB segments so the workload rolls over; with reapable records, an hour's TTL and
 /// 256 KiB reap segments.
@@ -187,8 +195,7 @@ impl Marks {
 fn workload(f: &Flags) -> Result<(), String> {
     match f.get("kind").unwrap_or("v1") {
         "v1" => workload_v1(f),
-        "crash-open" => workload_crash_open(f),
-        "trim-clean" => Err(format!("the trim-clean workload {NEEDS_GATE_3}")),
+        k @ ("crash-open" | "trim-clean") => workload_phases(f, k),
         k => Err(format!("unknown workload kind {k}")),
     }
 }
@@ -205,20 +212,41 @@ impl Cadence {
     }
 }
 
-/// Writes the `OPENED` line of a fresh open and puts its mark in the block log.
-fn opened(out: &mut WitnessOut, marks: &mut Marks, journal: &Journal) -> Result<(), String> {
-    let info = journal.info();
-    let m = marks.take();
-    let kind = if info.opened_clean { "clean" } else { "crash" };
-    out.line(&format!("OPENED {m} {} {kind}", info.generation.get()))?;
-    marks.issue(m)
-}
-
 /// Where a workload writes: the witness and the block log's marks.
 struct Out {
     witness: WitnessOut,
     marks: Marks,
     last_durable: Option<Position>,
+    /// Every position this process acknowledged, by record index.
+    acks: BTreeMap<u64, Position>,
+}
+
+impl Out {
+    fn new(witness: WitnessOut, dm: Option<&str>, first_mark: u64) -> Out {
+        let marks = Marks { dm: dm.map(str::to_string), next: first_mark.saturating_sub(1) };
+        Out { witness, marks, last_durable: None, acks: BTreeMap::new() }
+    }
+
+    /// Writes the line `text(m)` with the next mark number `m`, then puts the mark in the block log.
+    fn marked(&mut self, text: impl FnOnce(u64) -> String) -> Result<(), String> {
+        let m = self.marks.take();
+        self.witness.line(&text(m))?;
+        self.marks.issue(m)
+    }
+}
+
+/// Opens the journal between an `OPENING` mark (before any write of the open) and an `OPENED` line, which the
+/// caller writes with `opened` once it has checked the open.
+fn open_marked(dir: &Path, reapable: bool, out: &mut Out) -> Result<Journal, String> {
+    out.marked(|m| format!("OPENING {m}"))?;
+    Journal::open(dir, options(reapable)).map_err(|e| format!("open: {e}"))
+}
+
+/// Writes the `OPENED` line of an open, with its generation and kind, and puts its mark in the block log.
+fn opened(out: &mut Out, journal: &Journal) -> Result<(), String> {
+    let info = journal.info();
+    let kind = if info.opened_clean { "clean" } else { "crash" };
+    out.marked(|m| format!("OPENED {m} {} {kind}", info.generation.get()))
 }
 
 /// Appends `record(seed, i)` for `i` in `range`, one at a time, with the witness lines. Returns the barriers made.
@@ -235,11 +263,10 @@ fn append_range(
         let p =
             rt.block_on(journal.append(record(seed, i), class_of(seed, i))).map_err(|e| format!("append {i}: {e}"))?;
         out.witness.line(&format!("ACK {p} {i}"))?;
+        out.acks.insert(i, p);
         if i % cadence.barrier_every == cadence.barrier_every - 1 {
             rt.block_on(journal.wait_durable(p)).map_err(|e| format!("barrier {p}: {e}"))?;
-            let m = out.marks.take();
-            out.witness.line(&format!("BARRIER {p} {m}"))?;
-            out.marks.issue(m)?;
+            out.marked(|m| format!("BARRIER {p} {m}"))?;
             barriers += 1;
         }
         if i % cadence.durable_every == 0 {
@@ -255,9 +282,39 @@ fn durable_line(journal: &Journal, out: &mut Out) -> Result<(), String> {
         && Some(d) > out.last_durable
     {
         out.last_durable = Some(d);
-        let m = out.marks.take();
-        out.witness.line(&format!("DURABLE {d} {m}"))?;
-        out.marks.issue(m)?;
+        out.marked(|m| format!("DURABLE {d} {m}"))?;
+    }
+    Ok(())
+}
+
+/// A clean close: `CLOSING`, the close, then `DONE` with its mark. The close returned, so its close mark is synced:
+/// from the `DONE` mark on, the next open must be clean.
+fn close_marked(rt: &tokio::runtime::Runtime, journal: Journal, out: &mut Out) -> Result<(), String> {
+    out.witness.line("CLOSING")?;
+    rt.block_on(journal.close()).map_err(|e| format!("close: {e}"))?;
+    out.marked(|m| format!("DONE {m}"))
+}
+
+/// `trim_before` the position of record `k`, after a barrier on the last record so the segments below it are
+/// certified and can go. Fails if the trim removed no segment: the workload would not test a trim.
+fn trim_step(rt: &tokio::runtime::Runtime, journal: &Journal, out: &mut Out, k: u64) -> Result<(), String> {
+    let target = *out.acks.get(&k).ok_or(format!("--trim-record {k}: not a record of this phase"))?;
+    let (_, &last) = out.acks.last_key_value().expect("the trim record was acknowledged");
+    rt.block_on(journal.wait_durable(last)).map_err(|e| format!("barrier {last}: {e}"))?;
+    out.marked(|m| format!("BARRIER {last} {m}"))?;
+    durable_line(journal, out)?;
+    // Marked before the call: a point that does not reach this mark holds no write of the trim.
+    out.marked(|m| format!("TRIM {target} {m}"))?;
+    let report = journal.trim_before(target).map_err(|e| format!("trim_before({target}): {e}"))?;
+    let kept = report.first_kept.map_or("none".to_string(), |p| p.to_string());
+    out.marked(|m| format!("TRIMMED {kept} {m}"))?;
+    println!(
+        "Q: trim before {target} (record {k}): {} segments removed, {} KiB freed, first_kept {kept}",
+        report.segments_removed,
+        report.bytes_freed >> 10
+    );
+    if report.segments_removed == 0 {
+        return Err(format!("trim_before({target}) removed no segment; the workload does not test a trim"));
     }
     Ok(())
 }
@@ -268,17 +325,13 @@ fn workload_v1(f: &Flags) -> Result<(), String> {
     let records = f.num("records", 2_000)?;
     let cadence = Cadence::of(f)?;
     let reapable = support::reapable_mode();
-    let mut out = Out {
-        witness: WitnessOut::open(f.need("witness")?, f.has("direct"))?,
-        marks: Marks { dm: f.get("mark").map(str::to_string), next: 0 },
-        last_durable: None,
-    };
+    let mut out = Out::new(WitnessOut::open(f.need("witness")?, f.has("direct"))?, f.get("mark"), 1);
     out.witness.line(&format!("SEED {seed}"))?;
     out.witness.line(&format!("REAPABLE {}", u8::from(reapable)))?;
 
     let rt = rt();
-    let journal = Journal::open(&dir, options(reapable)).map_err(|e| format!("open: {e}"))?;
-    opened(&mut out.witness, &mut out.marks, &journal)?;
+    let journal = open_marked(&dir, reapable, &mut out)?;
+    opened(&mut out, &journal)?;
     let info = journal.info();
     println!(
         "Q: workload start: seed {seed}, reapable {reapable}, fs_type {}, generation {}",
@@ -289,19 +342,26 @@ fn workload_v1(f: &Flags) -> Result<(), String> {
 
     let barriers = append_range(&rt, &journal, &mut out, seed, 0..records, &cadence)?;
     let syncs = journal.info().syncs;
-    out.witness.line("CLOSING")?;
-    rt.block_on(journal.close()).map_err(|e| format!("close: {e}"))?;
-    // The close returned, so its close mark is synced: from this mark on, the next open must be clean.
-    let m = out.marks.take();
-    out.witness.line(&format!("DONE {m}"))?;
-    out.marks.issue(m)?;
+    close_marked(&rt, journal, &mut out)?;
     println!("Q: workload done: {records} records, {barriers} barriers, {syncs} syncs, {} marks", out.marks.next);
     Ok(())
 }
 
-/// `crash-open`: two `phase` children, each killed after its last append. The parent only starts them and reads
-/// the witness between them (the mark numbers and the generation go on from there).
-fn workload_crash_open(f: &Flags) -> Result<(), String> {
+/// How a phase child ends.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// `KILL`, then `SIGKILL` to itself.
+    Kill,
+    /// A clean close (`CLOSING`, `DONE`); the child exits 0.
+    Close,
+}
+
+/// `crash-open` and `trim-clean`: two `phase` children. The parent only starts them and reads the witness between
+/// them (the mark numbers and the generation go on from there).
+/// - `crash-open`: records `0..N/2`, kill; a crash open, records `N/2..N`, kill.
+/// - `trim-clean`: records `0..N/2`, `trim_before` the position of record `3N/8`, clean close; a clean open,
+///   records `N/2..N`, kill.
+fn workload_phases(f: &Flags, kind: &str) -> Result<(), String> {
     if f.has("direct") {
         return Err("--direct is for the v1 workload only".into());
     }
@@ -316,14 +376,26 @@ fn workload_crash_open(f: &Flags) -> Result<(), String> {
     drop(out);
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let half = records / 2;
-    for (from, to) in [(0, half), (half, records)] {
+    let trim = kind == "trim-clean";
+    let phases: [(u64, u64, Vec<String>, End); 2] = [
+        (
+            0,
+            half,
+            if trim { vec!["--trim-record".into(), (records * 3 / 8).to_string()] } else { vec![] },
+            if trim { End::Close } else { End::Kill },
+        ),
+        (half, records, vec!["--expect".into(), (if trim { "clean" } else { "crash" }).into()], End::Kill),
+    ];
+    for (from, to, extra, end) in phases {
         let ev = read_witness(witness)?;
         let mut cmd = Command::new(&exe);
         cmd.args(["phase", "--dir", dir, "--witness", witness])
             .args(["--seed", &seed.to_string(), "--from", &from.to_string(), "--to", &to.to_string()])
             .args(["--first-mark", &(ev.max_mark() + 1).to_string()])
             .args(["--barrier-every", &f.num("barrier-every", 50)?.to_string()])
-            .args(["--durable-every", &f.num("durable-every", 10)?.to_string()]);
+            .args(["--durable-every", &f.num("durable-every", 10)?.to_string()])
+            .args(["--end", if end == End::Kill { "kill" } else { "close" }])
+            .args(&extra);
         if let Some(dm) = f.get("mark") {
             cmd.args(["--mark", dm]);
         }
@@ -331,8 +403,13 @@ fn workload_crash_open(f: &Flags) -> Result<(), String> {
             cmd.args(["--after-generation", &g.to_string()]);
         }
         let status = cmd.status().map_err(|e| format!("start phase {from}..{to}: {e}"))?;
-        if status.signal() != Some(libc::SIGKILL) {
-            return Err(format!("phase {from}..{to} ended with {status}, not with its own SIGKILL"));
+        let ended_as_planned = match end {
+            End::Kill => status.signal() == Some(libc::SIGKILL),
+            End::Close => status.success(),
+        };
+        if !ended_as_planned {
+            let planned = if end == End::Kill { "its own SIGKILL" } else { "exit 0 after a clean close" };
+            return Err(format!("phase {from}..{to} ended with {status}, not with {planned}"));
         }
     }
     let ev = read_witness(witness)?;
@@ -347,15 +424,18 @@ fn workload_crash_open(f: &Flags) -> Result<(), String> {
         })
         .collect();
     println!(
-        "Q: workload done: crash-open, {records} records, {} barriers, opens [{}], {} marks",
+        "Q: workload done: {kind}, {records} records, {} barriers, {} trims, opens [{}], {} marks",
         ev.events.iter().filter(|e| matches!(e, Ev::Barrier(..))).count(),
+        ev.events.iter().filter(|e| matches!(e, Ev::Trimmed(..))).count(),
         opens.join(", "),
         ev.max_mark()
     );
     Ok(())
 }
 
-/// One child of `crash-open`: open, check the generation rule, append `from..to`, write `KILL`, kill itself.
+/// One child of `workload_phases`: open, check the generation rule against the previous phase (`--expect crash`: a
+/// crash open with a higher generation; `--expect clean`: a clean open that keeps it), append `from..to`, trim if
+/// `--trim-record` says so, then end as `--end` says: `kill` (write `KILL`, kill itself) or `close`.
 fn phase(f: &Flags) -> Result<(), String> {
     let dir = PathBuf::from(f.need("dir")?);
     let seed = f.num("seed", 1)?;
@@ -363,26 +443,37 @@ fn phase(f: &Flags) -> Result<(), String> {
     let to = f.num("to", 0)?;
     let cadence = Cadence::of(f)?;
     let reapable = support::reapable_mode();
-    let mut out = Out {
-        witness: WitnessOut::append(f.need("witness")?)?,
-        marks: Marks { dm: f.get("mark").map(str::to_string), next: f.num("first-mark", 1)?.saturating_sub(1) },
-        last_durable: None,
+    let end = match f.get("end").unwrap_or("kill") {
+        "kill" => End::Kill,
+        "close" => End::Close,
+        e => return Err(format!("--end: {e} is neither kill nor close")),
     };
+    let mut out = Out::new(WitnessOut::append(f.need("witness")?)?, f.get("mark"), f.num("first-mark", 1)?);
     let rt = rt();
-    let journal = Journal::open(&dir, options(reapable)).map_err(|e| format!("open: {e}"))?;
+    let journal = open_marked(&dir, reapable, &mut out)?;
     let info = journal.info();
     let generation = info.generation.get();
     let kind = if info.opened_clean { "clean" } else { "crash" };
     if let Some(after) = f.get("after-generation") {
         let after: u64 = after.parse().map_err(|_| format!("--after-generation: not a number: {after}"))?;
-        if info.opened_clean || generation <= after {
+        let expected = match f.get("expect").unwrap_or("crash") {
+            "crash" if info.opened_clean || generation <= after => {
+                Some(format!("a crash open with a generation above {after}"))
+            }
+            "clean" if !info.opened_clean || generation != after => {
+                Some(format!("a clean open keeping generation {after}"))
+            }
+            "crash" | "clean" => None,
+            e => return Err(format!("--expect: {e} is neither crash nor clean")),
+        };
+        if let Some(expected) = expected {
             return Err(format!(
-                "generation rule: the open after a kill was a {kind} open with generation {generation}; a crash \
-                 open with a generation above {after} was expected"
+                "generation rule: the open after the previous phase was a {kind} open with generation {generation}; \
+                 {expected} was expected"
             ));
         }
     }
-    opened(&mut out.witness, &mut out.marks, &journal)?;
+    opened(&mut out, &journal)?;
     println!(
         "Q: phase start: records {from}..{to}, seed {seed}, reapable {reapable}, fs_type {}, {kind} open, \
          generation {generation}",
@@ -391,12 +482,18 @@ fn phase(f: &Flags) -> Result<(), String> {
     // What the open certified: recovery syncs everything it keeps before open returns.
     durable_line(&journal, &mut out)?;
     let barriers = append_range(&rt, &journal, &mut out, seed, from..to, &cadence)?;
+    if let Some(k) = f.get("trim-record") {
+        let k = k.parse().map_err(|_| format!("--trim-record: not a number: {k}"))?;
+        trim_step(&rt, &journal, &mut out, k)?;
+    }
+    let syncs = journal.info().syncs;
+    if end == End::Close {
+        close_marked(&rt, journal, &mut out)?;
+        println!("Q: phase done: {} records, {barriers} barriers, {syncs} syncs; closed", to - from);
+        return Ok(());
+    }
     out.witness.line("KILL")?;
-    println!(
-        "Q: phase done: {} records, {barriers} barriers, {} syncs; killing itself",
-        to - from,
-        journal.info().syncs
-    );
+    println!("Q: phase done: {} records, {barriers} barriers, {syncs} syncs; killing itself", to - from);
     let _ = std::io::stdout().flush();
     // A process kill: no close, no destructors; what reached the page cache stays.
     let _ = Command::new("kill").args(["-KILL", &std::process::id().to_string()]).status();
@@ -406,6 +503,8 @@ fn phase(f: &Flags) -> Result<(), String> {
 
 /// One witness line, in file order.
 enum Ev {
+    /// An open is about to start; its mark comes before any write of the open. Absent in witnesses older than v0.2.
+    Opening(u64),
     /// The journal was opened; `generation` and `clean` are absent in witnesses older than v0.2.
     Opened {
         mark: u64,
@@ -415,6 +514,10 @@ enum Ev {
     Ack(Position, u64),
     Barrier(Position, u64),
     Durable(Position, u64),
+    /// `trim_before(target)` is about to start; its mark comes before any write of the trim.
+    Trim(Position, u64),
+    /// The last trim call returned `Ok` with this `first_kept`.
+    Trimmed(Option<Position>, u64),
     /// A clean close begins.
     Closing,
     /// The process kills itself after this line.
@@ -436,9 +539,13 @@ impl Events {
         self.events
             .iter()
             .filter_map(|e| match e {
-                Ev::Opened { mark, .. } | Ev::Barrier(_, mark) | Ev::Durable(_, mark) | Ev::Done(Some(mark)) => {
-                    Some(*mark)
-                }
+                Ev::Opening(mark)
+                | Ev::Opened { mark, .. }
+                | Ev::Barrier(_, mark)
+                | Ev::Durable(_, mark)
+                | Ev::Trim(_, mark)
+                | Ev::Trimmed(_, mark)
+                | Ev::Done(Some(mark)) => Some(*mark),
                 _ => None,
             })
             .max()
@@ -471,6 +578,7 @@ fn read_witness(path: &str) -> Result<Events, String> {
             match w.next() {
                 Some("SEED") => ev.seed = num(w.next())?,
                 Some("REAPABLE") => ev.reapable = num(w.next())? == 1,
+                Some("OPENING") => ev.events.push(Ev::Opening(num(w.next())?)),
                 Some("OPENED") => {
                     let mark = num(w.next())?;
                     let generation = w.next().map(|g| num(Some(g))).transpose()?;
@@ -488,7 +596,14 @@ fn read_witness(path: &str) -> Result<Events, String> {
                 Some("CLOSING") => ev.events.push(Ev::Closing),
                 Some("KILL") => ev.events.push(Ev::Kill),
                 Some("DONE") => ev.events.push(Ev::Done(w.next().map(|m| num(Some(m))).transpose()?)),
-                Some("TRIM") => return Err(format!("a TRIM line {NEEDS_GATE_3}")),
+                Some("TRIM") => ev.events.push(Ev::Trim(pos(w.next())?, num(w.next())?)),
+                Some("TRIMMED") => {
+                    let first_kept = match w.next() {
+                        Some("none") => None,
+                        p => Some(pos(p)?),
+                    };
+                    ev.events.push(Ev::Trimmed(first_kept, num(w.next())?));
+                }
                 _ => return Err(format!("unknown line {line:?}")),
             }
             Ok(())
@@ -516,13 +631,15 @@ struct Point {
     /// A clean close began after the last reached open (anywhere later in the witness, reached or not). Only then
     /// may the state on disk be clean: a close mark can be on disk before the line after it is marked.
     may_be_clean: bool,
-    /// The mark after the last clean close's return is reached, and no later open's: the state must be clean.
+    /// The mark after the last clean close's return is reached, and no later open had begun (its `OPENING` mark or,
+    /// in older witnesses, its `OPENED` mark): the state must be clean.
     closed: bool,
 }
 
 /// Everything acknowledged up to the first open whose mark is not reached (no append after it can be on disk), and
 /// the barriers and durable positions whose mark is at or below `upto`. Before the journal's first open was marked,
-/// nothing was appended yet.
+/// nothing was appended yet. Trim calls go to the witness as `crash_sim` gives them: called once the `TRIM` mark is
+/// reached (before it, the call wrote nothing), completed once the `TRIMMED` mark is.
 fn witness_at(ev: &Events, upto: Option<u64>) -> Point {
     let reached = |m: u64| upto.is_none_or(|u| m <= u);
     let mut point = Point {
@@ -539,8 +656,14 @@ fn witness_at(ev: &Events, upto: Option<u64>) -> Point {
     let mut inflight = false;
     let mut next_index = 0u64;
     let mut last_open = None;
+    let mut trim = None;
     for (k, e) in ev.events.iter().enumerate() {
         match e {
+            Ev::Opening(mark) => {
+                if reached(*mark) {
+                    point.closed = false;
+                }
+            }
             Ev::Opened { mark, generation, .. } => {
                 if !reached(*mark) {
                     break;
@@ -565,6 +688,16 @@ fn witness_at(ev: &Events, upto: Option<u64>) -> Point {
             Ev::Durable(p, m) => {
                 if reached(*m) {
                     point.durable = point.durable.max(Some(*p));
+                }
+            }
+            Ev::Trim(target, m) => {
+                trim = reached(*m).then(|| point.witness.trim_called(TrimTarget::Before(*target)));
+            }
+            Ev::Trimmed(first_kept, m) => {
+                if let Some(id) = trim.take()
+                    && reached(*m)
+                {
+                    point.witness.trim_returned(id, Ok(*first_kept));
                 }
             }
             Ev::Closing | Ev::Kill => inflight = false,
@@ -609,6 +742,10 @@ fn check(f: &Flags) -> Result<(), String> {
         let generation = info.generation;
         let clean = info.opened_clean;
         let mut problems = generation_rule(clean, generation.get(), previous, &point);
+        // R10: the open removed every trim leftover, and no main segment above its floor is missing.
+        if let Err(e) = main_ids_check(&*real.storage, &dir, info.first_kept) {
+            problems.push(e);
+        }
         let scan = Scan::of(&*real.storage, &dir).map_err(|e| format!("scan (recovery {round}): {e}"))?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64;
         let survivors = if clean {
@@ -632,11 +769,17 @@ fn check(f: &Flags) -> Result<(), String> {
         closed.map_err(|e| format!("close (recovery {round}): {e}"))?;
         present = scan.frames.iter().filter(|f| matches!(f.kind, ScannedKind::Record | ScannedKind::ReapRef)).count();
         w.settle(ev.seed, &scan);
-        opens.push(format!("g{} {}", generation.get(), if clean { "clean" } else { "crash" }));
+        let floor = info.first_kept.map_or("none".to_string(), |p| p.to_string());
+        opens.push(format!("g{} {} first_kept {floor}", generation.get(), if clean { "clean" } else { "crash" }));
         previous = Some(generation.get());
     }
+    let trims = if w.trim_count() == 0 {
+        String::new()
+    } else {
+        format!(", trims {} called {} completed", w.trim_count(), w.trims_completed())
+    };
     println!(
-        "CHECK ok: {acked} acknowledged, {present} records present, {} barriers and durable up to {} required, \
+        "CHECK ok: {acked} acknowledged, {present} records present, {} barriers and durable up to {} required{trims}, \
          opens [{}]",
         point.required,
         point.durable.map_or("none".into(), |p| p.to_string()),
@@ -659,8 +802,8 @@ fn generation_rule(clean: bool, generation: u64, previous: Option<u64>, point: &
         })
     } else if !clean && point.closed {
         Some(format!(
-            "a crash open (generation {generation}) at a point after a clean close returned; a clean open was \
-             expected"
+            "a crash open (generation {generation}) at a point after a clean close returned and before any later \
+             open began; a clean open was expected"
         ))
     } else if clean && !point.opened {
         Some(format!("a clean open (generation {generation}) of a journal the workload had not opened"))

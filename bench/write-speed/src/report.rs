@@ -61,12 +61,13 @@ impl Run {
     }
 }
 
-/// Group key of a run: cell, mode, store, then settings in numeric order (an unthrottled run sorts last).
-type RunKey = (usize, String, usize, u64, String, u64);
+/// Group key of a run: cell (known cells in their order, then others by name), mode, store, then settings in numeric
+/// order (an unthrottled run sorts last).
+type RunKey = ((usize, String), String, usize, u64, String, u64);
 
 fn run_key(x: &Run) -> RunKey {
     (
-        CELL_ORDER.iter().position(|c| *c == x.r.cell).unwrap_or(99),
+        (CELL_ORDER.iter().position(|c| *c == x.r.cell).unwrap_or(99), x.r.cell.clone()),
         x.r.mode.clone(),
         STORE_ORDER.iter().position(|s| *s == x.r.store).unwrap_or(99),
         x.segment_mib.unwrap_or(0),
@@ -127,10 +128,10 @@ fn group_runs(runs: &[Run]) -> BTreeMap<RunKey, Vec<&Run>> {
 
 /// The Phase 0 table: one row per store, settings and cell.
 fn print_runs(runs: &[Run]) {
-    let mut last: Option<(usize, String)> = None;
+    let mut last: Option<((usize, String), String)> = None;
     for ((c, mode, ..), xs) in &group_runs(runs) {
         let rs: Vec<&RunResult> = xs.iter().map(|x| &x.r).collect();
-        if last.as_ref() != Some(&(*c, mode.clone())) {
+        if last.as_ref() != Some(&(c.clone(), mode.clone())) {
             let cell = &rs[0].cell;
             println!("\n#### {cell}, {mode}\n");
             println!(
@@ -139,7 +140,7 @@ fn print_runs(runs: &[Run]) {
                  during a sync | worst append outside syncs | exposure p99 / max |"
             );
             println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
-            last = Some((*c, mode.clone()));
+            last = Some((c.clone(), mode.clone()));
         }
         let pick = |f: &dyn Fn(&RunResult) -> f64| -> Vec<f64> { rs.iter().map(|r| f(r)).collect() };
         let lat_f = |g: &dyn Fn(&RunResult) -> &Lat, h: &dyn Fn(&Lat) -> u64| -> String {
@@ -223,18 +224,18 @@ fn print_latency_kinds(runs: &[Run]) {
         "The p99 ratio is to the p99 of `{CONTROL}` in the same cell, mode and rep (median of the reps). \"Plain \
          reading\" is the target on the plain row; \"barrier-inclusive reading\" is the target on the all row."
     );
-    let mut last: Option<(usize, String)> = None;
+    let mut last: Option<((usize, String), String)> = None;
     for ((c, mode, ..), xs) in &group_runs(runs) {
         if xs[0].r.store == CONTROL {
             continue;
         }
-        if last.as_ref() != Some(&(*c, mode.clone())) {
+        if last.as_ref() != Some(&(c.clone(), mode.clone())) {
             println!("\n#### {}, {mode}\n", xs[0].r.cell);
             println!(
                 "| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |"
             );
             println!("|---|---|---|---|---|---|---|---|---|---|");
-            last = Some((*c, mode.clone()));
+            last = Some((c.clone(), mode.clone()));
         }
         let has_barrier = xs.iter().any(|x| x.r.barrier.n > 0);
         let rows: [(&str, LatOf); 3] =

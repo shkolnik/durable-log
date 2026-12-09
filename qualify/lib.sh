@@ -9,6 +9,8 @@
 # replay_cell     one dm-log-writes replay cell (qualify/guest/replay-v02.sh) with a summary.
 # btrfs_available true when the host kernel has the btrfs module. With GUEST_BTRFS=1, build_guest adds the module,
 #                 mkfs.btrfs, btrfs, chattr and lsattr to the initramfs.
+# With GUEST_WRITE_SPEED=1, build_guest also builds the static musl open-stats build of the write-speed benchmark
+# and puts it into the initramfs as /bin/write-speed (qualify/guest-speed.sh).
 #
 # Needs no root and no Docker. Uses KVM when /dev/kvm is usable, directly or through `sg kvm`; otherwise TCG.
 
@@ -31,6 +33,7 @@ die() { echo "qualify: $*" >&2; exit 1; }
 # Modules in load order. Their dependencies come from modules.dep and are loaded first.
 GUEST_MODULES=(virtio_blk crc32c_generic crc32c-intel ext4 xfs overlay dm-snapshot dm-log-writes)
 GUEST_BTRFS=${GUEST_BTRFS:-0}
+GUEST_WRITE_SPEED=${GUEST_WRITE_SPEED:-0}
 
 # The guest boots the host's kernel, so btrfs is there only if the host has its module.
 btrfs_available() {
@@ -83,6 +86,9 @@ build_guest() {
   mkdir -p "$WORK"
   say "building musl binaries"
   (cd "$REPO" && cargo build --release --locked --target "$TARGET" -p durable-log-qualify >&2)
+  if [ "$GUEST_WRITE_SPEED" = 1 ]; then
+    (cd "$REPO" && cargo build --release --locked --target "$TARGET" -p write-speed --features open-stats >&2)
+  fi
   local json
   json=$(cd "$REPO" && cargo test --locked --target "$TARGET" -p durable-log --features fault-injection \
     --no-run --message-format=json 2>/dev/null)
@@ -137,6 +143,9 @@ build_guest() {
 
   install -m 0755 "$REPO/target/$TARGET/release/dlog-qualify" "$REPO/target/$TARGET/release/dlog-replay" \
     "$root/bin/"
+  if [ "$GUEST_WRITE_SPEED" = 1 ]; then
+    install -m 0755 "$REPO/target/$TARGET/release/write-speed" "$root/bin/"
+  fi
   # The crate's test binaries: the library's unit tests and the integration tests that use real files.
   local t exe
   for t in durable_log crash_process open_errors recovery read; do

@@ -1,0 +1,37 @@
+Teeth: the v0.2 replay checker run against seeded bugs in the crate (gate 4 unit B). Each bug was applied by hand,
+built, run, then reverted; none is committed. Command for each: FILESYSTEMS="ext4 xfs" WORKLOADS=trim-clean
+SEEDS="1 2" RECORDS=1500 qualify/replay-v02.sh. Only trim-clean has a trim and a clean open; crash-open has neither.
+Odd seeds are plain, even seeds add reapable records.
+
+mutT: unlink before the marker is synced: the `synced.wait_covers` call before the unlinks in src/trim.rs removed.
+mutO: skip the open mark's sync: both `sync_data` calls right after the open mark in `write_open_mark`
+      (src/open_clean.rs) removed, the one for the mark at E and the one for a mark in a kept spare or short segment.
+
+## mutT: passes the replay (measured); a write-order replay cannot show it here
+=== ext4 trim-clean seed 1 (reapable 0): guest exit 0, 148 flush points checked, 0 failed (0 of them on the generation rule)
+=== ext4 trim-clean seed 2 (reapable 1): guest exit 0, 256 flush points checked, 0 failed (0 of them on the generation rule)
+=== xfs trim-clean seed 1 (reapable 0): guest exit 0, 146 flush points checked, 0 failed (0 of them on the generation rule)
+=== xfs trim-clean seed 2 (reapable 1): guest exit 0, 256 flush points checked, 0 failed (0 of them on the generation rule)
+Every point after the TRIM mark already had the `Trimmed` frame on disk (the checker's opens report first_kept as
+the trim returned it, also at the points where the trim is only called). The frame's page was flushed no later than
+the unlinks' directory sync in every run: the sync thread syncs it as soon as the writer has written it, and that
+fdatasync is not slower than three unlinks and a journal commit. The bug needs the unlinks to reach the disk before
+the frame: a reordering or a slower sync, which dm-log-writes in write order does not produce (inferred). The
+simulated test catches it: `cargo test -p durable-log --features fault-injection --test trim
+trimmed_frame_is_synced_before_the_first_unlink` fails with mutT (measured, two runs):
+  panicked at crates/durable-log/tests/trim.rs:433:9: seed 5: the marker is lost (left: [], right: [2])
+  panicked at crates/durable-log/tests/trim.rs:455:5 (the trim returned without Failed when the frame's sync failed)
+The two runs failed at different assertions: in the first, the power-loss loop at line 433 passed (inferred: the sync
+thread synced the frame before the held unlink in all eight seeds), so that loop alone depends on thread timing.
+
+## mutO: fails the replay with reapable records (measured)
+=== ext4 trim-clean seed 1 (reapable 0): guest exit 0, 147 flush points checked, 0 failed (0 of them on the generation rule)
+=== ext4 trim-clean seed 2 (reapable 1): guest exit 1, 262 flush points checked, 5 failed (5 of them on the generation rule)
+=== xfs trim-clean seed 1 (reapable 0): guest exit 0, 143 flush points checked, 0 failed (0 of them on the generation rule)
+=== xfs trim-clean seed 2 (reapable 1): guest exit 1, 256 flush points checked, 5 failed (5 of them on the generation rule)
+POINT FAIL point 116 (entry 649, flush+fua+metadata, after mark m39): FAIL: recovery 1: generation rule: a clean open (generation 1), but no clean close began after the last open the point reached
+With reapable records, the reap segments are synced before the main segment after the clean open, so some flush
+points after the open returned still lack its open mark: the journal looks cleanly closed, and a reopen keeps the
+generation although the run after the open was killed. Without reapable records the first flush after the open is
+the main segment's own fdatasync, which writes the unsynced mark with the first records, so no point shows the bug
+(inferred from the logs).
