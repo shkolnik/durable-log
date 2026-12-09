@@ -1,9 +1,9 @@
 # Filesystem qualification
 
 These scripts check the journal on real kernel filesystems under failure: ext4, XFS and Docker-style overlayfs
-(`CLAUDE.md` section 3, spec section 16). They run inside a QEMU system guest, where the test is root. The host needs
-no root and no Docker. Everything else stays on the simulated disk in the normal test suite; the guest suite is kept
-to what needs a real kernel filesystem under failure (owner decision 7).
+(`CLAUDE.md` section 3, spec section 16), and btrfs (spec 16.2, R11). They run inside a QEMU system guest, where the
+test is root. The host needs no root and no Docker. Everything else stays on the simulated disk in the normal test
+suite; the guest suite is kept to what needs a real kernel filesystem under failure (owner decision 7).
 
 tmpfs is restart-only storage: it keeps the journal across a process restart but loses everything at a power loss
 or reboot. Nothing here qualifies it, and nothing should rely on it for durability.
@@ -40,7 +40,36 @@ mounted (filesystem recovery runs), the journal is opened twice (two recoveries)
 
 It shows block-level power loss at every flush point: every barrier-confirmed record and everything published
 durable before that point is present and byte-identical; the survivors are a prefix of the acknowledged order;
-nothing appears that was never written; generations go up; open never fails.
+nothing appears that was never written; the generation rule holds; open never fails.
+
+### `replay-v02.sh`
+
+The same replay for the paths v0.2 adds (spec 16.2), on ext4 and XFS, with two workloads:
+
+- `crash-open`: appends, kill, a crash open, more appends with barriers, kill. It covers the crash open that zeroes
+  the tail (without R7). Each half runs in a child process that kills itself with `SIGKILL` after its last append,
+  so nothing is closed and what reached the page cache stays, as in a process kill.
+- `trim-clean`: appends with barriers, a trim, clean close, clean open, more appends with barriers, kill. It covers
+  the close mark, the open mark and its pad, the kept spare, and the marker-before-unlink order of a trim. It needs
+  the trim call of gate 3; until then the workload stops with an error that says so.
+
+It shows the same as `dm-log-writes.sh` for these paths, at every flush point.
+
+### `btrfs.sh`
+
+The guest boots the host's kernel, so btrfs is there only if the host has the module
+(`/lib/modules/<release>/kernel/fs/btrfs`). Without it, the script prints "btrfs module not found: cell skipped"
+and exits 0. With it, `lib.sh` adds the module, `mkfs.btrfs` and `btrfs` (from the btrfs-progs package), and the
+host's `chattr` and `lsattr` to the initramfs. The script runs two things only:
+
+- the replay of the v1 workload and of `trim-clean` on btrfs as `mkfs.btrfs` makes it (copy-on-write on), and again
+  with `chattr +C` on the empty journal directory (the files made in it inherit the flag; the log shows `lsattr`);
+- the `ENOSPC` probe on a small btrfs with copy-on-write on: once the journal's spares are ready, a filler file
+  takes all free space; appends then overwrite the pre-filled zeros of the current segment, which needs new blocks.
+  The journal must fail with `Failed`, refuse the next append the same way, and reopen with every acknowledged
+  record once the filler is deleted.
+
+The real-storage tests, `crash_process`, the whole-VM kills and a snapshot probe do not run on btrfs (spec 16.2).
 
 ### `guest-kill.sh`
 
@@ -52,17 +81,25 @@ and durable records survive, and acknowledged ones may be lost only as a suffix.
 
 ### `run-all.sh`
 
-Runs the four scripts above in turn.
+Runs the four v1 scripts on the current crate, then `replay-v02.sh` and `btrfs.sh`, in turn. Each script writes into
+its own directory under `QUALIFY_OUT` (default `docs/results/phase2-data/qualify`).
 
 ### The witness at a flush point
 
 `dlog-qualify workload` appends `record(seed, i)` one at a time (the records and witness rules of
-`crates/durable-log/tests/support/mod.rs`, included by path), with a barrier every 50 records. It writes `ACK`,
-`BARRIER` and `DURABLE` (the journal's published durable position) lines. After each `BARRIER` and `DURABLE` line it
-puts a numbered mark in the block log (`dmsetup message ... mark m<n>`). The mark is issued after the barrier
-returned, so its flush is earlier in the log. At a flush point, `dlog-qualify check --upto-mark` requires only the
-barriers and durable positions whose mark comes before that point. Before the journal's first open is marked, nothing
-was appended yet, and the check expects an empty journal.
+`crates/durable-log/tests/support/mod.rs`, included by path), with a barrier every 50 records. It writes `OPENED`
+(with the generation and whether the open was clean), `ACK`, `BARRIER` and `DURABLE` (the journal's published durable
+position) lines, `CLOSING` before a clean close and `DONE` after it, and `KILL` before a process kills itself. After
+each `OPENED`, `BARRIER`, `DURABLE` and `DONE` line it puts a numbered mark in the block log
+(`dmsetup message ... mark m<n>`). The mark is issued after the call returned, so its flush is earlier in the log. At
+a flush point, `dlog-qualify check --upto-mark` requires only the barriers and durable positions whose mark comes
+before that point, and counts only the appends made before the first open whose mark comes after it. Before the
+journal's first open is marked, nothing was appended yet, and the check expects an empty journal.
+
+The generation rule: a clean open keeps the generation of the open before it; a crash open starts a higher one. The
+checker opens the journal twice. The first open may be clean only if a clean close began after the last open the
+point reached, and must be clean once the `DONE` mark is reached. The checker's own close is clean, so its second
+open must be clean and keep the generation of the first.
 
 ### The kill test's witness and cache modes
 
@@ -88,15 +125,19 @@ it, so the log up to a flush or FUA entry is exactly what the device guaranteed 
 Needs: `qemu-system-x86_64`, a readable host kernel (`/boot/vmlinuz-$(uname -r)`) with its modules (`virtio_blk`,
 `ext4`, `xfs`, `overlay`, `dm-snapshot`, `dm-log-writes` and their dependencies), `mkfs.ext4`, `dmsetup`, `cpio`,
 `jq`, `xz`, the Rust toolchain with the `x86_64-unknown-linux-musl` target, and `apt-get download` (busybox-static,
-xfsprogs and libinih1 are fetched and unpacked without root). KVM is used when `/dev/kvm` is usable, directly or
-through `sg kvm`; otherwise the guest runs under TCG, much slower.
+xfsprogs and libinih1 are fetched and unpacked without root; `btrfs.sh` also fetches btrfs-progs and needs the host's
+`chattr` and `lsattr`). KVM is used when `/dev/kvm` is usable, directly or through `sg kvm`; otherwise the guest
+runs under TCG, much slower.
 
 ```sh
-qualify/run-all.sh                     # all four; outputs in docs/results/phase1-data/qualify/
+qualify/run-all.sh                     # all six; outputs in docs/results/phase2-data/qualify/<script>/
 qualify/overlayfs.sh
 qualify/xfs-loop.sh                    # LAT_SECONDS=10 LAT_RUNS=3
 qualify/dm-log-writes.sh               # FILESYSTEMS="ext4 xfs" SEEDS="1 2 3" RECORDS=1500  (results used SEEDS="1 2 3 4 5 6")
 qualify/guest-kill.sh                  # FILESYSTEMS="ext4 xfs" KILLS=20 RECORDS=30000 MAX_DELAY_MS=4000 RANDOM_SEED=1
+qualify/replay-v02.sh                  # FILESYSTEMS="ext4 xfs" WORKLOADS="trim-clean crash-open" SEEDS="1 2 3 4 5 6"
+                                       #   RECORDS=1500
+qualify/btrfs.sh                       # WORKLOADS="v1 trim-clean" SEEDS="1 2" RECORDS=1500 NOCOW="0 1" PROBE=1
 ```
 
 `QUALIFY_WORK` sets the scratch directory (default `$TMPDIR/durable-log-qualify`); disk images are created there and
@@ -120,5 +161,9 @@ workspace member, not part of the library).
 - Overlayfs forwards `fsync` to the upper filesystem; its power-loss behavior is that of ext4 or XFS below it, which
   the other scripts cover. The overlay script checks process kills and copy-up, not power loss.
 - `open_errors`' read-only directory test skips as root, so it does not run in the guest.
+- btrfs is qualified only as far as `btrfs.sh` goes: one device, the default profiles, no snapshots, no compression.
+  The `ENOSPC` probe fills the disk with one file; how close to full a real disk must be before an append fails
+  depends on the filesystem's own reserves and is not measured here. The guest's busybox `stat` does not name btrfs,
+  so the scripts' `fs_type` line shows its statfs magic `0x9123683e`; the journal's own `fs_type` says `btrfs`.
 - Only x86-64 guests with the host's kernel. Other kernels and filesystems options (for example ext4 `data=journal`,
   XFS on a real disk with a different sector size) are not covered.
