@@ -1813,3 +1813,33 @@ its error; the clean open hands its kept reap spare to the reap preparer.
 
 Lesson for the next gates: the local checks ran each test file alone and missed every race CI found. Each gate now
 runs its changed test files 200 times under parallel load before its pull request.
+
+### Gate 3 (2026-12-09)
+
+Built as planned: unit 0, then A (trim calls), B (recovery), C (readers) and D (drivers) in parallel worktrees,
+merged `--no-ff` (#14, `d85b00b`). All gate checks passed from a clean clone, with `crash_sim` at 20,000 seeds
+with and without reapable records. All 23 teeth rows fail as named (21 rows, though the acceptance line said 20,
+plus two for the new driver). Lines against gate 2: production +601 (plan 620), test +3,552 (plan 1,510).
+
+Departures the review accepted: recovery takes `reaped_through` and the clock only from accepted frames, so step 3's
+frame is a lower bound; a floor at or above E's segment is `Corrupt`; a reader below the floor takes a new snapshot
+on `NotFound`; trim leftovers' `ReapRef`s are not checked; an empty `main/` is `Corrupt` only when some table entry
+starts above seq 1 (the brief's rule refused a create cut twice). Each spec rule that is new here is marked "gate 3
+decision, for the owner to confirm".
+
+| Review finding (Fable; then the verifier, the stress step and CI) | Fix |
+|---|---|
+| Major 1. The crash drivers did not catch this gate's bugs | A driver phase kills a trim after its frame and cuts each reopen by power loss; it catches the leftover-order bugs (seeds 2 and 3) |
+| That driver: unsynced unlinks in step 6 left a hole (seed 204) | Step 6 syncs `main/` between unlinks (also merged into gate 2) |
+| Minor 1. A sync thread panic made a waiting trim return `Closed` or `Failed` at random | The thread's exit guard fails the journal first when it panics |
+| Minor 2. An empty `main/` opened empty | `Corrupt` when some table entry starts above seq 1 |
+| Minor 3. Clock steps and the `<=` bound were not stated | Spec 10 states both; marked for the owner |
+| Minor 4. A trim could return `Closed` over an I/O error | A trim always returns `Failed` with its cause; an unlink error after the close commits fails only the trim |
+| Minor 5. `ReapRef`s in trim leftovers were checked | Skipped at or below the floor |
+| Minor 6. The close's wait at the trim gate was unbounded in the text | Stated: one unlink per dropped segment and one directory sync |
+| Teeth. Row 19 failed 7 of 10; a driver test flaked 1 of 17 | The test waits until the waiter parks again (10 of 10); the hold is armed after `sync_idle` |
+| Verifier. Plan rows 14, 18 and 19 did not say what fails | Reworded as run |
+| Stress and CI. Three trim tests raced a preparer's sync or a kicked sync pass | The failure is armed on the active segment's id; the sync pass holds until the power loss |
+
+Every changed test file ran 200 times under eight parallel copies before the pull request. CI still found one race
+the stress step missed (8 in 1,600 at sixteen copies), so the stress step now runs sixteen copies.
