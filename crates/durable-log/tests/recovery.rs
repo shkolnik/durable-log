@@ -24,10 +24,10 @@ const KIB: usize = 1 << 10;
 const DIR: &str = "/j";
 /// A 200 KiB record's frame: `align8(28 + 200 KiB)`.
 const BIG_FRAME: u64 = 204_832;
-/// Where segment 1's records start: header (64) and `GenerationStart` (120).
-const SEG1_DATA: u64 = 184;
-/// Where a later segment's records start: header (64) and the opening `Checkpoint` (88).
-const SEG_DATA: u64 = 152;
+/// Where segment 1's records start: header (64) and `GenerationStart` (136).
+const SEG1_DATA: u64 = 200;
+/// Where a later segment's records start: header (64) and the opening `Checkpoint` (96).
+const SEG_DATA: u64 = 160;
 
 fn dir() -> &'static Path {
     Path::new(DIR)
@@ -372,7 +372,7 @@ fn torn_tail_is_zeroed_and_rollover_stays_healthy() {
     let certified = fx.append_durable(big(3));
     assert_eq!(certified, pos("g1.4"));
     // The barrier's Checkpoint ends here.
-    let e = SEG1_DATA + 4 * BIG_FRAME + 88;
+    let e = SEG1_DATA + 4 * BIG_FRAME + 96;
     // 4 KiB records reaching almost to the end of segment 1, never synced.
     for i in 0..50 {
         fx.append(vec![i as u8 + 1; 4 * KIB]);
@@ -383,7 +383,7 @@ fn torn_tail_is_zeroed_and_rollover_stays_healthy() {
     fx.forge(&seg_path(1), hole, &[0u8; 512]);
     fx.reopen(small_segments()).unwrap();
     assert_eq!(fx.generation(), 2);
-    let gs_end = e + 120;
+    let gs_end = e + 136;
     // Two 200 KiB records: the first ends before the stale frames end; the second rolls over.
     assert_eq!(fx.append(big(10)), pos("g2.5"));
     let p = fx.append_durable(big(11));
@@ -656,7 +656,7 @@ fn unfinished_create_never_removes_unknown_segments() {
     let salt = 0x51;
     let cases: [(&str, &str, Vec<u8>); 5] = [
         ("damaged main header", "main", seg_file(&[0xAB; 64], 4096)),
-        ("newer main format", "main", seg_file(&seg_header(1, 1, salt, 2, 0), 4096)),
+        ("newer main format", "main", seg_file(&seg_header(1, 1, salt, 3, 0), 4096)),
         ("short main file", "main", vec![0u8; 10]),
         ("damaged reap header", "reap", seg_file(&[0xCD; 64], 4096)),
         ("activated reap segment", "reap", seg_file(&seg_header(2, 1, salt, 1, 1), 4096)),
@@ -887,10 +887,10 @@ fn open_on_full_disk_is_nospace() {
     for i in 0..15u8 {
         fx.append(vec![i; 65_536 - 28]);
     }
-    let last = fx.append(vec![99; 65_216 - 28]);
+    let last = fx.append(vec![99; 65_144 - 28]);
     assert_eq!(last, pos("g1.16"));
     fx.close().unwrap();
-    assert_eq!(fx.frames().last().unwrap().offset, MIB as u64 - 136, "close wrote its Checkpoint in the tail");
+    assert_eq!(fx.frames().last().unwrap().offset, MIB as u64 - 192, "close wrote its Checkpoint in the tail");
     fx.sim.fail_while(SimOp::Create, "/main/", std::io::ErrorKind::StorageFull);
     let r = fx.reopen(small_segments());
     assert!(matches!(r, Err(Error::NoSpace)), "{:?}", r.err());

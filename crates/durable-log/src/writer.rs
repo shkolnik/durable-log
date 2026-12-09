@@ -932,10 +932,13 @@ mod tests {
             writer.serve_internal();
             rx.try_recv().expect("a reply")
         };
-        assert_eq!(ask(), InternalReply::Written(FrameAt { segment_id: 1, end_offset: end + 88 }));
+        // A revision 2 `Checkpoint` is 96 bytes. The reserve (192) is still shared by every internal frame here,
+        // so two fit; gate 2 unit B keeps a part of it per kind.
+        assert_eq!(ask(), InternalReply::Written(FrameAt { segment_id: 1, end_offset: end + 96 }));
+        assert_eq!(ask(), InternalReply::Written(FrameAt { segment_id: 1, end_offset: end + 192 }));
         assert_eq!(ask(), InternalReply::NoRoom);
         assert!(shared.failed().is_none());
-        assert_eq!(lock(&shared.book).files[0].written, end + 88);
+        assert_eq!(lock(&shared.book).files[0].written, end + 192);
         drop(writer);
         test_env.threads.wait_all_exited();
     }

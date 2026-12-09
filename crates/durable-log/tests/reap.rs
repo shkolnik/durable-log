@@ -933,7 +933,7 @@ fn secret_bytes_gone_from_all_files_after_reap() {
 #[test]
 fn internal_frames_during_reap_wait_do_not_overfill_main() {
     const FRAME_HEAD: u64 = 28;
-    const RESERVED_TAIL: u64 = 136;
+    const RESERVED_TAIL: u64 = 192;
     const REAP_REF_LEN: u64 = 28;
     let frame_len = |payload: u64| (FRAME_HEAD + payload).next_multiple_of(8);
     let size = options().segment_size;
@@ -996,7 +996,7 @@ fn internal_frames_during_reap_wait_do_not_overfill_main() {
     }
     let frames = fx.cache_frames();
     let r = frames.iter().find(|f| f.kind == ScannedKind::ReapRef && f.seq == seq_of(p)).unwrap();
-    assert_eq!((r.segment, r.offset), (2, 64 + 88), "the ReapRef follows the opening Checkpoint of segment 2");
+    assert_eq!((r.segment, r.offset), (2, 64 + 96), "the ReapRef follows the opening Checkpoint of segment 2");
     let got = fx.read_all();
     assert_eq!(got.last().map(|r| r.position), Some(p));
     assert!(got.last().unwrap().bytes == expected);

@@ -1,0 +1,16 @@
+# v1 fixture full-segment: index len class status position
+tag 14
+0 19 durable visible g1.1
+1 210 durable visible g1.2
+2 19 durable visible g1.3
+3 90 durable visible g1.4
+4 113 durable visible g1.5
+5 33 durable visible g1.6
+6 181 durable visible g1.7
+7 4 durable visible g1.8
+8 73 durable visible g1.9
+9 98 durable visible g1.10
+10 307200 durable visible g1.11
+11 307200 durable visible g1.12
+12 307200 durable visible g1.13
+13 125388 durable visible g1.14

@@ -24,6 +24,17 @@ pub struct InspectReport {
     pub last: Option<Position>,
     /// Damage, leftovers and inconsistencies, one line each, with path and byte offset.
     pub problems: Vec<String>,
+    /// `(id, version)` of every main segment with a valid header: the format version of the build that prepared
+    /// the file (1 for v1, 2 for this revision).
+    pub header_versions: Vec<(u64, u16)>,
+    /// Open marks (`Checkpoint` frames with seq 2) in the valid prefix.
+    pub open_marks: u64,
+    /// Close marks (`Checkpoint` frames with seq 1) in the valid prefix.
+    pub close_marks: u64,
+    /// `Withdrawn` frames in the valid prefix: positions given to an observer that panicked.
+    pub withdrawn: u64,
+    /// `Trimmed` frames in the valid prefix.
+    pub trimmed: u64,
 }
 
 /// One segment file.
@@ -66,6 +77,7 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
         return Err(Error::UnsupportedFormat { path: dir.to_path_buf(), detail: "no generations file".into() });
     }
     let rec = recover(env, dir, Mode::Inspect)?;
+    let header_versions = rec.segments.iter().filter_map(|s| Some((s.id, s.version?))).collect();
     let mut segments: Vec<SegmentReport> = rec
         .segments
         .into_iter()
@@ -88,6 +100,11 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
         certified,
         last: rec.last,
         problems: rec.problems,
+        header_versions,
+        open_marks: rec.counts.open_marks,
+        close_marks: rec.counts.close_marks,
+        withdrawn: rec.counts.withdrawn,
+        trimmed: rec.counts.trimmed,
     })
 }
 

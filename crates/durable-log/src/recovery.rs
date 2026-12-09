@@ -12,8 +12,8 @@ use crate::env::Env;
 use crate::error::{CorruptDetail, Error, Result};
 use crate::failpoint::hit;
 use crate::format::frame::{
-    CLOSE_MARK, CheckpointState, FRAME_HEAD, FrameKind, HeadParse, Payload, PayloadParse, ReapRef, check_frame,
-    decode_payload, frame_len, parse_head,
+    CLOSE_MARK, CheckpointState, FRAME_HEAD, FrameKind, HeadParse, OPEN_MARK, Payload, PayloadParse, ReapRef,
+    check_frame, decode_payload, frame_len, parse_head,
 };
 use crate::format::generations::Generations;
 use crate::format::header::{Activation, HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
@@ -40,7 +40,7 @@ pub(crate) struct Recovered {
     /// The highest certified state found: position and frame end, plus the maxima of `reaped_through`,
     /// `next_reap_id` and the clock reading.
     pub certified: CheckpointState,
-    /// The last record in the valid prefix.
+    /// The last position of the valid prefix: a record, or a position withdrawn after an observer panic.
     pub last: Option<Position>,
     /// E, the end of the valid prefix. `{0, 0}` when no segment survives.
     pub end: FrameAt,
@@ -64,11 +64,15 @@ pub(crate) struct Recovered {
     /// `(id, size)` of the valid spares after E's segment, for a clean open to keep.
     #[expect(dead_code, reason = "gate 2 unit D uses it")]
     pub later_spares: Vec<(u64, u64)>,
-    /// The highest `Trimmed.through` or `trimmed_through` in the valid prefix. Always 0 until gate 3.
+    /// The highest `Trimmed.through` or `trimmed_through` in the valid prefix (spec 8.4). Nothing writes a trim
+    /// before gate 3.
     #[expect(dead_code, reason = "gate 3 uses it")]
     pub trimmed_through: u64,
     /// Inspect mode only.
     pub problems: Vec<String>,
+    /// Marks, `Withdrawn` and `Trimmed` frames in the valid prefix. Complete in inspect mode, where the walk starts
+    /// at segment 1.
+    pub counts: FrameCounts,
     /// The seq the next record gets.
     pub next_seq: u64,
     /// The highest generation in any frame or segment header read (spec 5.5).
@@ -119,6 +123,17 @@ pub(crate) struct SegInfo {
     pub frames: u64,
     pub first: Option<Position>,
     pub last: Option<Position>,
+    /// The header's format version, if the header is valid.
+    pub version: Option<u16>,
+}
+
+/// Frames of the valid prefix the inspector counts (spec 14).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct FrameCounts {
+    pub open_marks: u64,
+    pub close_marks: u64,
+    pub withdrawn: u64,
+    pub trimmed: u64,
 }
 
 /// A main segment's header as read in step 3.
@@ -136,6 +151,8 @@ struct Seg {
     file: Arc<dyn StorageFile>,
     size: u64,
     head: Head,
+    /// The header's format version, if it is valid.
+    version: Option<u16>,
 }
 
 /// A reap segment's header as read before the walk. Judged after it, against the final `reaped_through`.
@@ -265,6 +282,7 @@ fn raise(cert: &mut CheckpointState, s: &CheckpointState) {
     cert.reaped_through = cert.reaped_through.max(s.reaped_through);
     cert.next_reap_id = cert.next_reap_id.max(s.next_reap_id);
     cert.clock_reading = cert.clock_reading.max(s.clock_reading);
+    cert.trimmed_through = cert.trimmed_through.max(s.trimmed_through);
 }
 
 /// "Nothing certified": position (0, 0), where segment 1's frames begin.
@@ -496,8 +514,9 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         clean_close: end.is_some() && walk.closed,
         tail: TailState::Crash(CrashReason::NoCloseMark),
         later_spares: Vec::new(),
-        trimmed_through: 0,
+        trimmed_through: cert.trimmed_through,
         problems: ctx.problems,
+        counts: walk.frame_counts,
         next_seq,
         max_generation,
         segments,
@@ -550,6 +569,7 @@ fn read_headers(env: &Env, main_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ctx
         let file = storage.open(&path, open_mode).map_err(io_err(&path))?;
         let size = file.len().map_err(io_err(&path))?;
         let mut head = Head::Damaged;
+        let mut version = None;
         if size >= HEADER_LEN {
             let mut b = [0u8; HEADER_LEN as usize];
             file.read_exact_at(&mut b, 0).map_err(io_err(&path))?;
@@ -559,12 +579,13 @@ fn read_headers(env: &Env, main_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ctx
                 }
                 HeaderParse::Valid(h) if h.kind == SegmentKind::Main && h.id == id => {
                     head = h.activation.map_or(Head::Spare, Head::Active);
+                    version = Some(h.version);
                 }
                 HeaderParse::UnsupportedVersion(v) => ctx.unsupported(&path, format!("segment format version {v}"))?,
                 _ => {}
             }
         }
-        segs.insert(id, Seg { id, path, file, size, head });
+        segs.insert(id, Seg { id, path, file, size, head, version });
     }
     Ok(segs)
 }
@@ -722,8 +743,8 @@ fn opening_state(s: &Seg, salt: u64, ctx: &mut Ctx) -> Result<Option<CheckpointS
         PayloadParse::Ok(Payload::Checkpoint(state)) => Ok(Some(state)),
         PayloadParse::Ok(Payload::GenerationStart(g)) => Ok(Some(g.state)),
         PayloadParse::Ok(_) => Ok(None),
-        PayloadParse::Unsupported(_) => {
-            ctx.unsupported(&s.path, format!("frame kind {kind} with {len} payload bytes at offset {off}"))?;
+        PayloadParse::Unsupported(why) => {
+            ctx.unsupported(&s.path, format!("frame kind {kind} with {len} payload bytes at offset {off}: {why}"))?;
             Ok(None)
         }
     }
@@ -753,6 +774,8 @@ struct Walk {
     counts: BTreeMap<u64, Counts>,
     /// The last frame accepted is a `Checkpoint` with `CLOSE_MARK`: the previous run closed cleanly (spec 9).
     closed: bool,
+    /// Marks, `Withdrawn` and `Trimmed` frames accepted, for the inspector.
+    frame_counts: FrameCounts,
 }
 
 /// How a segment's frames ended.
@@ -777,6 +800,7 @@ impl Walk {
             gs_seen: Vec::new(),
             counts: BTreeMap::new(),
             closed: false,
+            frame_counts: FrameCounts::default(),
         }
     }
 
@@ -789,9 +813,19 @@ impl Walk {
         // The start segment may open with a `GenerationStart` of its own header's generation.
         let mut need_gs: Option<u64> = None;
         let mut first_of_walk = true;
+        // Where the segment before ended, while the walk tries to enter one an open made.
+        let mut before = None;
         loop {
             let seg = &segs[&id];
             let ended = self.segment(seg, &mut need_gs, &mut first_of_walk, ctx)?;
+            if need_gs.is_some()
+                && let Some(prev) = before
+            {
+                // Spec 8.4: a segment of a later generation was made by an open, and the walk enters it only
+                // through a valid `GenerationStart` as its first frame. Without one (the open crashed before it
+                // was written), the walk ends in the segment before. Nothing of this segment was accepted.
+                return Ok(prev);
+            }
             let (off, clean) = match ended {
                 SegEnd::Clean(off) => (off, true),
                 SegEnd::Stop(off) => (off, false),
@@ -806,6 +840,7 @@ impl Walk {
                 {
                     if a.generation > self.cur_gen {
                         need_gs = Some(a.generation);
+                        before = Some(FrameAt { segment_id: id, end_offset: off });
                     }
                     id += 1;
                     continue;
@@ -851,9 +886,13 @@ impl Walk {
                 ctx.unsupported(&seg.path, format!("frame codec {codec} at offset {off}"))?;
                 return Ok(SegEnd::Stop(off));
             }
-            let PayloadParse::Ok(payload) = decode_payload(kind, payload) else {
-                ctx.unsupported(&seg.path, format!("frame kind {kind} with {len} payload bytes at offset {off}"))?;
-                return Ok(SegEnd::Stop(off));
+            let payload = match decode_payload(kind, payload) {
+                PayloadParse::Ok(payload) => payload,
+                PayloadParse::Unsupported(why) => {
+                    let detail = format!("frame kind {kind} with {len} payload bytes at offset {off}: {why}");
+                    ctx.unsupported(&seg.path, detail)?;
+                    return Ok(SegEnd::Stop(off));
+                }
             };
             self.max_gen = self.max_gen.max(generation);
             let end = off + frame_len(len as usize) as u64;
@@ -866,20 +905,30 @@ impl Walk {
                     generation == g.generation
                         && g.first_seq == next_seq
                         && higher
-                        // At least the generation in this segment's header, not exactly it: an open can crash
-                        // after activating a new spare for generation G but before its `GenerationStart` reaches
-                        // disk; the next open resumes that segment and writes G + 1 there.
+                        // At least the generation in this segment's header (spec 8.4).
                         && need_gs.is_none_or(|want| want <= g.generation)
                 }
                 _ if need_gs.is_some() => false,
-                Payload::Record(_) | Payload::ReapRef(_) => generation == self.cur_gen && seq == next_seq,
+                // `Withdrawn` holds an issued position: it takes part in the seq rule like a record.
+                Payload::Record(_) | Payload::ReapRef(_) | Payload::Withdrawn => {
+                    generation == self.cur_gen && seq == next_seq
+                }
                 _ => generation == self.cur_gen,
             };
             if !ok {
                 return Ok(SegEnd::Stop(off));
             }
             *first_of_walk = false;
-            self.closed = matches!(payload, Payload::Checkpoint(_)) && seq == CLOSE_MARK;
+            let checkpoint = matches!(payload, Payload::Checkpoint(_));
+            self.closed = checkpoint && seq == CLOSE_MARK;
+            let fc = &mut self.frame_counts;
+            match payload {
+                Payload::Checkpoint(_) if seq == CLOSE_MARK => fc.close_marks += 1,
+                Payload::Checkpoint(_) if seq == OPEN_MARK => fc.open_marks += 1,
+                Payload::Withdrawn => fc.withdrawn += 1,
+                Payload::Trimmed(_) => fc.trimmed += 1,
+                _ => {}
+            }
             let counts = self.counts.entry(seg.id).or_default();
             counts.frames += 1;
             match payload {
@@ -905,8 +954,15 @@ impl Walk {
                     *need_gs = None;
                     self.gs_seen.push((g.generation, g.first_seq));
                 }
-                // Never decoded yet (gate 2 unit A); skipped like an internal frame.
-                Payload::Withdrawn | Payload::Trimmed(_) => {}
+                // No record has the position, but it was issued: the next seq follows it, and it counts as the
+                // last position of the prefix.
+                Payload::Withdrawn => {
+                    self.last = Some(Position::new(Generation::new(generation), seq));
+                    self.next_seq = Some(seq + 1);
+                }
+                Payload::Trimmed(t) => {
+                    self.cert.trimmed_through = self.cert.trimmed_through.max(t.through);
+                }
             }
             off = end;
         }
@@ -1107,7 +1163,8 @@ fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt) -> Vec<SegInfo>
                 Head::Spare => "spare",
                 Head::Damaged => "damaged",
             };
-            SegInfo { path: s.path.clone(), id: s.id, state, frames: c.frames, first: c.first, last: c.last }
+            let (frames, first, last, version) = (c.frames, c.first, c.last, s.version);
+            SegInfo { path: s.path.clone(), id: s.id, state, frames, first, last, version }
         })
         .collect()
 }

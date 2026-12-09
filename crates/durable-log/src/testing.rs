@@ -14,6 +14,8 @@ pub enum ScannedKind {
     Checkpoint,
     Reaped,
     GenerationStart,
+    Withdrawn,
+    Trimmed,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -40,6 +42,8 @@ pub fn scan_main(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<Scann
                 k if k == FrameKind::Checkpoint as u8 => ScannedKind::Checkpoint,
                 k if k == FrameKind::Reaped as u8 => ScannedKind::Reaped,
                 k if k == FrameKind::GenerationStart as u8 => ScannedKind::GenerationStart,
+                k if k == FrameKind::Withdrawn as u8 => ScannedKind::Withdrawn,
+                k if k == FrameKind::Trimmed as u8 => ScannedKind::Trimmed,
                 // An unknown kind ends the segment, like an invalid head.
                 _ => break,
             };
@@ -163,6 +167,51 @@ pub fn cached_reap_handles(journal: &crate::Journal) -> Vec<u64> {
     journal.inner.read.cached(crate::format::header::SegmentKind::Reap)
 }
 
+/// A simulated disk holding a fixture's files (`tests/fixtures/v1/README.md`), in its page cache and on its disk.
+///
+/// The format is a list of entries, each `name_len u16 | name | file_len u64 | extent_count u32 | (offset u64, len
+/// u32, bytes)*`, little-endian; a name ending in `/` is a directory. Every byte outside the extents is zero.
+/// Panics on a malformed fixture: this is test-only input.
+pub fn load_fixture(bytes: &[u8]) -> std::sync::Arc<crate::storage::SimStorage> {
+    let sim = crate::storage::SimStorage::new();
+    let rest = std::cell::Cell::new(bytes);
+    let take = |n: usize| {
+        let (out, tail) = rest.get().split_at(n);
+        rest.set(tail);
+        out
+    };
+    let mut dirs = Vec::new();
+    while !rest.get().is_empty() {
+        let name_len = u16::from_le_bytes(take(2).try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(take(name_len)).expect("fixture: a UTF-8 name").to_string();
+        let file_len = u64::from_le_bytes(take(8).try_into().unwrap());
+        let extents = u32::from_le_bytes(take(4).try_into().unwrap());
+        if let Some(dir) = name.strip_suffix('/') {
+            assert_eq!((file_len, extents), (0, 0), "fixture: directory {name} with contents");
+            sim.create_dir(Path::new(dir)).expect("fixture: create_dir");
+            dirs.push(dir.to_string());
+            continue;
+        }
+        let mut content = vec![0u8; usize::try_from(file_len).unwrap()];
+        for _ in 0..extents {
+            let offset = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+            content[offset..offset + len].copy_from_slice(take(len));
+        }
+        let file = sim.open(Path::new(&name), OpenMode::CreateNew).expect("fixture: create");
+        file.write_all_at(&content, 0).expect("fixture: write");
+        file.sync_data().expect("fixture: sync");
+    }
+    // Each directory and its parent, so every name is durable too.
+    for dir in &dirs {
+        let dir = Path::new(dir);
+        for d in [dir.parent().unwrap_or(dir), dir] {
+            sim.sync_dir(d).expect("fixture: sync_dir");
+        }
+    }
+    sim
+}
+
 /// A valid main frame for [`overwrite_main_frame`].
 #[derive(Clone, Copy, Debug)]
 pub enum TestFrame<'a> {
@@ -171,9 +220,14 @@ pub enum TestFrame<'a> {
         seq: u64,
         bytes: &'a [u8],
     },
-    /// A `Checkpoint` with every field 0. Its frame is as long as a record frame with a 56-byte payload.
+    /// A `Checkpoint` with every field 0. Its frame is as long as a record frame with a 64-byte payload (96 bytes).
     Checkpoint {
         generation: u64,
+    },
+    /// A `Withdrawn` frame (empty payload, 32 bytes).
+    Withdrawn {
+        generation: u64,
+        seq: u64,
     },
     /// A `ReapRef`. Its frame is as long as every other `ReapRef` frame.
     ReapRef {
@@ -202,6 +256,7 @@ pub fn overwrite_main_frame(
         TestFrame::Checkpoint { generation } => {
             MainFrame { generation, seq: 0, payload: Payload::Checkpoint(CheckpointState::default()) }
         }
+        TestFrame::Withdrawn { generation, seq } => MainFrame { generation, seq, payload: Payload::Withdrawn },
         TestFrame::ReapRef { generation, seq, reap_id, offset, len, expiry } => {
             let r = crate::format::frame::ReapRef { reap_id, offset, len, expiry };
             MainFrame { generation, seq, payload: Payload::ReapRef(r) }
@@ -289,7 +344,7 @@ mod tests {
             ]
         );
         assert_eq!(frames[1].payload, b"hello");
-        assert_eq!(frames[0].payload.len(), 56);
+        assert_eq!(frames[0].payload.len(), 64);
         assert_eq!(frames[2].payload.len(), 16);
     }
 

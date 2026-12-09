@@ -359,13 +359,13 @@ fn record_out_of_seq_order_is_corrupt() {
 fn frames_ending_before_the_last_visible_record_are_corrupt() {
     let fx = open(16, small_segments());
     let want = fx.append_many(16, 5);
-    let last = fx.append(vec![7; 56]);
+    let last = fx.append(vec![7; 64]);
     let victim = fx.cache_frames().into_iter().find(|f| f.kind == ScannedKind::Record && f.seq == 6).unwrap();
     // The last visible record's frame becomes a valid `Checkpoint` of the same length: the frames now end one
     // record early, with nothing else wrong.
     let frame = TestFrame::Checkpoint { generation: victim.generation };
     let len = overwrite_main_frame(&*fx.sim, dir(), victim.segment, victim.offset, frame).unwrap();
-    assert_eq!(len, frame_len(56));
+    assert_eq!(len, frame_len(64));
     for start in [Start::Beginning, Start::At(last), Start::After(want[4].0)] {
         match fx.journal.read(start, Limits::default()) {
             Err(Error::Corrupt(d)) => {
