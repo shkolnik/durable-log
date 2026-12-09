@@ -98,7 +98,8 @@ Execution is subagent-driven. The coordinator does unit 0 and the merges; it wri
    - `shellcheck` on every changed script, `actionlint` if the workflow changed
    - the gate's long-run command.
 4. **Teeth:** for every row of the gate's teeth table, put the bug into production code, run the named test, keep
-   the failing output, revert. Results go into the pull request body.
+   the failing output, revert. Results go into the pull request body. Run each test with
+   `--features fault-injection`: many test modules compile only with it, and without it a row passes with 0 tests.
 5. **Review:** a fresh reviewer agent on the most capable model reads the spec sections, the gate's units
    and the diff, with the gate's review question. Fix; re-review until no blocker or major finding remains.
 6. **Independent verification:** another agent, from a clean clone of the gate branch, re-runs the gate checks and
