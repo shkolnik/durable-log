@@ -109,6 +109,26 @@ impl Generations {
         Ok(())
     }
 
+    /// The seq `Start::AtOrAfter(p)` starts at (spec 10), before the trim floor and the visible end apply. `None`
+    /// when p's generation is above every entry.
+    ///
+    /// With `f(i)` the first seq of generation `i`: a generation not in the table maps to `f` of the lowest one
+    /// above it; a seq below `f(g)` to `f(g)`; a seq at or above the next generation's first seq (a lost tail) to
+    /// that first seq; any other seq to itself.
+    pub(crate) fn at_or_after_target(&self, p: Position) -> Option<u64> {
+        let (g, s) = p.parts();
+        // Entries are strictly increasing by generation: this is the entry for g, or the lowest one above it.
+        let i = self.entries.partition_point(|e| e.generation < g);
+        let entry = self.entries.get(i)?;
+        if entry.generation != g || s < entry.first_seq {
+            return Some(entry.first_seq);
+        }
+        match self.entries.get(i + 1) {
+            Some(next) if s >= next.first_seq => Some(next.first_seq),
+            _ => Some(s),
+        }
+    }
+
     /// Unknown: no entry for the generation, seq below its first seq, or (last entry) seq at or above
     /// `current_next_seq`. Lost: a next entry exists and seq is at or above its first seq; `ended_at` is
     /// `(g, next.first_seq - 1)`, or `None` when that is below g's first seq. Otherwise Survived.
@@ -473,5 +493,50 @@ mod tests {
         // Unknown future seq in the current generation.
         assert_eq!(g.classify(pos(4, 120), 120), PosClass::Unknown);
         assert_eq!(g.classify(pos(4, u64::MAX), 120), PosClass::Unknown);
+    }
+
+    #[test]
+    fn at_or_after_unknown_generation_between() {
+        // A healthy journal has no hole in its table; the mapping still goes to the next generation that exists.
+        let g = Generations { salt: SALT, entries: vec![entry(1, 1), entry(3, 50)], torn_tail: false };
+        assert_eq!(g.at_or_after_target(Position::from_parts(2, 7)), Some(50));
+        assert_eq!(g.at_or_after_target(Position::from_parts(2, u64::MAX)), Some(50));
+        assert_eq!(g.at_or_after_target(Position::from_parts(2, 0)), Some(50));
+    }
+
+    #[test]
+    fn at_or_after_target_cases() {
+        let pos = |g, s| Position::from_parts(g, s);
+        // As in `classify_cases`: generation 2 lost seqs 101.., generation 3 kept nothing, generation 4 is current.
+        let g = Generations {
+            salt: SALT,
+            entries: vec![entry(1, 1), entry(2, 50), entry(3, 101), entry(4, 101)],
+            torn_tail: false,
+        };
+        // Survived: the seq itself.
+        assert_eq!(g.at_or_after_target(pos(1, 1)), Some(1));
+        assert_eq!(g.at_or_after_target(pos(1, 49)), Some(49));
+        assert_eq!(g.at_or_after_target(pos(2, 100)), Some(100));
+        // Below the generation's first seq: its first seq.
+        assert_eq!(g.at_or_after_target(pos(1, 0)), Some(1));
+        assert_eq!(g.at_or_after_target(pos(2, 5)), Some(50));
+        assert_eq!(g.at_or_after_target(pos(4, 0)), Some(101));
+        // A lost tail: the next generation's first seq.
+        assert_eq!(g.at_or_after_target(pos(1, 50)), Some(50));
+        assert_eq!(g.at_or_after_target(pos(2, 103)), Some(101));
+        assert_eq!(g.at_or_after_target(pos(3, 101)), Some(101));
+        assert_eq!(g.at_or_after_target(pos(3, u64::MAX)), Some(101));
+        // The current generation: the seq, also beyond the end (the visible end applies later).
+        assert_eq!(g.at_or_after_target(pos(4, 101)), Some(101));
+        assert_eq!(g.at_or_after_target(pos(4, u64::MAX)), Some(u64::MAX));
+        // Below every generation: the first one.
+        assert_eq!(g.at_or_after_target(pos(0, 0)), Some(1));
+        assert_eq!(g.at_or_after_target(pos(0, u64::MAX)), Some(1));
+        // Above every generation: none.
+        assert_eq!(g.at_or_after_target(pos(5, 0)), None);
+        assert_eq!(g.at_or_after_target(pos(u64::MAX, u64::MAX)), None);
+        // An empty table.
+        let empty = Generations { salt: SALT, entries: vec![], torn_tail: false };
+        assert_eq!(empty.at_or_after_target(pos(0, 0)), None);
     }
 }

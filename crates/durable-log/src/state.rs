@@ -73,6 +73,9 @@ pub(crate) struct Book {
     pub visible_pos: Option<Position>,
     pub visible_at: FrameAt,
     pub unsynced_bytes: u64,
+    /// Monotonic time of the oldest record write that no certifying capture has covered (spec 6.4, R16). Set by
+    /// the writer when empty; taken by a capture that leads to a certify.
+    pub oldest_uncertified: Option<Duration>,
 }
 
 /// Where a frame ends: segment id and the byte offset just past it.
@@ -266,6 +269,8 @@ pub(crate) struct Shared {
     /// Close step 3: the sync thread's final pass is done. Set by the sync thread, then it sends `Wake`. Also set
     /// when the sync thread exits for any other reason (failure or panic), so the writer never waits for it.
     pub sync_done: AtomicBool,
+    /// Monotonic nanos of the last `Checkpoint` the writer wrote; 0 = none yet (R13).
+    pub last_checkpoint_at: AtomicU64,
     pub counters: Counters,
 }
 
@@ -276,6 +281,13 @@ pub(crate) struct Counters {
     pub appends: AtomicU64,
     pub spare_waits: AtomicU64,
     pub skipped_checkpoints: AtomicU64,
+    /// Sync pass time (R16), from the capture to the end of the pass's last `sync_data`.
+    pub sync_nanos_total: AtomicU64,
+    pub sync_nanos_max: AtomicU64,
+    /// Certifying passes and their exposure: oldest uncertified write to the publish of `durable` (R16).
+    pub certifies: AtomicU64,
+    pub exposure_nanos_total: AtomicU64,
+    pub exposure_nanos_max: AtomicU64,
 }
 
 /// Synced offsets per file, for internal waiters (the reaper) that wait for an offset, not a position.
@@ -344,6 +356,7 @@ impl Shared {
                 visible_pos: None,
                 visible_at: FrameAt::default(),
                 unsynced_bytes: 0,
+                oldest_uncertified: None,
             }),
             sync_kick: Kick::new(),
             synced: Synced::default(),
@@ -357,6 +370,7 @@ impl Shared {
             main_full: AtomicBool::new(false),
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),
+            last_checkpoint_at: AtomicU64::new(0),
             counters: Counters::default(),
         })
     }

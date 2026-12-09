@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::env::Env;
 use crate::error::{Error, FailCause, Result};
 use crate::format::frame::frame_len;
 use crate::format::generations::{Generations, PosClass};
 use crate::format::header::HEADER_LEN;
+use crate::fsclass::FsClass;
 use crate::options::Options;
 use crate::position::{Generation, Position};
 use crate::preparer::{Preparer, SpareError};
@@ -39,6 +41,8 @@ pub struct Info {
     pub generation: Generation,
     /// The filesystem type holding the journal, if known.
     pub fs_type: Option<String>,
+    /// The class of that filesystem.
+    pub fs_class: FsClass,
     /// Times the writer waited for a spare segment.
     pub spare_waits: u64,
     /// Sync passes completed since open.
@@ -47,6 +51,15 @@ pub struct Info {
     pub appends: u64,
     /// `Checkpoint` frames skipped for lack of room.
     pub skipped_checkpoints: u64,
+    /// Total and longest sync pass time: from the capture to the end of the pass's last `fdatasync`.
+    pub sync_time_total: Duration,
+    pub sync_time_max: Duration,
+    /// Passes that certified a new durable position.
+    pub certifies: u64,
+    /// Total and longest exposure: for each certifying pass, how long its oldest record was visible but not
+    /// durable.
+    pub exposure_total: Duration,
+    pub exposure_max: Duration,
 }
 
 /// What every `Journal` clone shares.
@@ -66,6 +79,7 @@ pub(crate) struct Inner {
     pub env: Env,
     pub dir: PathBuf,
     pub fs_type: Option<String>,
+    pub fs_class: FsClass,
     /// Fed by the threads as they exit; holds `LOCK` until the last one is gone. Every `close` waits on it.
     pub exits: Arc<ThreadExits>,
     /// Shared with the reaper, which evicts handles of segments it removes.
@@ -168,14 +182,7 @@ impl Journal {
     /// issued.
     pub async fn wait_durable(&self, position: Position) -> Result<()> {
         let inner = &self.inner;
-        let visible_next = match inner.shared.visible.borrow().last {
-            Some(last) if last.generation() == inner.generation => last.seq() + 1,
-            _ => inner.generations.entries.last().map_or(1, |e| e.first_seq),
-        };
-        // A position an observer holds may not be visible yet; it is issued all the same.
-        let offered = inner.shared.offered.load(Ordering::SeqCst);
-        let next_seq = if offered > 0 { visible_next.max(offered + 1) } else { visible_next };
-        match inner.generations.classify(position, next_seq) {
+        match crate::visible::classify_position(inner, position) {
             PosClass::Unknown => return Err(Error::UnknownPosition(position)),
             PosClass::Lost { ended_at } => {
                 return Err(Error::PositionLost { position, generation_ended_at: ended_at });
@@ -234,10 +241,16 @@ impl Journal {
         Info {
             generation: inner.generation,
             fs_type: inner.fs_type.clone(),
+            fs_class: inner.fs_class,
             spare_waits: c.spare_waits.load(Ordering::Relaxed),
             syncs: c.syncs.load(Ordering::Relaxed),
             appends: c.appends.load(Ordering::Relaxed),
             skipped_checkpoints: c.skipped_checkpoints.load(Ordering::Relaxed),
+            sync_time_total: Duration::from_nanos(c.sync_nanos_total.load(Ordering::Relaxed)),
+            sync_time_max: Duration::from_nanos(c.sync_nanos_max.load(Ordering::Relaxed)),
+            certifies: c.certifies.load(Ordering::Relaxed),
+            exposure_total: Duration::from_nanos(c.exposure_nanos_total.load(Ordering::Relaxed)),
+            exposure_max: Duration::from_nanos(c.exposure_nanos_max.load(Ordering::Relaxed)),
         }
     }
 

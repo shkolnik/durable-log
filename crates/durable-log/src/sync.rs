@@ -88,15 +88,24 @@ struct Captured {
 /// final pass) it always asks for a `Checkpoint`, marked as the close. False when the journal failed and the thread
 /// must exit.
 fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool, close: bool) -> bool {
-    let (position, at, files) = {
-        let book = lock(&shared.book);
+    // Consumed before the capture, so the capture knows whether it leads to a certify. A request set later also
+    // kicked, so the next wake sees it.
+    let wanted = shared.checkpoint_wanted.swap(false, Ordering::SeqCst);
+    // Only this thread publishes `durable`, so it cannot move between here and the publish below.
+    let durable = shared.durable.borrow().durable;
+    let (position, at, files, started, note) = {
+        let mut book = lock(&shared.book);
         let files: Vec<Captured> = book
             .files
             .iter()
             .filter(|f| f.written > f.synced)
             .map(|f| Captured { kind: f.kind, id: f.id, file: f.file.clone(), written: f.written })
             .collect();
-        (book.visible_pos, book.visible_at, files)
+        let position = book.visible_pos;
+        // Spec 6.4 (R16): only a capture that leads to a certify takes the exposure note. A kick-only pass, or one
+        // with nothing new to certify, leaves it for the next certifying capture.
+        let note = if (certify || wanted) && position > durable { book.oldest_uncertified.take() } else { None };
+        (position, book.visible_at, files, env.clock.now(), note)
     };
 
     if !files.is_empty() {
@@ -112,19 +121,22 @@ fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool, close:
         if !sync_kind(shared, &files, SegmentKind::Main) {
             return false;
         }
-        shared.counters.syncs.fetch_add(1, Ordering::Relaxed);
+        // Pass time: from the capture to the end of the last `sync_data` (spec 6.4, D8).
+        let c = &shared.counters;
+        let took = nanos(env.clock.now().saturating_sub(started));
+        c.syncs.fetch_add(1, Ordering::Relaxed);
+        c.sync_nanos_total.fetch_add(took, Ordering::Relaxed);
+        c.sync_nanos_max.fetch_max(took, Ordering::Relaxed);
         record_synced(shared, &files);
         // The pass is done with the files. Let go of their handles before anything is published, so a barrier
         // that returns knows this pass holds no handle on a segment the book has dropped.
         drop(files);
     }
 
-    let wanted = shared.checkpoint_wanted.swap(false, Ordering::SeqCst);
     if !certify && !wanted {
         // Woken only to sync an internal frame: no new `Checkpoint`, no publish (spec 5.4).
         return true;
     }
-    let durable = shared.durable.borrow().durable;
     if position <= durable && !wanted && !close {
         return true;
     }
@@ -134,8 +146,22 @@ fn pass(shared: &Shared, env: &Env, writer: &WriterHandle, certify: bool, close:
     if let Err(e) = hit(&env.failpoints, "sync.before_publish") {
         return fail(shared, "sync failed before publish".into(), e);
     }
-    publish(shared, position);
+    publish(shared, position, || {
+        // A certify: its exposure runs from the oldest record write its capture covered to this publish (R16).
+        let c = &shared.counters;
+        c.certifies.fetch_add(1, Ordering::Relaxed);
+        if let Some(note) = note {
+            let exposure = nanos(env.clock.now().saturating_sub(note));
+            c.exposure_nanos_total.fetch_add(exposure, Ordering::Relaxed);
+            c.exposure_nanos_max.fetch_max(exposure, Ordering::Relaxed);
+        }
+    });
     true
+}
+
+/// Nanoseconds in `d`, saturating.
+fn nanos(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// `sync_data` every captured file of `kind`. False on failure (the journal is then failed).
@@ -186,16 +212,18 @@ fn checkpoint(shared: &Shared, writer: &WriterHandle, req: CheckpointReq) -> boo
 ///
 /// `Shared::fail` sets the lifecycle first and `durable.failed` after, so both are checked. The lifecycle is read
 /// inside the watch's write lock (`fail` never holds the lifecycle lock while it takes that one): a failure either
-/// comes after this publish, or this publish sees it.
-fn publish(shared: &Shared, position: Option<Position>) {
+/// comes after this publish, or this publish sees it. `on_publish` runs inside that lock when `durable` moves, so
+/// whoever sees the new `durable` also sees what it records. True if `durable` moved.
+fn publish(shared: &Shared, position: Option<Position>, on_publish: impl FnOnce()) -> bool {
     shared.durable.send_if_modified(|d| {
         if d.failed.is_none() && shared.failed().is_none() && position > d.durable {
             d.durable = position;
+            on_publish();
             true
         } else {
             false
         }
-    });
+    })
 }
 
 fn fail(shared: &Shared, what: String, source: std::io::Error) -> bool {
@@ -334,8 +362,20 @@ mod tests {
             Rig { sim, clock, counting, env, shared, writer, events, sync: Some(sync), stub: Some(stub) }
         }
 
+        /// With `seq`, a record write: it sets the exposure note if it is empty, as the writer does.
         fn append(&self, kind: SegmentKind, len: u64, seq: Option<u64>) {
+            if seq.is_some() {
+                lock(&self.shared.book).oldest_uncertified.get_or_insert(self.clock.now());
+            }
             append_bytes(&self.shared, kind, len, seq);
+        }
+
+        fn counter(&self, c: impl Fn(&crate::state::Counters) -> &AtomicU64) -> u64 {
+            c(&self.shared.counters).load(Ordering::SeqCst)
+        }
+
+        fn nanos(&self, c: impl Fn(&crate::state::Counters) -> &AtomicU64) -> Duration {
+            Duration::from_nanos(self.counter(c))
         }
 
         /// Wakes the sync with a certify reason, as a barrier does.
@@ -651,12 +691,12 @@ mod tests {
     #[test]
     fn publish_refuses_once_lifecycle_failed() {
         let shared = new_shared();
-        publish(&shared, pos(1));
+        assert!(publish(&shared, pos(1), || {}));
         assert_eq!(shared.durable.borrow().durable, pos(1));
         let cause = Arc::new(FailCause { what: "in flight".into(), path: None, source: None });
         *lock(&shared.lifecycle) = Lifecycle::Failed(cause);
         assert!(shared.durable.borrow().failed.is_none());
-        publish(&shared, pos(3));
+        assert!(!publish(&shared, pos(3), || {}));
         assert_eq!(shared.durable.borrow().durable, pos(1), "durable advanced after the journal failed");
     }
 
@@ -751,6 +791,76 @@ mod tests {
         rig.no_events();
         assert_eq!(rig.sync_count(), syncs);
         assert_eq!(rig.durable(), pos(1));
+        rig.finish();
+    }
+
+    /// R16: a pass runs from its capture to the end of its last `sync_data`. Woken by a barrier 40 ms after a tick,
+    /// held after the capture while the clock moves 250 ms: the pass took 250 ms, not 290.
+    #[test]
+    fn sync_time_equals_held_time() {
+        let rig = Rig::start(written());
+        rig.tick(INTERVAL);
+        rig.tick(Duration::from_millis(40));
+        let fp = &rig.env.failpoints;
+        fp.set("sync.after_capture", FailAction::Hold, 0);
+        rig.append(SegmentKind::Main, 40, Some(1));
+        rig.kick();
+        fp.wait_until_held("sync.after_capture");
+        let sleepers = rig.clock.sleepers();
+        // No sleeper is due: `advance` wakes nothing.
+        rig.clock.advance(Duration::from_millis(250));
+        assert_eq!(rig.clock.sleepers(), sleepers);
+        fp.release("sync.after_capture");
+        wait_for("durable g1.1", || rig.durable() == pos(1));
+        wait_for("the sync thread to park", || rig.clock.sleepers() == 1);
+        assert_eq!(rig.counter(|c| &c.syncs), 1);
+        assert_eq!(rig.nanos(|c| &c.sync_nanos_max), Duration::from_millis(250));
+        assert_eq!(rig.nanos(|c| &c.sync_nanos_total), Duration::from_millis(250));
+        rig.finish();
+    }
+
+    /// R16: `syncs` counts passes that synced at least one file. Ticks and a certify with nothing dirty count none.
+    #[test]
+    fn syncs_counts_only_passes_that_synced_a_file() {
+        let rig = Rig::start(written());
+        for _ in 0..5 {
+            rig.tick(INTERVAL);
+        }
+        rig.shared.checkpoint_wanted.store(true, Ordering::SeqCst);
+        rig.kick();
+        assert_eq!(rig.next_checkpoint().0.position, None);
+        wait_for("the sync thread to park", || rig.clock.sleepers() == 1);
+        assert_eq!(rig.counter(|c| &c.syncs), 0);
+        assert_eq!(rig.nanos(|c| &c.sync_nanos_total), Duration::ZERO);
+        assert_eq!(rig.counter(|c| &c.certifies), 0, "nothing new was certified");
+        rig.append(SegmentKind::Main, 40, Some(1));
+        rig.tick(INTERVAL);
+        assert_eq!(rig.durable(), pos(1));
+        assert_eq!(rig.counter(|c| &c.syncs), 1);
+        assert_eq!(rig.counter(|c| &c.certifies), 1);
+        rig.finish();
+    }
+
+    /// R16: a pass woken only by the writer's kick after an internal frame syncs, but its capture does not take the
+    /// exposure note. The certifying pass 60 ms later counts the exposure from the record's write.
+    #[test]
+    fn kick_only_pass_does_not_restart_exposure() {
+        let rig = Rig::start(written());
+        rig.append(SegmentKind::Main, 40, Some(1));
+        // As the writer kicks after an internal frame: no certify reason.
+        rig.shared.sync_kick.kick();
+        wait_for("the sync", || rig.sync_count() == 1);
+        wait_for("the sync thread to park", || rig.clock.sleepers() == 1);
+        rig.no_events();
+        assert_eq!(rig.durable(), None);
+        // Before the next tick (100 ms).
+        rig.tick(Duration::from_millis(60));
+        rig.kick();
+        assert_eq!(rig.next_checkpoint().0.position, pos(1));
+        wait_for("durable g1.1", || rig.durable() == pos(1));
+        assert_eq!(rig.counter(|c| &c.certifies), 1);
+        assert_eq!(rig.nanos(|c| &c.exposure_nanos_max), Duration::from_millis(60));
+        assert_eq!(rig.nanos(|c| &c.exposure_nanos_total), Duration::from_millis(60));
         rig.finish();
     }
 

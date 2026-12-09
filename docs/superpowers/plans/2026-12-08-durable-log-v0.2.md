@@ -98,7 +98,8 @@ Execution is subagent-driven. The coordinator does unit 0 and the merges; it wri
    - `shellcheck` on every changed script, `actionlint` if the workflow changed
    - the gate's long-run command.
 4. **Teeth:** for every row of the gate's teeth table, put the bug into production code, run the named test, keep
-   the failing output, revert. Results go into the pull request body.
+   the failing output, revert. Results go into the pull request body. Run each test with
+   `--features fault-injection`: many test modules compile only with it, and without it a row passes with 0 tests.
 5. **Review:** a fresh reviewer agent on the most capable model reads the spec sections, the gate's units
    and the diff, with the gate's review question. Fix; re-review until no blocker or major finding remains.
 6. **Independent verification:** another agent, from a clean clone of the gate branch, re-runs the gate checks and
@@ -1244,7 +1245,8 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
     trim unlinks it; after release the batch returns segment 1's records.
   - `no_cached_handle_outlives_a_trim`: `testing::cached_main_handles` (unit 0) holds no id at or below the floor
     after the trim, also when a read raced it.
-  - Gate 1 rows: `at_or_after_in_trimmed_range_starts_at_first_kept`; the trimmed row of
+  - Gate 1 rows: `at_or_after_in_trimmed_range_starts_at_first_kept`; it also guards gate 1's clamp of an `AtOrAfter`
+    target to the first kept segment (`read.rs`), which no gate 1 test can reach (gate 1 review); the trimmed row of
     `made_up_position_is_classified`; trims in `at_or_after_equals_filtered_full_read`.
 - [ ] FAIL, implement, PASS after A is merged. Commit `Reads and positions below the trim floor`.
 
@@ -1286,6 +1288,7 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 | Set the close flag only when the mark was written | `trim_frame_after_a_markless_close_does_not_hang_close` |
 | Drop `synced.wake()` from the sync thread's exit (a guard on v1 code) | `synced_waiter_is_released_when_the_sync_thread_exits` |
 | Leave `activated_at` at 0 in recovery | `trim_older_than_after_reopen_uses_the_header_times` |
+| Drop the `AtOrAfter` clamp to the first kept segment | `at_or_after_in_trimmed_range_starts_at_first_kept` |
 
 Long-run: the gate 2 commands (`crash_sim` with 20,000 seeds, with and without `DLOG_REAPABLE=1`; `crash_process`),
 now with trims in the workload.
@@ -1744,3 +1747,23 @@ Draft 3 (2026-12-08): fixes for the focused re-review of draft 2. Its verdict: n
 | Minor 4. `bench/open-v1` leftovers | `CARGO_TARGET_DIR=target/open-v1`; `git worktree prune` at the start |
 | Minor 5. `#[non_exhaustive]` comment | Says it bites integration tests and the bench |
 | Nits | Gate 5 order is the same in the table, the order line and both unit headers (C with D, after A and B); Q10 names unit 0; the v1 binary writes JSON by hand |
+
+### Gate 1 (2026-12-08)
+
+Built as planned: unit 0, then A to E in parallel worktrees, merged `--no-ff`. All gate checks passed; all 13 teeth
+rows failed as named; a two-generation journal written by the gate branch inspects clean with v1 (`e1162a0`).
+Tokio floor measured at 1.28.0 (1.27.0 does not build: `watch::Receiver::wait_for`); no advisory touches the parts
+the crate uses. Lines against v1: production +330 (plan 370), test +1,545 (plan 820), other +150 (plan 60).
+
+Departures the review accepted: the reaper wakes every `C` with nothing to reap (it writes nothing); `certifies`
+counts publishes that moved `durable`; `checkpoint_wanted` is read at the start of a pass; a v1 test moved its kill
+time to keep testing the bump; `RealStorage::fs_type` makes a relative path absolute (a missing relative directory
+opened as `Unknown` and skipped the refusal); the `minimal tokio` script starts from the workspace lock.
+
+| Review finding (Fable; no blocker, no major) | Fix |
+|---|---|
+| Minor 1. `visible()` doc says "record a read would reach" | Reworded to spec 10; points to `latest()` |
+| Minor 2. `checkpoint_wanted` read at pass start can cost one extra `Checkpoint` | Accepted: at most one per `C`, inside L; clearing it after the write could drop a later request |
+| Minor 3. The `AtOrAfter` clamp to the first kept segment has no guard | Gate 3 unit C's test guards it; teeth row added |
+| Minor 4. `tokio-floor.sh` resolved every other dependency fresh | The copy starts from the workspace lock |
+| Nits 5 to 9 | Mount-order case documented; the rest accepted as they are |

@@ -1,5 +1,5 @@
 //! The reaper (spec 9): asks the writer for a `Reaped` frame covering expired reap segments, waits until it is
-//! synced, then unlinks their files.
+//! synced, then unlinks their files. While a reap segment is unreaped, it also keeps a recent clock reading on disk.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -7,6 +7,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crate::clock::Wake;
 use crate::env::Env;
 use crate::error::{Error, FailCause};
 use crate::failpoint::hit;
@@ -17,25 +18,37 @@ use crate::state::{InternalReply, InternalReq, Lifecycle, ReapBook, Shared, Writ
 
 pub(crate) struct ReaperOpts {
     pub interval: Duration,
+    /// `C`, the clock checkpoint interval (`Options::effective_clock_checkpoint_interval`).
+    pub clock_interval: Duration,
     pub reap_dir: PathBuf,
 }
 
 /// The reaper thread's body. A pass runs at once, then `interval` after the start of the previous one (at once if
-/// that pass ran longer), and on `reaper_kick`. Its idle wait is `Clock::sleep_until` on the kick only; the waits
-/// inside a pass (the writer's reply, the sync of the `Reaped` frame) are for work already under way (the idle-wait
-/// rule). It returns once the journal is no longer open.
+/// that pass ran longer), and on `reaper_kick`. Between passes it also wakes when an idle clock reading is due
+/// ([`Reaper::clock_reading`]). Its idle wait is `Clock::sleep_until` on the kick only; the waits inside a pass (the
+/// writer's reply, the sync of the `Reaped` frame) are for work already under way (the idle-wait rule). It returns
+/// once the journal is no longer open.
 pub(crate) fn run_reaper(shared: Arc<Shared>, env: Env, opts: ReaperOpts, writer: WriterHandle, read: Arc<ReadState>) {
-    let reaper = Reaper { shared, env, opts, writer, read };
+    let clock = env.clock.clone();
+    let opened = clock.now();
+    let mut reaper = Reaper { shared, env, opts, writer, read, asked: opened };
+    let mut next_pass = opened;
     loop {
         if !matches!(*lock(&reaper.shared.lifecycle), Lifecycle::Open) {
             return;
         }
-        let clock = &reaper.env.clock;
         let started = clock.now();
-        if !reaper.pass() {
-            return;
+        if started >= next_pass {
+            if !reaper.pass() {
+                return;
+            }
+            next_pass = started + reaper.opts.interval;
         }
-        clock.sleep_until(started + reaper.opts.interval, &reaper.shared.reaper_kick);
+        let deadline = reaper.clock_reading().min(next_pass);
+        if clock.sleep_until(deadline, &reaper.shared.reaper_kick) == Wake::Kicked {
+            // A kick asks for a pass at once (at close, so the thread sees the journal closing).
+            next_pass = clock.now();
+        }
     }
 }
 
@@ -45,9 +58,37 @@ struct Reaper {
     opts: ReaperOpts,
     writer: WriterHandle,
     read: Arc<ReadState>,
+    /// When this thread last asked for a `Checkpoint`; at first, when it started (open has just written
+    /// `GenerationStart`, which carries a reading). Until the writer writes the frame, the request counts as the
+    /// reading, so the thread does not ask again at once.
+    asked: Duration,
 }
 
 impl Reaper {
+    /// Spec 9 (R13): while an activated reap segment is unreaped, a clock reading at most `C` old is kept on disk.
+    /// If no `Checkpoint` was written in the last `C` (one written for any reason counts), asks the sync thread for
+    /// one. Returns when to look again: when the next reading is due, or, with nothing left to reap, `C` from now (a
+    /// segment the writer activates meanwhile is then seen within `C`; an idle journal writes nothing).
+    fn clock_reading(&mut self) -> Duration {
+        let now = self.env.clock.now();
+        let waiting = {
+            let reap = lock_book(&self.shared.reap);
+            reap.activated.keys().any(|&id| id > reap.reaped_through)
+        };
+        if !waiting {
+            return now + self.opts.clock_interval;
+        }
+        let written = Duration::from_nanos(self.shared.last_checkpoint_at.load(Ordering::SeqCst));
+        let due = written.max(self.asked) + self.opts.clock_interval;
+        if now < due {
+            return due;
+        }
+        self.asked = now;
+        self.shared.checkpoint_wanted.store(true, Ordering::SeqCst);
+        self.shared.sync_kick.kick();
+        now + self.opts.clock_interval
+    }
+
     /// One pass. False when the thread must exit (the journal failed or is closing).
     fn pass(&self) -> bool {
         let now = self.shared.journal_clock.now_wall();
@@ -60,18 +101,6 @@ impl Reaper {
                 Step::Continue => {}
                 Step::Exit => return false,
             }
-        }
-        // Spec 9: while an activated segment is not yet reaped, every pass asks for a `Checkpoint`, so a fresh clock
-        // reading reaches the log at least once per pass. After a crash, open starts journal time from the newest
-        // reading (plus `reap_interval` if the system clock is behind it), so an expired record stays hidden. With
-        // nothing left to reap, an idle journal writes nothing.
-        let waiting = {
-            let reap = lock_book(&self.shared.reap);
-            reap.activated.keys().any(|&id| id > reap.reaped_through)
-        };
-        if waiting {
-            self.shared.checkpoint_wanted.store(true, Ordering::SeqCst);
-            self.shared.sync_kick.kick();
         }
         true
     }

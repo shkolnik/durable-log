@@ -6,6 +6,7 @@ mod env;
 mod error;
 mod failpoint;
 mod format;
+mod fsclass;
 mod options;
 mod position;
 mod storage;
@@ -20,6 +21,7 @@ mod reap;
 mod recovery;
 mod state;
 mod sync;
+mod visible;
 mod writer;
 
 #[cfg(feature = "fault-injection")]
@@ -28,6 +30,7 @@ pub mod testing;
 
 pub use error::{CorruptDetail, Error, FailCause, Result};
 pub use follow::Follower;
+pub use fsclass::FsClass;
 pub use inspect::{InspectReport, SegmentReport, inspect};
 pub use journal::{Class, Info, Journal};
 pub use options::Options;

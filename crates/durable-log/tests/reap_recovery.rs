@@ -855,7 +855,42 @@ fn torn_activation_of_spare_made_before_checkpoint_is_deleted() {
 /// persisted a clock reading while the reap segment was unreaped, so journal time restarts past the expiry.
 #[test]
 fn kill_then_clock_behind_at_reopen_keeps_expired_hidden() {
-    let mut fx = open(13);
+    kill_then_clock_behind(13, options());
+}
+
+/// The same with `clock_checkpoint_interval` 90 s: no idle reading is written in the 65 s, so only the bump by 90 s
+/// at the crash open keeps the record hidden.
+#[test]
+fn kill_then_clock_behind_with_long_clock_interval_keeps_expired_hidden() {
+    let mut o = options();
+    o.clock_checkpoint_interval = Some(Duration::from_secs(90));
+    kill_then_clock_behind(16, o);
+}
+
+/// R13: at a crash open with the system clock below the newest reading R and an unreaped reap segment, journal time
+/// starts at exactly `R + clock_checkpoint_interval`, not `R + reap_interval`.
+#[test]
+fn crash_bump_uses_the_clock_interval() {
+    let mut o = options();
+    o.reap_interval = Duration::from_secs(30);
+    o.clock_checkpoint_interval = Some(Duration::from_secs(90));
+    let mut fx = open_with(17, o.clone());
+    fx.reap_durable(bytes(1, 64));
+    fx.seconds(7);
+    // This barrier's `Checkpoint` is the newest reading: R = t0 + 7 s. No idle reading is due before the kill.
+    fx.durable(bytes(2, 64));
+    fx.kill();
+    fx.clock.set_wall(fx.t0 - nanos(Duration::from_secs(3600)));
+    fx.reopen_with(o);
+    // The test clock does not move during the open, so the expiry shows where journal time started.
+    let p = fx.reap(bytes(3, 64));
+    let expiry = ref_of(&fx.cache_frames(), p).3;
+    assert_eq!(expiry - nanos(TTL), fx.t0 + nanos(Duration::from_secs(7 + 90)), "journal time did not start at R + C");
+    fx.close();
+}
+
+fn kill_then_clock_behind(seed: u64, options: Options) {
+    let mut fx = open_with(seed, options.clone());
     let r = fx.reap_durable(bytes(1, 64));
     let d = fx.append(bytes(2, 64), Class::Durable);
     fx.seconds(TTL.as_secs() + 5);
@@ -863,15 +898,15 @@ fn kill_then_clock_behind_at_reopen_keeps_expired_hidden() {
     assert!(fx.reap_files().contains(&1));
     fx.kill();
     fx.clock.set_wall(fx.t0 - nanos(Duration::from_secs(3600)));
-    fx.reopen();
+    fx.reopen_with(options);
     assert_eq!(fx.positions(), vec![d], "an expired record came back after a kill and a clock behind at reopen");
     assert!(fx.read_all().iter().all(|x| x.position != r));
     fx.close();
 }
 
-/// Spec 9: the system clock is behind while the journal runs, with a 30 s `reap_interval`. The record expires
-/// between two reaper passes and the kill comes before the next one, so the newest reading is older than the expiry.
-/// Open starts journal time at that reading plus `reap_interval`, past the expiry.
+/// Spec 9: the system clock is behind while the journal runs, with a 30 s `reap_interval` (and so a 30 s clock
+/// checkpoint interval). The record expires between two idle readings and the kill comes before the next one, so the
+/// newest reading is older than the expiry. Open starts journal time at that reading plus 30 s, past the expiry.
 #[test]
 fn behind_clock_kill_between_passes_keeps_expired_hidden() {
     let mut o = options();
@@ -882,8 +917,10 @@ fn behind_clock_kill_between_passes_keeps_expired_hidden() {
     let r = fx.reap_durable(bytes(1, 64));
     let d = fx.append(bytes(2, 64), Class::Durable);
     fx.clock.set_wall(fx.t0 - nanos(Duration::from_secs(86_400)));
-    // Journal time runs on to t0 + 70 s; the reaper passes at t0 + 30 s and t0 + 60 s.
-    fx.seconds(65);
+    // Readings: the barrier's at t0 + 5 s, the tick that certifies `d` at t0 + 6 s, then idle ones 30 s apart at
+    // t0 + 36 s and t0 + 66 s. Journal time runs on to t0 + 65.5 s, past the expiry and before the next reading.
+    fx.seconds(60);
+    fx.step(Duration::from_millis(500));
     assert_eq!(fx.positions(), vec![d], "expired while running");
     fx.kill();
     fx.reopen_with(o);
