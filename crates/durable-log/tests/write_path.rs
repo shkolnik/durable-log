@@ -951,7 +951,7 @@ fn frame_bytes(payload: usize) -> u64 {
 #[test]
 fn full_segment_keeps_its_tail_for_a_checkpoint() {
     // Room for one `Checkpoint` and one `Reaped` frame (spec 5.2).
-    const RESERVED_TAIL: u64 = 136;
+    const RESERVED_TAIL: u64 = 192;
     let size = MIB as u64;
     // Spare 2's fill holds, so the writer has no spare to roll to.
     let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
