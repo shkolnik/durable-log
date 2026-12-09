@@ -17,12 +17,13 @@ use crate::format::header::{Activation, HEADER_LEN, HEADER_VERSION, HeaderParse,
 use crate::format::names::{GENERATIONS, LOCK, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
 use crate::fsclass::FsClass;
 use crate::journal::{Inner, Journal, ThreadExits};
+use crate::open_clean::clean_open;
 use crate::options::{Options, Prefill};
 use crate::position::{Generation, Position};
 use crate::preparer::{Ids, Preparer, Spare, SpareError};
 use crate::read::ReadState;
 use crate::reap::{ReaperOpts, run_reaper};
-use crate::recovery::{Mode, recover};
+use crate::recovery::{Mode, Recovered, TailState, recover};
 use crate::state::{
     Catalog, DirtyFile, FrameAt, Lifecycle, ReapBook, SegMeta, Shared, SyncOpts, Visible, WriterHandle,
 };
@@ -172,14 +173,11 @@ fn random_salt(env: &Env) -> u64 {
     h.finish().max(1)
 }
 
+/// The filesystem type and class `open_journal` read in step 1, carried into `Info`.
+pub(crate) type FsInfo = (Option<String>, FsClass);
+
 /// Creates the journal in a locked `dir` holding nothing else (spec 5.5, 5.6), then starts generation 1.
-fn create_new(
-    dir: &Path,
-    options: Options,
-    env: Env,
-    lock_guard: Box<dyn LockGuard>,
-    fs: (Option<String>, FsClass),
-) -> Result<Journal> {
+fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGuard>, fs: FsInfo) -> Result<Journal> {
     let storage = &*env.storage;
     for sub in [MAIN_DIR, REAP_DIR] {
         let d = dir.join(sub);
@@ -198,8 +196,9 @@ fn create_new(
     storage.rename(&tmp, &gen_path).map_err(io_err(&tmp))?;
     storage.sync_dir(dir).map_err(io_err(dir))?;
     let journal_clock = Arc::new(JournalClock::new(env.clock.clone(), 0));
-    let start = Start {
+    let next = NextGeneration {
         generations,
+        append_entry: false,
         generation: 1,
         next_seq: 1,
         last: None,
@@ -211,27 +210,43 @@ fn create_new(
         reap_next_id: 1,
         reap_activated: BTreeMap::new(),
     };
-    start_generation(dir, options, env, lock_guard, start, fs)
+    let boot = begin_generation(dir, &options, &env, next)?;
+    start_threads(dir, options, env, lock_guard, fs, boot)
 }
 
-/// Recovers the journal in a locked `dir` (spec 8, steps 2-7), then starts the next generation (step 9).
+/// Recovers the journal in a locked `dir` (spec 8, steps 2 to 5, and in v1 also steps 6 and 7), then dispatches on
+/// how the last run stopped: a clean state goes to the clean open (C6 to C9), anything else to the crash open.
 fn open_existing(
     dir: &Path,
     options: Options,
     env: Env,
     lock_guard: Box<dyn LockGuard>,
-    fs: (Option<String>, FsClass),
+    fs: FsInfo,
 ) -> Result<Journal> {
-    let storage = &*env.storage;
     let rec = recover(&env, dir, Mode::Repair)?;
+    match rec.tail {
+        TailState::Clean => clean_open(dir, options, env, lock_guard, fs, rec),
+        TailState::Crash(_) => crash_open(dir, options, env, lock_guard, fs, rec),
+    }
+}
+
+/// The crash open after recovery: step 8's leftovers, then a new generation (step 9).
+fn crash_open(
+    dir: &Path,
+    options: Options,
+    env: Env,
+    lock_guard: Box<dyn LockGuard>,
+    fs: FsInfo,
+    rec: Recovered,
+) -> Result<Journal> {
+    reap_leftovers(&env, dir, &rec, None)?;
     let clock_start = start_reading(&env, &options, &rec);
-    let mut generations = rec.generations;
     // Spec 5.5: higher than any generation in the table or on disk; the table entry is synced first.
-    let generation = generations.entries.last().map_or(0, |e| e.generation).max(rec.max_generation) + 1;
-    generations.append(storage, &dir.join(GENERATIONS), GenEntry { generation, first_seq: rec.next_seq })?;
+    let generation = rec.generations.entries.last().map_or(0, |e| e.generation).max(rec.max_generation) + 1;
     let resume = rec.catalog.main.iter().find(|m| m.id == rec.end.segment_id).map(|m| (m.id, m.size, rec.end));
-    let start = Start {
-        generations,
+    let next = NextGeneration {
+        generations: rec.generations,
+        append_entry: true,
         generation,
         next_seq: rec.next_seq,
         last: rec.last,
@@ -243,7 +258,28 @@ fn open_existing(
         reap_next_id: rec.reap_next_id,
         reap_activated: rec.reap_activated,
     };
-    start_generation(dir, options, env, lock_guard, start, fs)
+    let boot = begin_generation(dir, &options, &env, next)?;
+    start_threads(dir, options, env, lock_guard, fs, boot)
+}
+
+/// Step 8 (spec 8), the reap half: unlink the reap segments recovery planned to delete, except `keep_spare` (the
+/// reap spare a clean open keeps, C8), then fsync `reap/` if anything was removed. Runs after the recovery sync
+/// (or C7's sync) and never before it. The crash open passes `None`.
+pub(crate) fn reap_leftovers(env: &Env, dir: &Path, rec: &Recovered, keep_spare: Option<u64>) -> Result<()> {
+    let storage = &*env.storage;
+    let mut removed = false;
+    for (id, path) in &rec.reap_delete {
+        if keep_spare == Some(*id) {
+            continue;
+        }
+        storage.remove_file(path).map_err(io_err(path))?;
+        removed = true;
+    }
+    if removed {
+        let reap_dir = dir.join(REAP_DIR);
+        storage.sync_dir(&reap_dir).map_err(io_err(&reap_dir))?;
+    }
+    Ok(())
 }
 
 /// Where journal time restarts (spec 9). `R` is the newest clock reading recovery found: in the valid prefix's
@@ -254,7 +290,7 @@ fn open_existing(
 /// stays expired, and records may expire up to `C` early instead. Otherwise it starts at `max(system clock, R)`.
 /// After a clean close the valid prefix ends with the close-marked `Checkpoint`, whose reading is the time of the
 /// stop, so there is no bump: repeated clean restarts never move journal time ahead.
-fn start_reading(env: &Env, options: &Options, rec: &crate::recovery::Recovered) -> i64 {
+pub(crate) fn start_reading(env: &Env, options: &Options, rec: &Recovered) -> i64 {
     let reading = rec.certified.clock_reading.max(rec.reap_clock);
     if rec.was_clean() || rec.reap_activated.is_empty() || env.clock.wall_nanos() >= reading {
         return reading;
@@ -263,9 +299,12 @@ fn start_reading(env: &Env, options: &Options, rec: &crate::recovery::Recovered)
     reading.saturating_add(i64::try_from(interval.as_nanos()).unwrap_or(i64::MAX))
 }
 
-/// What a new generation starts from.
-struct Start {
+/// What a new generation starts from: the input of `begin_generation`.
+struct NextGeneration {
     generations: Generations,
+    /// Append the table entry `(generation, next_seq)` and sync it before anything else. A new journal's table
+    /// already holds it.
+    append_entry: bool,
     generation: u64,
     next_seq: u64,
     /// The last surviving record, certified (recovery synced everything up to E).
@@ -285,40 +324,92 @@ struct Start {
     reap_activated: BTreeMap<u64, i64>,
 }
 
+/// What `start_threads` starts from: the run's state with its opening frame written and synced. The crash open and
+/// a new journal get it from `begin_generation`; the clean open builds it itself (C9).
+pub(crate) struct Boot {
+    /// Holds the journal clock and the reap book (`reap_book`). The main preparer, if started, reports to it.
+    pub shared: Arc<Shared>,
+    pub generations: Generations,
+    pub generation: u64,
+    pub next_seq: u64,
+    /// The last record; also what is published as durable (the opening frame's sync certified it).
+    pub last: Option<Position>,
+    /// The main segments readers see, the active one included.
+    pub catalog: Vec<SegMeta>,
+    /// The active main segment, open for writing.
+    pub active: Spare,
+    /// The writer's frontier in `active`: the end of the last frame the open wrote, synced.
+    pub end_offset: u64,
+    /// The writer's certified state.
+    pub certified: CheckpointState,
+    /// A main preparer the open already started (it took a spare from it), or `None`: `start_threads` then starts
+    /// one with `kept_spares` as ready, at the id after `active` and the kept spares.
+    pub main_preparer: Option<Arc<Preparer>>,
+    /// `Info::opened_clean`.
+    pub opened_clean: bool,
+    /// Spares a clean open kept (C6), with consecutive ids after `active`. Empty when `main_preparer` is `Some`.
+    pub kept_spares: Vec<Spare>,
+}
+
 /// The reap book at open (spec 8.8): `next_id` above every reap id the journal could have used, `max(next_reap_id,
 /// highest id on disk + 1, reaped_through + 1, highest id named by a walked ReapRef + 1)`, and the activated
 /// segments recovery kept. No reap segment is resumed: the writer activates a new one for the next reapable append.
-fn reap_book(st: &Start) -> ReapBook {
-    let reaped_through = st.base.reaped_through;
+pub(crate) fn reap_book(base: &CheckpointState, reap_next_id: u64, reap_activated: &BTreeMap<u64, i64>) -> ReapBook {
+    let reaped_through = base.reaped_through;
     ReapBook {
-        next_id: st.base.next_reap_id.max(reaped_through + 1).max(st.reap_next_id).max(1),
+        next_id: base.next_reap_id.max(reaped_through + 1).max(reap_next_id).max(1),
         reaped_through,
-        activated: st.reap_activated.clone(),
+        activated: reap_activated.clone(),
         ..ReapBook::default()
     }
 }
 
-/// Writes the generation's `GenerationStart` (in E's segment, or as the first frame of a newly activated spare),
-/// syncs it, and starts the threads (spec 5.5, 8.9).
-fn start_generation(
-    dir: &Path,
-    options: Options,
-    env: Env,
-    lock_guard: Box<dyn LockGuard>,
-    st: Start,
-    (fs_type, fs_class): (Option<String>, FsClass),
-) -> Result<Journal> {
+/// Fails the journal: what the preparers call on an error they cannot handle.
+fn fail_journal(shared: &Arc<Shared>) -> Arc<dyn Fn(FailCause) + Send + Sync> {
+    let shared = shared.clone();
+    Arc::new(move |cause| shared.fail(cause))
+}
+
+/// Starts the main preparer at `next_id`, with `ready` served first. On an error from here on, dropping the
+/// preparer stops and joins its thread.
+fn start_main_preparer(
+    env: &Env,
+    main_dir: &Path,
+    options: &Options,
+    shared: &Arc<Shared>,
+    salt: u64,
+    next_id: u64,
+    ready: Vec<Spare>,
+) -> Arc<Preparer> {
+    Arc::new(Preparer::start(
+        env,
+        main_dir,
+        SegmentKind::Main,
+        salt,
+        Ids::Local(next_id),
+        options.segment_size,
+        options.spare_segments,
+        fail_journal(shared),
+        Prefill::Background,
+        ready,
+    ))
+}
+
+/// Starts a new generation (spec 5.5, 8.9): appends its table entry and syncs it (unless the table already holds
+/// it), then writes the `GenerationStart` (in E's segment, or as the first frame of a newly activated spare) and
+/// syncs it.
+fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration) -> Result<Boot> {
     let storage = &*env.storage;
+    let mut generations = st.generations;
+    if st.append_entry {
+        let entry = GenEntry { generation: st.generation, first_seq: st.next_seq };
+        generations.append(storage, &dir.join(GENERATIONS), entry)?;
+    }
     let main_dir = dir.join(MAIN_DIR);
-    let salt = st.generations.salt;
-    let reap_dir = dir.join(REAP_DIR);
-    let reap_book = reap_book(&st);
+    let salt = generations.salt;
+    let reap_book = reap_book(&st.base, st.reap_next_id, &st.reap_activated);
     let next_reap_id = reap_book.next_id;
     let shared = Shared::new(st.journal_clock.clone(), reap_book);
-    let on_failure: Arc<dyn Fn(FailCause) + Send + Sync> = {
-        let shared = shared.clone();
-        Arc::new(move |cause| shared.fail(cause))
-    };
     let now = st.journal_clock.now_wall();
     let mut certified = CheckpointState {
         certified_generation: st.last.map_or(0, |p| p.generation().get()),
@@ -331,21 +422,6 @@ fn start_generation(
         trimmed_through: st.base.trimmed_through,
     };
     let gs_len = frame_len(GENERATION_START_LEN) as u64;
-    let start_preparer = |next_id: u64| {
-        // On an error from here on, dropping the preparer stops and joins its thread.
-        Arc::new(Preparer::start(
-            &env,
-            &main_dir,
-            SegmentKind::Main,
-            salt,
-            Ids::Local(next_id),
-            options.segment_size,
-            options.spare_segments,
-            on_failure.clone(),
-            Prefill::Background,
-            Vec::new(),
-        ))
-    };
     let mut catalog = st.catalog;
     let fits = st.resume.filter(|&(_, size, end)| end + gs_len <= size.saturating_sub(RESERVED_TAIL));
     let (preparer, active, gs_at) = match fits {
@@ -355,7 +431,8 @@ fn start_generation(
             (None, Spare { id, file, size }, end)
         }
         None => {
-            let preparer = start_preparer(st.next_main_id.max(1));
+            let preparer =
+                start_main_preparer(env, &main_dir, options, &shared, salt, st.next_main_id.max(1), Vec::new());
             let spare = match preparer.take() {
                 Ok(spare) => spare,
                 Err(SpareError::DiskFull) => return Err(Error::NoSpace),
@@ -401,10 +478,58 @@ fn start_generation(
     let seg_path = main_dir.join(segment_name(active.id));
     active.file.write_all_at(&buf, gs_at).map_err(io_err(&seg_path))?;
     active.file.sync_data().map_err(io_err(&seg_path))?;
-    let end = gs_at + buf.len() as u64;
-    let preparer = match preparer {
-        Some(p) => p,
-        None => start_preparer(active.id + 1),
+    Ok(Boot {
+        shared,
+        generations,
+        generation: st.generation,
+        next_seq: st.next_seq,
+        last: st.last,
+        catalog,
+        end_offset: gs_at + buf.len() as u64,
+        active,
+        certified,
+        main_preparer: preparer,
+        opened_clean: false,
+        kept_spares: Vec::new(),
+    })
+}
+
+/// Starts a run from `boot`: the main preparer (unless the open started it), the published state, the reap
+/// preparer, and the writer, sync and reaper threads.
+pub(crate) fn start_threads(
+    dir: &Path,
+    options: Options,
+    env: Env,
+    lock_guard: Box<dyn LockGuard>,
+    (fs_type, fs_class): FsInfo,
+    boot: Boot,
+) -> Result<Journal> {
+    let Boot {
+        shared,
+        generations,
+        generation,
+        next_seq,
+        last,
+        catalog,
+        active,
+        end_offset: end,
+        certified,
+        main_preparer,
+        opened_clean,
+        kept_spares,
+    } = boot;
+    let main_dir = dir.join(MAIN_DIR);
+    let reap_dir = dir.join(REAP_DIR);
+    let salt = generations.salt;
+    let preparer = match main_preparer {
+        Some(p) => {
+            debug_assert!(kept_spares.is_empty(), "kept spares go to a preparer start_threads starts");
+            p
+        }
+        None => {
+            let next_id = kept_spares.last().map_or(active.id, |s| s.id) + 1;
+            start_main_preparer(&env, &main_dir, &options, &shared, salt, next_id, kept_spares)
+        }
     };
 
     {
@@ -417,13 +542,13 @@ fn start_generation(
             synced: end,
             active: true,
         });
-        book.visible_pos = st.last;
+        book.visible_pos = last;
         book.visible_at = FrameAt { segment_id: active.id, end_offset: end };
     }
     *lock(&shared.catalog) = Arc::new(Catalog { main: catalog });
-    shared.visible.send_replace(Visible { last: st.last, segment_id: active.id, end_offset: end });
-    // Recovery synced everything up to E, and `GenerationStart` certifies it.
-    shared.durable.send_modify(|d| d.durable = st.last);
+    shared.visible.send_replace(Visible { last, segment_id: active.id, end_offset: end });
+    // Everything up to E was synced by recovery (or by the clean open), and the opening frame certifies it.
+    shared.durable.send_modify(|d| d.durable = last);
 
     // Reap spares only with a TTL: without one no reapable record is accepted (spec 9).
     let reap_preparer = options.reap_ttl.map(|_| {
@@ -435,7 +560,7 @@ fn start_generation(
             Ids::Reap(shared.reap.clone()),
             options.reap_segment_size,
             1,
-            on_failure.clone(),
+            fail_journal(&shared),
             Prefill::Background,
             Vec::new(),
         ))
@@ -455,8 +580,8 @@ fn start_generation(
         reap_ttl: options.reap_ttl.unwrap_or_default(),
         reap_roll: options.effective_reap_roll().unwrap_or_default(),
         salt,
-        generation: st.generation,
-        next_seq: st.next_seq,
+        generation,
+        next_seq,
         active,
         end_offset: end,
         certified,
@@ -506,15 +631,15 @@ fn start_generation(
             writer,
             main_preparer: preparer,
             reap_preparer,
-            generations: st.generations,
-            generation: Generation::new(st.generation),
+            generations,
+            generation: Generation::new(generation),
             admission,
             options,
             env,
             dir: dir.to_path_buf(),
             fs_type,
             fs_class,
-            opened_clean: false,
+            opened_clean,
             exits,
             read,
         }),
