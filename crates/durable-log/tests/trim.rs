@@ -246,13 +246,8 @@ impl Fx {
         result
     }
 
-    /// A power loss, then a reopen.
-    fn power_loss_and_reopen(&mut self, seed: u64) {
-        self.sim.power_loss(seed);
-        self.reopen_after_power_loss();
-    }
-
-    /// The rest of `power_loss_and_reopen`, for a test that releases a held thread after the power loss.
+    /// Drops the journal after `sim.power_loss`, waits for its threads and reopens. A test that holds a thread
+    /// releases it between the power loss and this call.
     fn reopen_after_power_loss(&mut self) {
         self.journal = None;
         self.wait_threads();
