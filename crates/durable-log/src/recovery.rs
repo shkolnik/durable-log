@@ -25,6 +25,9 @@ use crate::storage::{OpenMode, StorageFile};
 /// Reads go through a window of this size, so reopening reads each segment in a few large reads.
 const CHUNK: usize = 1 << 20;
 
+/// The clean probe (spec 8, condition e) reads this many bytes after E, or up to the end of E's segment.
+const PROBE: u64 = 1 << 20;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
     Repair,
@@ -56,13 +59,16 @@ pub(crate) struct Recovered {
     /// Step 8's plan: `(id, path)` of the reap segments to unlink (covered by `reaped_through`, never activated, or
     /// with a torn activation). Recovery only decides; `open::reap_leftovers` unlinks them after the recovery sync.
     pub reap_delete: Vec<(u64, PathBuf)>,
-    /// The valid prefix ends with the close-marked `Checkpoint` of a clean close, so its clock reading is the time
-    /// the previous run stopped (spec 9). Read only through `was_clean`; gate 2 unit D replaces it with `tail`.
-    clean_close: bool,
-    /// Whether the previous run stopped cleanly, and if not, why (spec 8, "Clean or crash").
+    /// `(id, size)` of the valid, never activated reap spares above `reaped_through`. All of them are in
+    /// `reap_delete`; a clean open may keep one (C6, C8).
+    pub reap_spares: Vec<(u64, u64)>,
+    /// Whether the previous run stopped cleanly, and if not, why (spec 8, "Clean or crash"). In repair mode a clean
+    /// state changed nothing on disk: steps 6 and 7 belong to the crash open, and the clean open writes C7 instead.
     pub tail: TailState,
-    /// `(id, size)` of the valid spares after E's segment, for a clean open to keep.
-    #[expect(dead_code, reason = "gate 2 unit D uses it")]
+    /// The generation of the valid prefix's last frame: the run that closed, for a clean open to continue.
+    pub generation: u64,
+    /// `(id, size)` of the valid spares after E's segment, in id order, for a clean open to keep. Filled only in a
+    /// clean state.
     pub later_spares: Vec<(u64, u64)>,
     /// The highest `Trimmed.through` or `trimmed_through` in the valid prefix (spec 8.4). Nothing writes a trim
     /// before gate 3.
@@ -82,35 +88,44 @@ pub(crate) struct Recovered {
 }
 
 impl Recovered {
-    /// Whether the previous run stopped cleanly. Until gate 2 unit D: the walk ended on a close mark.
+    /// Whether the previous run stopped cleanly (spec 8, "Clean or crash"). Then the valid prefix ends with the
+    /// close mark, whose clock reading is the time the previous run stopped (spec 9).
     pub fn was_clean(&self) -> bool {
-        self.clean_close
+        self.tail == TailState::Clean
     }
 }
 
 /// Why an open is a crash open: conditions a to e of spec 8, "Clean or crash".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CrashReason {
-    /// a: the last frame the walk accepted is not the close mark.
+    /// a: the last frame the walk accepted is not the close mark, or E is not its end.
     NoCloseMark,
     /// b: the close mark does not certify the last position of the walk.
-    #[expect(dead_code, reason = "gate 2 unit D uses it")]
     MarkDoesNotCertifyLast,
     /// c: E's segment is not the last activated one, or a later main segment is not a valid spare.
-    #[expect(dead_code, reason = "gate 2 unit D uses it")]
     LaterSegmentNotSpare,
     /// d: the `generations` table has a torn last entry, or its last generation is not the walk's.
-    #[expect(dead_code, reason = "gate 2 unit D uses it")]
     TableTornOrBehind,
     /// e: the clean probe found a non-zero byte after E.
-    #[expect(dead_code, reason = "gate 2 unit D uses it")]
     ProbeNotZero,
+}
+
+impl CrashReason {
+    /// The inspector's name for the reason.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            CrashReason::NoCloseMark => "a: the valid prefix does not end with a close mark",
+            CrashReason::MarkDoesNotCertifyLast => "b: the close mark does not certify the last position",
+            CrashReason::LaterSegmentNotSpare => "c: a segment after the close mark is activated or not a valid spare",
+            CrashReason::TableTornOrBehind => "d: the generations table is torn or not at the walk's generation",
+            CrashReason::ProbeNotZero => "e: non-zero bytes after the close mark",
+        }
+    }
 }
 
 /// How the previous run stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TailState {
-    #[expect(dead_code, reason = "gate 2 unit D sets it")]
     Clean,
     Crash(CrashReason),
 }
@@ -309,9 +324,8 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         },
         Err(e) => return Err(e),
     };
-    if mode == Mode::Repair {
-        generations.rewrite(storage, &gen_path)?;
-    } else if generations.torn_tail {
+    // Repair mode rewrites the table in step 6, a crash open's first change; a clean open leaves it as it is.
+    if mode == Mode::Inspect && generations.torn_tail {
         ctx.problems.push(format!("{}: torn last entry (overwritten at the next open)", gen_path.display()));
     }
     let salt = generations.salt;
@@ -399,11 +413,17 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             ),
         )?;
     }
-    let scan = scan_after(&segs, e_at, salt, last, &mut ctx)?;
-    max_generation = max_generation.max(scan.max_gen);
-
-    if mode == Mode::Inspect {
-        if let Some(e) = end
+    // Step 5d: conditions a to d from what the walk read, then the probe. A clean state skips the full scan,
+    // except in inspect mode, which always runs it.
+    let tail = match end {
+        Some(_) => tail_state(&segs, &generations, &walk, e_at, last)?,
+        None => TailState::Crash(CrashReason::NoCloseMark),
+    };
+    if tail != TailState::Clean || mode == Mode::Inspect {
+        let scan = scan_after(&segs, e_at, salt, last, &mut ctx)?;
+        max_generation = max_generation.max(scan.max_gen);
+        if mode == Mode::Inspect
+            && let Some(e) = end
             && scan.torn_tail
         {
             ctx.problems.push(format!(
@@ -412,6 +432,15 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
                 e.end_offset
             ));
         }
+    }
+    let later_spares = match tail {
+        TailState::Clean => {
+            segs.values().filter(|s| s.id > e_at.segment_id && s.head == Head::Spare).map(|s| (s.id, s.size)).collect()
+        }
+        TailState::Crash(_) => Vec::new(),
+    };
+
+    if mode == Mode::Inspect {
         for (g, first) in &walk.gs_seen {
             if !generations.entries.iter().any(|e| e.generation == *g && e.first_seq == *first) {
                 ctx.problems.push(format!("GenerationStart g{g} (first seq {first}) has no matching table entry"));
@@ -435,6 +464,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
     let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
     let reap_next_id = reap.max_id.max(named) + 1;
     let mut reap_delete = Vec::new();
+    let mut reap_spares = Vec::new();
     let mut reap_activated = BTreeMap::new();
     let mut reap_clock = 0;
     // The reap ids `ReapRef`s before the walk start name, read only if a damaged header needs it.
@@ -448,8 +478,11 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
                 reap_clock = reap_clock.max(a.activated_at);
             }
             // No accepted `ReapRef` names it (the checks above end the prefix before one that does), and a stale
-            // body in it is a secret to delete.
-            ReapHead::Spare => reap_delete.push(id),
+            // body in it is a secret to delete. A clean open may keep one (C6).
+            ReapHead::Spare => {
+                reap_delete.push(id);
+                reap_spares.push((id, s.size));
+            }
             ReapHead::Damaged(why) if why == FOREIGN_SALT => {
                 ctx.corrupt(&s.path, 0, None, format!("reap segment: {why}"))?;
             }
@@ -485,11 +518,17 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         if let Err(e) = hit(&env.failpoints, "recovery.after_validate") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
-        repair(env, dir, &segs, e_at)?;
+        // Steps 6 and 7 are the crash open's. A clean state changes nothing here: the clean open's C7 rewrites
+        // what the walk read after the certified end offset, and its C6 removes the temporary files.
+        let crash = tail != TailState::Clean;
+        if crash {
+            generations.rewrite(&*env.storage, &gen_path)?;
+            repair(env, dir, &segs, e_at)?;
+        }
         if let Err(e) = hit(&env.failpoints, "recovery.after_repair") {
             return Err(Error::Io { path: dir.to_path_buf(), source: e });
         }
-        if end.is_some() {
+        if crash && end.is_some() {
             recovery_sync(env, dir, &segs, &reap, &walk.refs, &cert, e_at)?;
         }
         if let Err(e) = hit(&env.failpoints, "recovery.after_sync") {
@@ -511,9 +550,10 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         reap_activated,
         reap_clock,
         reap_delete,
-        clean_close: end.is_some() && walk.closed,
-        tail: TailState::Crash(CrashReason::NoCloseMark),
-        later_spares: Vec::new(),
+        reap_spares,
+        tail,
+        generation: walk.cur_gen,
+        later_spares,
         trimmed_through: cert.trimmed_through,
         problems: ctx.problems,
         counts: walk.frame_counts,
@@ -772,8 +812,8 @@ struct Walk {
     /// `(generation, first seq)` of every `GenerationStart` met.
     gs_seen: Vec<(u64, u64)>,
     counts: BTreeMap<u64, Counts>,
-    /// The last frame accepted is a `Checkpoint` with `CLOSE_MARK`: the previous run closed cleanly (spec 9).
-    closed: bool,
+    /// Set while the last frame accepted is a `Checkpoint` with `CLOSE_MARK`: its end and its state.
+    close_mark: Option<(FrameAt, CheckpointState)>,
     /// Marks, `Withdrawn` and `Trimmed` frames accepted, for the inspector.
     frame_counts: FrameCounts,
 }
@@ -799,7 +839,7 @@ impl Walk {
             limit,
             gs_seen: Vec::new(),
             counts: BTreeMap::new(),
-            closed: false,
+            close_mark: None,
             frame_counts: FrameCounts::default(),
         }
     }
@@ -919,8 +959,10 @@ impl Walk {
                 return Ok(SegEnd::Stop(off));
             }
             *first_of_walk = false;
-            let checkpoint = matches!(payload, Payload::Checkpoint(_));
-            self.closed = checkpoint && seq == CLOSE_MARK;
+            self.close_mark = match payload {
+                Payload::Checkpoint(s) if seq == CLOSE_MARK => Some((at, s)),
+                _ => None,
+            };
             let fc = &mut self.frame_counts;
             match payload {
                 Payload::Checkpoint(_) if seq == CLOSE_MARK => fc.close_marks += 1,
@@ -967,6 +1009,46 @@ impl Walk {
             off = end;
         }
     }
+}
+
+/// Spec 8, "Clean or crash": the state is clean only if conditions a to e hold. Conditions a to d use only what the
+/// walk read; the probe (e) is read only when they hold. `e` is where the walk ended, `last` the last position of
+/// the valid prefix.
+fn tail_state(
+    segs: &BTreeMap<u64, Seg>,
+    generations: &Generations,
+    walk: &Walk,
+    e: FrameAt,
+    last: Option<Position>,
+) -> Result<TailState> {
+    // a: the last frame accepted is the close mark, and E is its end.
+    let Some((_, mark)) = walk.close_mark.filter(|(at, _)| *at == e) else {
+        return Ok(TailState::Crash(CrashReason::NoCloseMark));
+    };
+    // b: the mark certifies the last position of the walk. Its end offset may lie in an earlier segment.
+    if cert_pos(&mark) != last {
+        return Ok(TailState::Crash(CrashReason::MarkDoesNotCertifyLast));
+    }
+    // c: E's segment is the last activated one, and every later main segment is a valid spare of this journal (a
+    // foreign salt is `Corrupt` already).
+    if segs.range(e.segment_id + 1..).any(|(_, s)| s.head != Head::Spare) {
+        return Ok(TailState::Crash(CrashReason::LaterSegmentNotSpare));
+    }
+    // d: no torn last table entry, and the table is at the walk's generation.
+    if generations.torn_tail || generations.entries.last().map(|g| g.generation) != Some(walk.cur_gen) {
+        return Ok(TailState::Crash(CrashReason::TableTornOrBehind));
+    }
+    // e: the probe, from E to `min(E + 1 MiB, end of the segment)`.
+    let seg = &segs[&e.segment_id];
+    let to = e.end_offset.saturating_add(PROBE).min(seg.size);
+    if e.end_offset < to {
+        let mut buf = vec![0u8; (to - e.end_offset) as usize];
+        seg.file.read_exact_at(&mut buf, e.end_offset).map_err(io_err(&seg.path))?;
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(TailState::Crash(CrashReason::ProbeNotZero));
+        }
+    }
+    Ok(TailState::Clean)
 }
 
 /// Whether every byte of `seg` from `off` on is zero.
