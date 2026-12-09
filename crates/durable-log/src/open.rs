@@ -27,7 +27,7 @@ use crate::recovery::{Mode, Recovered, TailState, recover};
 use crate::state::{
     Catalog, DirtyFile, FrameAt, Lifecycle, ReapBook, SegMeta, Shared, SyncOpts, Visible, WriterHandle,
 };
-use crate::storage::{LockGuard, OpenMode};
+use crate::storage::{LockGuard, OpenMode, Storage};
 use crate::sync::run_sync;
 use crate::writer::{WriterSetup, run_writer};
 
@@ -47,13 +47,8 @@ pub(crate) fn open_journal(dir: &Path, options: Options, env: Env) -> Result<Jou
             return Err(Error::Io { path: dir.to_path_buf(), source });
         }
     } else {
-        // The parent must exist.
+        // The parent must exist. `create_new` syncs it.
         storage.create_dir(dir).map_err(io_err(dir))?;
-        let parent = match dir.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        storage.sync_dir(parent).map_err(io_err(parent))?;
     }
     // A directory holding something a journal never holds is refused before the lock, so no `LOCK` file is left
     // in it. Only the top-level names are read here: a journal, even one being created by a concurrent opener that
@@ -188,6 +183,18 @@ fn clear_unfinished_create(env: &Env, dir: &Path, names: &[String]) -> Result<()
     Ok(())
 }
 
+/// Fsyncs the parent of `dir`, which holds the journal directory's entry, then `dir`, which holds the entries of
+/// `generations`, `main/` and `reap/`. A create does this; so does every crash open, before it certifies anything:
+/// a create cut by a kill or a failed sync may have left these entries in the page cache only.
+fn sync_journal_dirs(storage: &dyn Storage, dir: &Path) -> Result<()> {
+    let parent = match dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    storage.sync_dir(parent).map_err(io_err(parent))?;
+    storage.sync_dir(dir).map_err(io_err(dir))
+}
+
 fn io_err(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     move |source| Error::Io { path: path.to_path_buf(), source }
 }
@@ -220,13 +227,14 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
     let salt = env.salt.unwrap_or_else(|| random_salt(&env));
 
     // The table under a temporary name, synced, then renamed and the directory synced: a power loss leaves either
-    // no `generations` or a complete one.
+    // no `generations` or a complete one. The parent is synced too, whether or not this open made the directory:
+    // an earlier create may have made it and been cut before its sync.
     let tmp = dir.join(GENERATIONS_TMP);
     let gen_path = dir.join(GENERATIONS);
     let mut generations = Generations::create(storage, &tmp, salt)?;
     generations.append(storage, &tmp, GenEntry { generation: 1, first_seq: 1 })?;
     storage.rename(&tmp, &gen_path).map_err(io_err(&tmp))?;
-    storage.sync_dir(dir).map_err(io_err(dir))?;
+    sync_journal_dirs(storage, dir)?;
     let journal_clock = Arc::new(JournalClock::new(env.clock.clone(), 0));
     let next = NextGeneration {
         generations,
@@ -272,6 +280,10 @@ fn crash_open(
     rec: Recovered,
 ) -> Result<Journal> {
     reap_leftovers(&env, dir, &rec, None)?;
+    // Step 9 begins here, before anything is certified: the create of this journal may have been cut by a kill or a
+    // failed directory sync, so the entries of the journal directory, `generations`, `main/` and `reap/` may not be
+    // on disk. Steps 6 and 7 synced `main/` and `reap/` themselves.
+    sync_journal_dirs(&*env.storage, dir)?;
     let clock_start = start_reading(&env, &options, &rec);
     // Spec 5.5: higher than any generation in the table or on disk; the table entry is synced first.
     let generation = rec.generations.entries.last().map_or(0, |e| e.generation).max(rec.max_generation) + 1;

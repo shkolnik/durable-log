@@ -574,3 +574,70 @@ fn read_and_index_across_a_short_segment() {
     check(&fx, "after the reopen");
     fx.close();
 }
+
+/// How the first open of a new journal is cut before its directory syncs are done.
+#[derive(Clone, Copy, Debug)]
+enum CreateCut {
+    /// A process kill at the n-th storage call.
+    Kill(u64),
+    /// The sync of the journal's parent directory fails.
+    ParentSyncFails,
+    /// The sync of the journal directory after the `generations` rename fails.
+    DirSyncFails,
+}
+
+/// The first open of a new journal is killed, or one of its directory syncs fails. The reopen in the same boot is a
+/// crash open; it certifies a barrier record, and a clean close follows. After a power loss the record is still
+/// there: the crash open made the create's directory entries durable before it certified anything.
+#[test]
+fn interrupted_create_is_made_durable_by_the_crash_open() {
+    let mut opts = options(MIB);
+    opts.max_record = 256 * KIB;
+    opts.prefill = Prefill::Explicit;
+    let mut cuts: Vec<CreateCut> = (1..60).map(CreateCut::Kill).collect();
+    cuts.push(CreateCut::ParentSyncFails);
+    cuts.push(CreateCut::DirSyncFails);
+    let mut bad = Vec::new();
+    let mut cut_inside = 0;
+    for cut in cuts {
+        for loss in 0..12u64 {
+            let (env, sim, _clock) = TestEnv::sim(100 + loss);
+            match cut {
+                CreateCut::Kill(n) => sim.crash_at_op(n, Crash::Kill),
+                CreateCut::ParentSyncFails => sim.fail_next(SimOp::SyncDir, "/", std::io::ErrorKind::Other),
+                CreateCut::DirSyncFails => sim.fail_next(SimOp::SyncDir, "/j", std::io::ErrorKind::Other),
+            }
+            let first = Journal::open_with(DIR, opts.clone(), &env);
+            let finished = first.is_ok();
+            drop(first);
+            let threads = env.threads.clone();
+            bounded(move || threads.wait_all_exited());
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            sim.clear_faults();
+            if finished {
+                break;
+            }
+            cut_inside += 1;
+            // Same boot: the reopen is a crash open.
+            let mut fx = Fx { env, sim, rt: rt(), journal: None };
+            if let Err(e) = fx.reopen(opts.clone()) {
+                bad.push(format!("{cut:?}: the reopen failed: {e}"));
+                break;
+            }
+            let p = fx.append_durable(b"must survive".to_vec());
+            fx.close();
+            fx.power_loss(loss);
+            match fx.reopen(opts.clone()) {
+                Ok(()) => {
+                    if !fx.records().contains_key(&p) {
+                        bad.push(format!("{cut:?}, power loss {loss}: the barrier record {p} is gone"));
+                    }
+                    fx.close();
+                }
+                Err(e) => bad.push(format!("{cut:?}, power loss {loss}: the open failed: {e}")),
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} failing cases:\n{}", bad.len(), bad.join("\n"));
+    assert!(cut_inside > 24, "too few cuts landed inside the create: {cut_inside}");
+}
