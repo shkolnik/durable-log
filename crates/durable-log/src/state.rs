@@ -462,17 +462,27 @@ impl Shared {
     /// First call wins: sets `Lifecycle::Failed` and `durable.failed`. Never cleared. Wakes internal waiters and the
     /// sync thread, which exits.
     pub fn fail(&self, cause: FailCause) {
-        self.fail_with(Arc::new(cause), false);
+        self.fail_with(Arc::new(cause), Who::Journal);
     }
 
     /// `fail` for a thread that writes no main segment (a preparer, the reaper). After the writer committed to the
     /// close mark, the failure is kept for the writer and the journal does not fail: every record is certified by
     /// then, and the next open removes the temporary files (spec 12).
     pub fn fail_helper(&self, cause: FailCause) {
-        self.fail_with(Arc::new(cause), true);
+        self.fail_with(Arc::new(cause), Who::Helper);
     }
 
-    fn fail_with(&self, cause: Arc<FailCause>, helper: bool) {
+    /// `fail` for a step of a trim (spec 10). After the writer committed to the close mark, or once the journal is
+    /// `Closed` (a trim finishing its unlinks while `close` waits at the trim gate), the journal does not fail:
+    /// every record is certified, and the next open finishes the trim (spec 12, gate 3 decision). Returns the cause,
+    /// which the trim returns as its own error either way.
+    pub fn fail_trim(&self, cause: FailCause) -> Arc<FailCause> {
+        let cause = Arc::new(cause);
+        self.fail_with(cause.clone(), Who::Trim);
+        cause
+    }
+
+    fn fail_with(&self, cause: Arc<FailCause>, who: Who) {
         {
             let mut lifecycle = lock(&self.lifecycle);
             if matches!(*lifecycle, Lifecycle::Failed(_)) {
@@ -480,9 +490,14 @@ impl Shared {
             }
             // Read under the lifecycle lock, as `commit_to_close_mark` sets it: either the writer saw this failure
             // and writes no mark, or this sees the flag.
-            if helper && self.closing_mark.load(std::sync::atomic::Ordering::SeqCst) {
-                lock(&self.late_failure).get_or_insert(cause);
-                return;
+            let committed = self.closing_mark.load(std::sync::atomic::Ordering::SeqCst);
+            match who {
+                Who::Helper if committed => {
+                    lock(&self.late_failure).get_or_insert(cause);
+                    return;
+                }
+                Who::Trim if committed || matches!(*lifecycle, Lifecycle::Closed) => return,
+                _ => {}
             }
             *lifecycle = Lifecycle::Failed(cause.clone());
         }
@@ -511,7 +526,7 @@ impl Shared {
     /// that preparer reported after `commit_to_close_mark`, else with `cause`.
     pub fn fail_after_commit(&self, cause: FailCause) {
         let late = lock(&self.late_failure).take();
-        self.fail_with(late.unwrap_or_else(|| Arc::new(cause)), false);
+        self.fail_with(late.unwrap_or_else(|| Arc::new(cause)), Who::Journal);
     }
 
     /// Wakes barrier and internal waiters so they re-read the lifecycle (after `Closed` or `Failed` is set).
@@ -554,6 +569,17 @@ impl Shared {
             _ => None,
         }
     }
+}
+
+/// Who reports a failure to `Shared::fail_with`.
+#[derive(Clone, Copy)]
+enum Who {
+    /// The writer, the sync thread, or anything else that fails the journal at once.
+    Journal,
+    /// A thread that writes no main segment (a preparer, the reaper).
+    Helper,
+    /// A step of a trim.
+    Trim,
 }
 
 /// Locks, ignoring poison: a panicking thread already fails the journal through its guard.

@@ -696,3 +696,84 @@ fn trim_frame_after_a_markless_close_does_not_hang_close() {
     assert!(!fx.exists(1));
     assert_eq!(trimmed_in(&scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap()), vec![1]);
 }
+
+/// Spec 7 and 10 (gate 3 review, minor 1): a sync thread that panics while a trim waits for its frame's sync gives
+/// the trim `Failed`, never `Closed`. The exit guard fails the journal before it wakes the waiters, as the writer's
+/// does. Before, it woke them first and the spawn wrapper failed the journal later, so a waiter saw `Closed` or
+/// `Failed` by timing. The seeds vary the interleaving; every one must give `Failed`.
+#[test]
+fn sync_thread_panic_while_a_trim_waits_is_failed() {
+    for seed in 0..40 {
+        let mut fx = open(500 + seed);
+        fx.roll_to(4);
+        fx.certify();
+        // Armed once no pass has work left, so the pass that panics is the one the trim's frame starts.
+        wait_for("no sync work left", || all_synced(fx.j()));
+        fx.env.failpoints.set("sync.after_capture", FailAction::Panic, 0);
+        match fx.spawn_trim_before(fx.first_pos(3)).join() {
+            Err(Error::Failed(cause)) => assert!(cause.what.contains("panicked"), "seed {seed}: {cause:?}"),
+            other => panic!("seed {seed}: the trim returned {other:?}, not Failed"),
+        }
+        assert!((1..=4).all(|id| fx.exists(id)), "seed {seed}: unlinked without a synced marker");
+        fx.journal = None;
+        fx.wait_threads();
+    }
+}
+
+/// Spec 10 and 12 (gate 3 decision, for the owner to confirm): an unlink that fails while `close` waits at the trim
+/// gate fails the trim with that unlink's error, and not the journal. Its marker was certified by the final sync in
+/// front of the close mark, so `close` returns `Ok`, and the next open is a clean open that removes the leftovers.
+#[test]
+fn unlink_failure_while_close_waits_fails_the_trim_not_the_close() {
+    let mut fx = open_armed(43, options(), |env| env.failpoints.set("trim.after_frame", FailAction::Hold, 0));
+    fx.roll_to(4);
+    fx.certify();
+    let first3 = fx.first_pos(3);
+    let running = fx.spawn_trim_before(first3);
+    held(&fx.env, "trim.after_frame");
+    let journal = fx.journal.take().unwrap();
+    let failed = failure_check(&journal);
+    let closing = fx.rt.spawn(async move { journal.close().await });
+    let fp = fx.env.failpoints.clone();
+    wait_for("the last thread at the trim gate", || fp.hits("close.before_trim_gate") >= 1);
+    fx.sim.fail_next(SimOp::Remove, "main/", std::io::ErrorKind::PermissionDenied);
+    fx.env.failpoints.release("trim.after_frame");
+    match running.join() {
+        Err(Error::Failed(cause)) => {
+            assert!(cause.what.contains("unlink"), "{cause:?}");
+            let kind = cause.source.as_ref().map(std::io::Error::kind);
+            assert_eq!(kind, Some(std::io::ErrorKind::PermissionDenied), "{cause:?}");
+        }
+        other => panic!("the trim returned {other:?}, not its unlink's error"),
+    }
+    fx.block(closing).unwrap().expect("close");
+    assert_eq!(failed(), None, "the trim's unlink failure failed the journal");
+    fx.wait_threads();
+    assert!(fx.exists(1) && fx.exists(2), "the failed unlink was the first one");
+    let journal = Journal::open_with(DIR, options(), &fx.env).expect("reopen");
+    assert!(journal.info().opened_clean, "the close mark was written");
+    assert_eq!(journal.info().first_kept, Some(first3));
+    assert!(!fx.exists(1) && !fx.exists(2), "the open removed the leftovers");
+    fx.block(journal.close()).unwrap();
+}
+
+/// A trim step that fails while the journal is open fails the journal, and the trim returns that step's error
+/// (gate 3 review, minor 4).
+#[test]
+fn unlink_failure_on_an_open_journal_fails_both() {
+    let mut fx = open(44);
+    fx.roll_to(4);
+    fx.certify();
+    let failed = failure_check(fx.j());
+    fx.sim.fail_next(SimOp::Remove, "main/", std::io::ErrorKind::PermissionDenied);
+    match fx.trim_before(fx.first_pos(3)) {
+        Err(Error::Failed(cause)) => {
+            assert!(cause.what.contains("unlink"), "{cause:?}");
+            let kind = cause.source.as_ref().map(std::io::Error::kind);
+            assert_eq!(kind, Some(std::io::ErrorKind::PermissionDenied), "{cause:?}");
+        }
+        other => panic!("the trim returned {other:?}"),
+    }
+    assert!(failed().is_some_and(|what| what.contains("unlink")), "{:?}", failed());
+    assert!(matches!(fx.close(), Err(Error::Failed(_))));
+}

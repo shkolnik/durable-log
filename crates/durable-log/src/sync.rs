@@ -69,6 +69,12 @@ struct ExitSignal<'a> {
 
 impl Drop for ExitSignal<'_> {
     fn drop(&mut self) {
+        // A panic fails the journal before anyone is woken, as `Writer::drop` does: a waiter woken below must see
+        // `Failed`, not a journal that looks open with its sync thread gone (`Closed`). The spawn wrapper's own
+        // `fail` comes later and changes nothing (the first failure wins).
+        if std::thread::panicking() {
+            self.shared.fail(FailCause { what: "durable-log-sync thread panicked".into(), path: None, source: None });
+        }
         self.shared.sync_done.store(true, Ordering::SeqCst);
         // The reaper may wait in `Synced::wait_covers` for a frame this thread will never sync.
         self.shared.synced.wake();
