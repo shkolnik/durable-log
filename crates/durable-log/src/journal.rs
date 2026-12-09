@@ -41,6 +41,9 @@ pub struct Info {
     pub generation: Generation,
     /// Whether this open was a clean open (spec 8).
     pub opened_clean: bool,
+    /// The trim floor: the lowest position that can still be read, `None` if nothing was ever trimmed (R10). It
+    /// may name a gap; pass it to `Start::AtOrAfter`.
+    pub first_kept: Option<Position>,
     /// The filesystem type holding the journal, if known.
     pub fs_type: Option<String>,
     /// The class of that filesystem.
@@ -252,6 +255,7 @@ impl Journal {
         Info {
             generation: inner.generation,
             opened_clean: inner.opened_clean,
+            first_kept: lock(&inner.shared.catalog).first_kept(),
             fs_type: inner.fs_type.clone(),
             fs_class: inner.fs_class,
             spare_waits: c.spare_waits.load(Ordering::Relaxed),

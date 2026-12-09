@@ -652,7 +652,7 @@ impl Writer {
         let checkpoint = lock(&self.slots).checkpoint.take();
         if self.close_served {
             for req in [checkpoint, self.take_reaped()].into_iter().flatten() {
-                let (InternalReq::Checkpoint(_, tx) | InternalReq::Reaped(_, tx)) = req;
+                let (InternalReq::Checkpoint(_, tx) | InternalReq::Reaped(_, tx) | InternalReq::Trimmed(_, tx)) = req;
                 let _ = tx.send(InternalReply::Closed);
             }
             return;
@@ -975,6 +975,7 @@ impl Writer {
                 generation: self.generation,
                 first_seq: self.next_seq,
                 size: spare.size,
+                activated_at: 0,
             });
             *catalog = Arc::new(next);
         }

@@ -495,7 +495,13 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
             // Between the activation and the `GenerationStart`: a crash here leaves a segment activated for a
             // generation that never started.
             crate::failpoint::hit(&env.failpoints, "open.after_activate").map_err(io_err(&path))?;
-            catalog.push(SegMeta { id: spare.id, generation: st.generation, first_seq: st.next_seq, size: spare.size });
+            catalog.push(SegMeta {
+                id: spare.id,
+                generation: st.generation,
+                first_seq: st.next_seq,
+                size: spare.size,
+                activated_at: 0,
+            });
             (true, spare, HEADER_LEN)
         }
     };
@@ -590,7 +596,7 @@ pub(crate) fn start_threads(
         book.visible_pos = last;
         book.visible_at = FrameAt { segment_id: active.id, end_offset: end };
     }
-    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog });
+    *lock(&shared.catalog) = Arc::new(Catalog { main: catalog, trimmed_through: 0 });
     shared.visible.send_replace(Visible { last, segment_id: active.id, end_offset: end });
     // Everything up to E was synced by recovery (or by the clean open), and the opening frame certifies it.
     shared.durable.send_modify(|d| d.durable = last);

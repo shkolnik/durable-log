@@ -74,6 +74,11 @@ pub(crate) struct Recovered {
     /// before gate 3.
     #[expect(dead_code, reason = "gate 3 uses it")]
     pub trimmed_through: u64,
+    /// Main segment ids at or below `trimmed_through` that still exist (spec 8.5c), lowest first. Step 8 and C8
+    /// unlink them with [`unlink_trim_leftovers`], after the recovery sync and never before it. Empty until gate 3
+    /// unit B fills it.
+    #[expect(dead_code, reason = "gate 3 unit B fills it and open unlinks them")]
+    pub trim_leftovers: Vec<u64>,
     /// Inspect mode only.
     pub problems: Vec<String>,
     /// Marks, `Withdrawn` and `Trimmed` frames in the valid prefix. Complete in inspect mode, where the walk starts
@@ -453,12 +458,17 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             .values()
             .filter(|s| s.id <= e_at.segment_id)
             .filter_map(|s| match s.head {
-                Head::Active(a) => {
-                    Some(SegMeta { id: s.id, generation: a.generation, first_seq: a.first_seq, size: s.size })
-                }
+                Head::Active(a) => Some(SegMeta {
+                    id: s.id,
+                    generation: a.generation,
+                    first_seq: a.first_seq,
+                    size: s.size,
+                    activated_at: 0,
+                }),
                 _ => None,
             })
             .collect(),
+        trimmed_through: 0,
     };
     // Step 8's plan: which reap segments go, and which stay in the reap book.
     let named = walk.refs.iter().map(|r| r.r.reap_id).max().unwrap_or(0);
@@ -555,6 +565,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         generation: walk.cur_gen,
         later_spares,
         trimmed_through: cert.trimmed_through,
+        trim_leftovers: Vec::new(),
         problems: ctx.problems,
         counts: walk.frame_counts,
         next_seq,
@@ -1220,6 +1231,29 @@ fn recovery_sync(
     Ok(())
 }
 
+/// Step 8 and C8, the trim leftovers: unlink the main segments `ids` in `main_dir`, lowest id first, then fsync
+/// `main_dir`. The caller runs it after the recovery sync (step 7) or C7's sync, never before: that sync is what
+/// makes the `Trimmed` frame naming them durable (spec 8.8). Nothing to unlink: no call at all.
+#[cfg_attr(
+    not(all(test, feature = "fault-injection")),
+    expect(dead_code, reason = "gate 3 unit B calls it from step 8 and C8")
+)]
+pub(crate) fn unlink_trim_leftovers(env: &Env, main_dir: &Path, ids: &[u64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let storage = &*env.storage;
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    for id in ids {
+        let path = main_dir.join(segment_name(id));
+        hit(&env.failpoints, "open.trim_leftovers.before_unlink").map_err(io_err(&path))?;
+        storage.remove_file(&path).map_err(io_err(&path))?;
+    }
+    hit(&env.failpoints, "open.trim_leftovers.before_dir_sync").map_err(io_err(main_dir))?;
+    storage.sync_dir(main_dir).map_err(io_err(main_dir))
+}
+
 /// Reads `a..b` and writes the same bytes back, in chunks.
 fn rewrite(file: &dyn StorageFile, path: &Path, a: u64, b: u64) -> Result<()> {
     let mut at = a;
@@ -1249,4 +1283,58 @@ fn seg_infos(segs: &BTreeMap<u64, Seg>, walk: &Walk, e: FrameAt) -> Vec<SegInfo>
             SegInfo { path: s.path.clone(), id: s.id, state, frames, first, last, version }
         })
         .collect()
+}
+
+#[cfg(all(test, feature = "fault-injection"))]
+mod tests {
+    use super::*;
+    use crate::env::TestEnv;
+    use crate::failpoint::FailAction;
+    use crate::storage::{SimOp, Storage};
+
+    #[test]
+    fn unlink_trim_leftovers_goes_lowest_first_then_syncs_the_directory() {
+        let (test_env, sim, _clock) = TestEnv::sim(3);
+        let env = Env::from(&test_env);
+        let main = Path::new("/j").join(MAIN_DIR);
+        sim.create_dir(Path::new("/j")).unwrap();
+        sim.create_dir(&main).unwrap();
+        for id in 1..=4 {
+            let f = sim.open(&main.join(segment_name(id)), OpenMode::CreateNew).unwrap();
+            f.write_all_at(&[1; 64], 0).unwrap();
+            f.sync_data().unwrap();
+        }
+        for d in [Path::new("/"), Path::new("/j"), &main] {
+            sim.sync_dir(d).unwrap();
+        }
+        let exists = |id| sim.exists(&main.join(segment_name(id))).unwrap();
+        let fail = FailAction::Error(io::ErrorKind::Other);
+
+        // Nothing to unlink: no call at all.
+        let dir_syncs = sim.op_count(SimOp::SyncDir);
+        unlink_trim_leftovers(&env, &main, &[]).unwrap();
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs);
+        assert_eq!(env.failpoints.hits("open.trim_leftovers.before_unlink"), 0);
+
+        // Given out of order, segment 1 goes first: the second unlink fails and only 1 is gone.
+        env.failpoints.set("open.trim_leftovers.before_unlink", fail, 1);
+        assert!(matches!(unlink_trim_leftovers(&env, &main, &[3, 1, 2]), Err(Error::Io { .. })));
+        assert_eq!((exists(1), exists(2), exists(3)), (false, true, true));
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs, "a directory sync after a failed unlink");
+
+        // A failure before the directory sync: the unlinks are made, the sync is not.
+        env.failpoints.set("open.trim_leftovers.before_dir_sync", fail, 0);
+        assert!(matches!(unlink_trim_leftovers(&env, &main, &[2]), Err(Error::Io { .. })));
+        assert!(!exists(2));
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs);
+
+        // Then one directory sync after the last unlink; after a power loss every unlink stays done.
+        unlink_trim_leftovers(&env, &main, &[3]).unwrap();
+        assert_eq!(sim.op_count(SimOp::SyncDir), dir_syncs + 1);
+        let trace = sim.trace();
+        assert!(trace[trace.len() - 2].starts_with("remove ") && trace[trace.len() - 2].ends_with(&segment_name(3)));
+        assert!(trace[trace.len() - 1].starts_with("sync_dir ") && trace[trace.len() - 1].ends_with(MAIN_DIR));
+        sim.power_loss(9);
+        assert_eq!((1..=4).filter(|&id| exists(id)).collect::<Vec<u64>>(), vec![4]);
+    }
 }

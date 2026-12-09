@@ -173,6 +173,11 @@ pub fn cached_reap_handles(journal: &crate::Journal) -> Vec<u64> {
     journal.inner.read.cached(crate::format::header::SegmentKind::Reap)
 }
 
+/// The main segment ids whose read handles the journal's handle cache holds, in cache order.
+pub fn cached_main_handles(journal: &crate::Journal) -> Vec<u64> {
+    journal.inner.read.cached(crate::format::header::SegmentKind::Main)
+}
+
 /// A simulated disk holding a fixture's files (`tests/fixtures/v1/README.md`), in its page cache and on its disk.
 ///
 /// The format is a list of entries, each `name_len u16 | name | file_len u64 | extent_count u32 | (offset u64, len
@@ -366,5 +371,27 @@ mod tests {
         encode_reap_body(SALT ^ 1, 1, 7, b"wrong salt", &mut seg);
         write_segment(&storage, &reap.join(segment_name(11)), SegmentKind::Reap, 11, &seg, 0);
         assert_eq!(reap_bodies(&storage, dir).unwrap(), vec![(9, 1, 4, b"one".to_vec()), (9, 1, 6, vec![])]);
+    }
+
+    #[test]
+    fn cached_main_handles_lists_the_main_segments_a_read_opened() {
+        use crate::{Class, Journal, Limits, Options, Start, TestEnv};
+        let (env, _sim, _clock) = TestEnv::sim(5);
+        let options = Options { segment_size: 1 << 20, max_record: 512 << 10, ..Options::default() };
+        let journal = Journal::open_with("/j", options, &env).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        // Three records of 400 KiB: the third rolls over into segment 2.
+        for i in 0..3u8 {
+            rt.block_on(journal.append(vec![i; 400 << 10], Class::Durable)).unwrap();
+        }
+        assert_eq!(cached_main_handles(&journal), Vec::<u64>::new());
+        let batch = journal.read(Start::Beginning, Limits::default()).unwrap();
+        assert_eq!(batch.records.len(), 3);
+        let mut cached = cached_main_handles(&journal);
+        cached.sort_unstable();
+        assert_eq!(cached, vec![1, 2]);
+        assert_eq!(cached_reap_handles(&journal), Vec::<u64>::new());
+        rt.block_on(journal.close()).unwrap();
+        env.threads.wait_all_exited();
     }
 }

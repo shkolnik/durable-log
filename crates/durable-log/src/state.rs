@@ -11,7 +11,7 @@ use crate::clock::{JournalClock, Kick};
 use crate::error::{Error, FailCause, Result};
 use crate::format::header::SegmentKind;
 use crate::journal::Class;
-use crate::position::Position;
+use crate::position::{Generation, Position};
 use crate::preparer::Dedicated;
 use crate::storage::StorageFile;
 
@@ -46,12 +46,30 @@ pub(crate) struct SegMeta {
     pub generation: u64,
     pub first_seq: u64,
     pub size: u64,
+    /// The header's activated-at, in journal time: what `trim_older_than` compares (spec 10). 0 until gate 3: unit
+    /// A's writer sets it when it activates a segment, unit B's recovery reads it from each kept segment's header.
+    pub activated_at: i64,
 }
 
-/// The segments readers can use, oldest first. Replaced, not mutated, on rollover.
+/// The segments readers can use, oldest first. Replaced, not mutated, on rollover and on a trim.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
+    /// The kept segments only: none at or below `trimmed_through`.
     pub main: Vec<SegMeta>,
+    /// The trim floor: main segments with an id at or below it are dropped (spec 10). 0 = nothing was trimmed.
+    pub trimmed_through: u64,
+}
+
+impl Catalog {
+    /// The lowest position that can still be read: the generation and first seq of the lowest kept segment.
+    /// `None` while nothing was trimmed.
+    pub fn first_kept(&self) -> Option<Position> {
+        if self.trimmed_through == 0 {
+            return None;
+        }
+        let first = self.main.first()?;
+        Some(Position::new(Generation::new(first.generation), first.first_seq))
+    }
 }
 
 /// One file the writer has written to and the sync thread has not yet fully synced.
@@ -144,6 +162,9 @@ pub(crate) enum InternalReq {
     Checkpoint(CheckpointReq, SyncSender<InternalReply>),
     /// `through`, which the writer clamps (spec 9).
     Reaped(u64, SyncSender<InternalReply>),
+    /// `through`, which the writer clamps below its active segment and the certified segment (spec 10).
+    #[expect(dead_code, reason = "gate 3 unit A sends it")]
+    Trimmed(u64, SyncSender<InternalReply>),
 }
 
 /// The priority slots: at most one pending request of each kind.
@@ -151,7 +172,11 @@ pub(crate) enum InternalReq {
 pub(crate) struct InternalSlots {
     pub checkpoint: Option<InternalReq>,
     pub reaped: Option<InternalReq>,
+    pub trimmed: Option<InternalReq>,
 }
+
+/// Picks the slot of one request kind.
+type SlotOf = fn(&mut InternalSlots) -> &mut Option<InternalReq>;
 
 /// What the writer's channel carries.
 pub(crate) enum WriterMsg {
@@ -202,18 +227,20 @@ impl WriterHandle {
     /// False if a request of that kind is already pending. Fills the slot, sends `Wake` and kicks `kick`.
     /// If the writer is gone, the request is dropped at once, so its reply channel closes and the requester sees it.
     pub fn internal(&self, req: InternalReq) -> bool {
-        let is_checkpoint = matches!(req, InternalReq::Checkpoint(..));
+        let slot_of: SlotOf = match req {
+            InternalReq::Checkpoint(..) => |s| &mut s.checkpoint,
+            InternalReq::Reaped(..) => |s| &mut s.reaped,
+            InternalReq::Trimmed(..) => |s| &mut s.trimmed,
+        };
         let mut slots = lock(&self.slots);
-        let slot = if is_checkpoint { &mut slots.checkpoint } else { &mut slots.reaped };
+        let slot = slot_of(&mut slots);
         if slot.is_some() {
             return false;
         }
         *slot = Some(req);
         drop(slots);
         if !self.send(WriterMsg::Wake) {
-            let mut slots = lock(&self.slots);
-            let slot = if is_checkpoint { &mut slots.checkpoint } else { &mut slots.reaped };
-            *slot = None;
+            *slot_of(&mut lock(&self.slots)) = None;
             return true;
         }
         self.kick.kick();
@@ -283,6 +310,10 @@ pub(crate) struct Shared {
     pub last_checkpoint_at: AtomicU64,
     /// Set when the writer has served the close request, whether or not it wrote the close mark (spec 12).
     pub close_served: AtomicBool,
+    /// Serializes trims (spec 10): held by a trim from before its `Trimmed` frame to the end of its unlinks.
+    /// `close` passes it before it releases `LOCK` (spec 12).
+    #[expect(dead_code, reason = "gate 3 unit A takes it")]
+    pub trim_gate: Mutex<()>,
     pub counters: Counters,
 }
 
@@ -386,6 +417,7 @@ impl Shared {
             sync_done: AtomicBool::new(false),
             last_checkpoint_at: AtomicU64::new(0),
             close_served: AtomicBool::new(false),
+            trim_gate: Mutex::new(()),
             counters: Counters::default(),
         })
     }

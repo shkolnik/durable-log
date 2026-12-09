@@ -10,7 +10,8 @@
 //!   is queued under the target's parent). `sync_dir` applies that directory's queue to the durable view.
 //! - File data lives per inode: a cache, a disk copy and a set of dirty sectors. Files only grow.
 //! - Power loss keeps, per file, a seeded subset of dirty sectors (and of sectors a failed sync left clean), and per
-//!   directory a seeded prefix of its queue. A seeded choice per file may also keep the cached length, with zeros
+//!   directory a seeded prefix of its queue. With [`UnlinkLoss::AnySubset`] the unlinks in a queue are kept as a
+//!   seeded arbitrary subset instead, each on its own: recovery must not rely on their order (spec 8.5c). A seeded choice per file may also keep the cached length, with zeros
 //!   where sectors were not kept. Entries whose parent directory is not durable are dropped. Then the cache becomes
 //!   the disk.
 //! - A crash point that fires on a write first applies a seeded prefix of it (none, all, or in between).
@@ -31,6 +32,16 @@ use super::{LockGuard, OpenMode, Storage, StorageFile};
 pub enum Crash {
     Kill,
     PowerLoss(u64),
+}
+
+/// Which un-fsynced unlinks a power loss keeps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnlinkLoss {
+    /// Like every other directory operation: a seeded prefix of each directory's queue.
+    Prefix,
+    /// A seeded arbitrary subset of each directory's unlinks, whatever their order. The other operations still
+    /// keep a seeded prefix, and the choices for file data are the same as with `Prefix` for the same seed.
+    AnySubset,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -234,7 +245,7 @@ impl Model {
                 }
                 match then {
                     Crash::Kill => self.kill(),
-                    Crash::PowerLoss(seed) => self.power_loss(seed),
+                    Crash::PowerLoss(seed) => self.power_loss(seed, UnlinkLoss::Prefix),
                 }
                 return Err(killed());
             }
@@ -364,13 +375,21 @@ impl Model {
         self.locks.clear();
     }
 
-    fn power_loss(&mut self, seed: u64) {
+    fn power_loss(&mut self, seed: u64, unlinks: UnlinkLoss) {
         self.kill();
         let mut rng = Rng(seed);
+        // The unlink choices of `AnySubset` draw from their own stream, so every other choice equals `Prefix`'s.
+        let mut coins = Rng(seed ^ 0x756e_6c69_6e6b_7321);
         for (_, ops) in std::mem::take(&mut self.pending) {
             let k = rng.below(ops.len() as u64 + 1) as usize;
-            for op in &ops[..k] {
-                apply(&mut self.durable, op);
+            for (i, op) in ops.iter().enumerate() {
+                let keep = match (unlinks, op) {
+                    (UnlinkLoss::AnySubset, DirOp::Remove(_)) => coins.below(2) == 0,
+                    _ => i < k,
+                };
+                if keep {
+                    apply(&mut self.durable, op);
+                }
             }
         }
         for f in self.inodes.values_mut() {
@@ -463,9 +482,14 @@ impl SimStorage {
     }
     /// Kill, then keep a seeded subset of unsynced sectors per file (dirty, or left clean by a failed sync), maybe the
     /// cached file length with zeros where sectors were not kept, and a seeded prefix-closed subset of unsynced
-    /// directory operations; the cache becomes the disk.
+    /// directory operations; the cache becomes the disk. It equals `power_loss_with(seed, UnlinkLoss::Prefix)`.
     pub fn power_loss(&self, seed: u64) {
-        self.m().power_loss(seed);
+        self.power_loss_with(seed, UnlinkLoss::Prefix);
+    }
+    /// `power_loss`, with a choice of which un-fsynced unlinks survive: a seeded prefix of each directory's queue,
+    /// as for every other operation, or a seeded arbitrary subset of each directory's unlinks.
+    pub fn power_loss_with(&self, seed: u64, unlinks: UnlinkLoss) {
+        self.m().power_loss(seed, unlinks);
     }
     /// At the n-th counted storage call from now, that call fails and the crash happens. A write cut by the crash
     /// first applies a seeded prefix of its bytes. Calls through dead sessions or handles are not counted.
@@ -814,5 +838,93 @@ impl StorageFile for SimFile {
 impl Drop for SimFile {
     fn drop(&mut self) {
         lock(&self.model).handles -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UNLINKS: u64 = 6;
+
+    fn seg(i: u64) -> PathBuf {
+        PathBuf::from(format!("/d/{i}"))
+    }
+
+    /// Files 1 to 6 synced and named durably, then unlinked in order without a directory sync, then a create after
+    /// the unlinks in the same queue. A data file has synced sectors and unsynced rewrites.
+    fn scenario() -> Arc<SimStorage> {
+        let sim = SimStorage::new();
+        sim.create_dir(Path::new("/d")).unwrap();
+        sim.sync_dir(Path::new("/")).unwrap();
+        for i in 1..=UNLINKS {
+            sim.open(&seg(i), OpenMode::CreateNew).unwrap().sync_data().unwrap();
+        }
+        let data = sim.open(Path::new("/d/data"), OpenMode::CreateNew).unwrap();
+        data.write_all_at(&[1; 4 * SECTOR as usize], 0).unwrap();
+        data.sync_data().unwrap();
+        sim.sync_dir(Path::new("/d")).unwrap();
+        data.write_all_at(&[2; 4 * SECTOR as usize], 0).unwrap();
+        for i in 1..=UNLINKS {
+            sim.remove_file(&seg(i)).unwrap();
+        }
+        sim.open(Path::new("/d/new"), OpenMode::CreateNew).unwrap();
+        sim
+    }
+
+    /// The unlinks a power loss kept, whether the create after them was kept, and the data file's disk bytes.
+    fn outcome(sim: &SimStorage) -> (Vec<u64>, bool, Vec<u8>) {
+        let names = sim.list(Path::new("/d")).unwrap();
+        let unlinked = (1..=UNLINKS).filter(|i| !names.contains(&i.to_string())).collect();
+        (unlinked, names.contains(&"new".to_string()), sim.read_disk(Path::new("/d/data")).unwrap())
+    }
+
+    #[test]
+    fn power_loss_with_prefix_equals_power_loss() {
+        for seed in 0..200 {
+            let (a, b) = (scenario(), scenario());
+            a.power_loss(seed);
+            b.power_loss_with(seed, UnlinkLoss::Prefix);
+            let out = outcome(&a);
+            assert_eq!(out, outcome(&b), "seed {seed}");
+            // A prefix: the unlinks kept are 1 to n, and the create is kept only after all of them.
+            let n = out.0.len() as u64;
+            assert_eq!(out.0, (1..=n).collect::<Vec<_>>(), "seed {seed}");
+            assert!(!out.1 || n == UNLINKS, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn power_loss_with_any_subset_keeps_a_seeded_subset_of_unlinks() {
+        let mut later_without_earlier = 0;
+        let mut sizes = BTreeSet::new();
+        for seed in 0..200 {
+            let (any, again, prefix) = (scenario(), scenario(), scenario());
+            any.power_loss_with(seed, UnlinkLoss::AnySubset);
+            again.power_loss_with(seed, UnlinkLoss::AnySubset);
+            prefix.power_loss_with(seed, UnlinkLoss::Prefix);
+            let (unlinked, new, data) = outcome(&any);
+            assert_eq!((unlinked.clone(), new, data.clone()), outcome(&again), "seed {seed}: not deterministic");
+            // Only the unlinks differ from `Prefix`: the create and the file data are the same.
+            let (_, prefix_new, prefix_data) = outcome(&prefix);
+            assert_eq!((new, data), (prefix_new, prefix_data), "seed {seed}");
+            if unlinked.iter().enumerate().any(|(i, &id)| id != i as u64 + 1) {
+                later_without_earlier += 1;
+            }
+            sizes.insert(unlinked.len());
+        }
+        assert!(later_without_earlier > 0, "no seed kept a later unlink and dropped an earlier one");
+        assert_eq!(sizes, (0..=UNLINKS as usize).collect::<BTreeSet<_>>(), "not every subset size occurs");
+    }
+
+    #[test]
+    fn a_directory_sync_makes_every_unlink_durable_in_both_modes() {
+        for unlinks in [UnlinkLoss::Prefix, UnlinkLoss::AnySubset] {
+            let sim = scenario();
+            sim.sync_dir(Path::new("/d")).unwrap();
+            sim.power_loss_with(5, unlinks);
+            let (unlinked, new, _) = outcome(&sim);
+            assert_eq!((unlinked, new), ((1..=UNLINKS).collect(), true), "{unlinks:?}");
+        }
     }
 }

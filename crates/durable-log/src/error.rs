@@ -28,6 +28,9 @@ pub enum Error {
     PositionLost { position: Position, generation_ended_at: Option<Position> },
     /// The position was never issued by this journal.
     UnknownPosition(Position),
+    /// The position is below the trim floor: a trim dropped its segment (R10). `first_kept` is the lowest position
+    /// that can still be read; pass it to `Start::AtOrAfter`.
+    Trimmed { first_kept: Position },
     /// Data at or below the certified position is damaged.
     Corrupt(Box<CorruptDetail>),
     /// The files use a format version or frame kind this build does not know.
@@ -83,6 +86,9 @@ impl std::fmt::Display for Error {
                 write!(f, "position {position} was lost in a crash; no record of its generation survived")
             }
             Error::UnknownPosition(position) => write!(f, "position {position} was never issued by this journal"),
+            Error::Trimmed { first_kept } => {
+                write!(f, "the position was trimmed; the first kept position is {first_kept}")
+            }
             Error::Corrupt(d) => {
                 write!(f, "corrupt data in {} at offset {}", d.path.display(), d.offset)?;
                 if let Some(position) = d.position {
@@ -172,6 +178,7 @@ mod tests {
             Error::PositionLost { position: p, generation_ended_at: Some(p) },
             Error::PositionLost { position: p, generation_ended_at: None },
             Error::UnknownPosition(p),
+            Error::Trimmed { first_kept: p },
             Error::Corrupt(Box::new(CorruptDetail {
                 path: "/j/seg-2".into(),
                 offset: 4096,
@@ -190,9 +197,10 @@ mod tests {
         assert!(all[2].to_string().contains("/j/seg-1"));
         assert!(all[2].to_string().contains("sync failed"));
         assert!(all[7].to_string().contains("g8.103"));
-        assert!(all[10].to_string().contains("/j/seg-2"));
-        assert!(all[11].to_string().contains("/j/seg-3"));
-        assert!(all[14].to_string().contains("/j/seg-4"));
+        assert!(all[10].to_string().contains("g8.103"));
+        assert!(all[11].to_string().contains("/j/seg-2"));
+        assert!(all[12].to_string().contains("/j/seg-3"));
+        assert!(all[15].to_string().contains("/j/seg-4"));
     }
 
     #[test]
@@ -224,6 +232,7 @@ mod tests {
             ("ObserverPanicked", Error::ObserverPanicked { position: p }),
             ("PositionLost", Error::PositionLost { position: p, generation_ended_at: None }),
             ("UnknownPosition", Error::UnknownPosition(p)),
+            ("Trimmed", Error::Trimmed { first_kept: p }),
             (
                 "Corrupt",
                 Error::Corrupt(Box::new(CorruptDetail {
@@ -256,6 +265,7 @@ mod tests {
             | Error::ObserverPanicked { .. }
             | Error::PositionLost { .. }
             | Error::UnknownPosition(_)
+            | Error::Trimmed { .. }
             | Error::Corrupt(_)
             | Error::UnsupportedFormat { .. }
             | Error::UnsupportedFilesystem { .. }
@@ -268,7 +278,7 @@ mod tests {
     #[test]
     fn error_kind_helpers() {
         let all = every_variant();
-        assert_eq!(all.len(), 15);
+        assert_eq!(all.len(), 16);
         for (name, e) in &all {
             assert!(listed(e));
             assert_eq!(e.is_closed(), *name == "Closed", "is_closed on {name}");

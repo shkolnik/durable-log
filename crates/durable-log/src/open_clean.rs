@@ -245,7 +245,13 @@ fn write_open_mark(
     fp("open.clean.after_mark", &path)?;
     spare.file.sync_data().map_err(io_err(&path))?;
     fp("open.clean.after_sync", &path)?;
-    let meta = SegMeta { id: spare.id, generation: rec.generation, first_seq: rec.next_seq, size: spare.size };
+    let meta = SegMeta {
+        id: spare.id,
+        generation: rec.generation,
+        first_seq: rec.next_seq,
+        size: spare.size,
+        activated_at: 0,
+    };
     Ok(Placed { active: spare, end_offset: HEADER_LEN + MARK_LEN, new_segment: Some(meta), kept })
 }
 
