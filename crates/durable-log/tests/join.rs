@@ -129,7 +129,8 @@ fn read_across_generations_after_reopen() {
     assert_eq!(fx.j().info().generation.get(), 2);
     let e = fx.append(bytes(5, 100));
     let f = fx.append(bytes(6, 450_000));
-    fx.close();
+    // R6: a kill, so the reopen starts generation 3.
+    fx.kill();
     fx.reopen();
     assert_eq!(fx.j().info().generation.get(), 3);
     let g = fx.append(bytes(7, 100));
@@ -196,7 +197,8 @@ fn follower_across_reopen() {
         fx.reopen();
         let c = fx.append(bytes(3, 510_000));
         let d = fx.append(bytes(4, 100));
-        assert_eq!(c.generation().get(), 2);
+        // R6: a clean close and reopen keep the generation; a kill starts the next one.
+        assert_eq!(c.generation().get(), if kill { 2 } else { 1 });
         let mut fol = fx.j().follow(Start::After(cursor));
         let mut next: Vec<Position> = Vec::new();
         while next.last() != Some(&d) {

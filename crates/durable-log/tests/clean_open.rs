@@ -155,6 +155,15 @@ fn create_env(seed: u64, options: Options, short_segment: Option<u64>) -> Fx {
     Fx { seed, env, sim, rt: rt(), journal: Some(journal), acked: BTreeMap::new(), markers: 0 }
 }
 
+/// A new journal whose segment 1 has the full `segment_size` (R8: a new journal starts in a short segment, so it is
+/// created with the default short size, which `segment_size` caps), and whose later opens make short segments of
+/// `short_segment`.
+fn create_then_short(seed: u64, options: Options, short_segment: Option<u64>) -> Fx {
+    let mut fx = create_env(seed, options, None);
+    fx.env.short_segment = short_segment;
+    fx
+}
+
 /// A fixture's journal, unopened.
 fn from_fixture(seed: u64, bytes: &[u8]) -> Fx {
     let (env, _, _clock) = TestEnv::sim(seed);
@@ -506,7 +515,7 @@ fn clean_close_at_a_segment_end_reopens_clean() {
 
 /// A close that leaves less than a mark's room in the data area: the close mark fits, the open mark does not.
 fn close_with_8_bytes_left(seed: u64, size: u64, short_segment: Option<u64>, keep_spare: bool) -> Fx {
-    let mut fx = create_env(seed, opts(size), short_segment);
+    let mut fx = create_then_short(seed, opts(size), short_segment);
     // The close mark goes at the frontier and leaves 8 bytes of data area.
     fx.fill_to(size - RESERVE - MARK - 8);
     fx.wait_spares(1);
@@ -619,7 +628,7 @@ fn kill_inside_the_open_marks_activation_is_a_crash_open() {
 /// Waits for units B and C.
 #[test]
 fn close_on_a_full_disk_without_room_then_open_is_a_crash_open() {
-    let mut fx = create_env(9, opts(MIB), Some(64 * KIB));
+    let mut fx = create_then_short(9, opts(MIB), Some(64 * KIB));
     fx.wait_spares(1);
     // Roll into segment 2; from then on no file can be created, so no spare follows it.
     fx.fill_to(MIB - RESERVE - 64);
@@ -673,7 +682,8 @@ fn open_mark_is_synced_before_any_append() {
 #[test]
 fn power_loss_after_clean_open_is_a_crash_open() {
     let options = opts(4 * MIB);
-    let mut fx = create(11, options.clone());
+    // Segment 1 has the full 4 MiB (R8: else a new journal starts in a 1 MiB short segment).
+    let mut fx = create_env(11, options.clone(), Some(4 * MIB));
     fx.appends(3);
     fx.close().unwrap();
     fx.reopen(options.clone()).unwrap();
