@@ -65,6 +65,15 @@ pub(crate) fn clean_open(
 
     // C8, after C7's sync and never before it. Trim leftovers (gate 3) would go first.
     reap_leftovers(&env, dir, &rec, kept_reap)?;
+    // The kept reap spare goes to the reap preparer as ready, so it is used, not filled again.
+    let kept_reap_spare = match kept_reap {
+        Some(id) => {
+            let path = dir.join(REAP_DIR).join(segment_name(id));
+            let file = storage.open(&path, OpenMode::ReadWrite).map_err(io_err(&path))?;
+            Some(Spare { id, file, size: options.reap_segment_size })
+        }
+        None => None,
+    };
 
     // C9: the generation and the next seq of the run that closed. No table entry, no `GenerationStart`.
     let mut catalog = rec.catalog.main;
@@ -82,6 +91,7 @@ pub(crate) fn clean_open(
         main_preparer: None,
         opened_clean: true,
         kept_spares: placed.kept,
+        kept_reap_spare,
     };
     start_threads(dir, options, env, lock_guard, fs, boot)
 }

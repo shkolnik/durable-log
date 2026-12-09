@@ -1059,3 +1059,32 @@ fn clean_reopen_with_another_segment_size_drops_the_old_spare() {
     fx.assert_acked("after the size change");
     fx.close().unwrap();
 }
+
+/// C6 keeps the reap spare, and the reap preparer starts with it: three clean reopens with a TTL make no new reap
+/// file (and no new main file).
+#[test]
+fn clean_reopen_with_a_ttl_reuses_the_reap_spare() {
+    let mut options = opts(MIB);
+    options.reap_ttl = Some(Duration::from_secs(3600));
+    let mut fx = create(23, options.clone());
+    fx.appends(3);
+    fx.wait_spares(1);
+    wait_for("the reap spare", || fx.info().reap_spare_ready);
+    fx.close().unwrap();
+    let reap_dir = dir().join("reap");
+    let reap_files = fx.sim.list(&reap_dir).unwrap();
+    assert_eq!(reap_files.len(), 1, "one reap spare: {reap_files:?}");
+    let creates = fx.sim.op_count(SimOp::Create);
+    for cycle in 0..3 {
+        fx.reopen(options.clone()).unwrap();
+        assert!(fx.info().opened_clean, "cycle {cycle}");
+        fx.wait_spares(1);
+        wait_for("the reap spare", || fx.info().reap_spare_ready);
+        assert_eq!(fx.sim.list(&reap_dir).unwrap(), reap_files, "cycle {cycle}: the reap spare is the same file");
+        assert_eq!(fx.sim.op_count(SimOp::Create), creates, "cycle {cycle}: no file was created");
+        fx.close().unwrap();
+    }
+    fx.reopen(options).unwrap();
+    fx.assert_acked("after the clean reopens");
+    fx.close().unwrap();
+}

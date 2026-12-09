@@ -393,6 +393,8 @@ pub(crate) struct Boot {
     pub opened_clean: bool,
     /// Spares a clean open kept (C6), with consecutive ids after `active`. Empty when `main_preparer` is `Some`.
     pub kept_spares: Vec<Spare>,
+    /// The reap spare a clean open kept (C6, with a TTL): the reap preparer starts with it ready.
+    pub kept_reap_spare: Option<Spare>,
 }
 
 /// The reap book at open (spec 8.8): `next_id` above every reap id the journal could have used, `max(next_reap_id,
@@ -549,6 +551,7 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
         main_preparer: None,
         opened_clean: false,
         kept_spares: Vec::new(),
+        kept_reap_spare: None,
     })
 }
 
@@ -575,6 +578,7 @@ pub(crate) fn start_threads(
         main_preparer,
         opened_clean,
         kept_spares,
+        kept_reap_spare,
     } = boot;
     let main_dir = dir.join(MAIN_DIR);
     let reap_dir = dir.join(REAP_DIR);
@@ -620,7 +624,7 @@ pub(crate) fn start_threads(
             1,
             fail_journal(&shared),
             options.prefill,
-            Vec::new(),
+            kept_reap_spare.into_iter().collect(),
         ))
     });
 
