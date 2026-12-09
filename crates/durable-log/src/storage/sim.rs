@@ -11,9 +11,12 @@
 //! - File data lives per inode: a cache, a disk copy and a set of dirty sectors. Files only grow.
 //! - Power loss keeps, per file, a seeded subset of dirty sectors (and of sectors a failed sync left clean), and per
 //!   directory a seeded prefix of its queue. With [`UnlinkLoss::AnySubset`] the unlinks in a queue are kept as a
-//!   seeded arbitrary subset instead, each on its own: recovery must not rely on their order (spec 8.5c). A seeded choice per file may also keep the cached length, with zeros
-//!   where sectors were not kept. Entries whose parent directory is not durable are dropped. Then the cache becomes
-//!   the disk.
+//!   seeded arbitrary subset instead, each on its own: recovery must not rely on their order (spec 8.5c). With
+//!   [`UnlinkLoss::AnySubsetAndMkdirs`] each directory creation in a queue is also kept on its own coin flip, so a
+//!   later rename can survive without an earlier mkdir in the same directory. POSIX gives no order between unsynced
+//!   namespace operations, and btrfs showed this one (gate 4). A seeded choice per file may also keep the cached
+//!   length, with zeros where sectors were not kept. Entries whose parent directory is not durable are dropped. Then
+//!   the cache becomes the disk.
 //! - A crash point that fires on a write first applies a seeded prefix of it (none, all, or in between).
 //! - Sessions: `SimStorage::session` captures the current epoch. Every call through a session or file handle from an
 //!   older epoch fails with "killed" and is not counted. The root `SimStorage` is unchecked, for test drivers, but
@@ -42,6 +45,9 @@ pub enum UnlinkLoss {
     /// A seeded arbitrary subset of each directory's unlinks, whatever their order. The other operations still
     /// keep a seeded prefix, and the choices for file data are the same as with `Prefix` for the same seed.
     AnySubset,
+    /// `AnySubset`, and each directory creation (mkdir) of a queue is kept or lost on its own coin flip, whatever
+    /// its place in the queue. The unlink choices and every other choice equal `AnySubset`'s for the same seed.
+    AnySubsetAndMkdirs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -385,11 +391,15 @@ impl Model {
         let mut rng = Rng(seed);
         // The unlink choices of `AnySubset` draw from their own stream, so every other choice equals `Prefix`'s.
         let mut coins = Rng(seed ^ 0x756e_6c69_6e6b_7321);
+        // The mkdir choices of `AnySubsetAndMkdirs` draw from a third stream, so its unlink choices equal
+        // `AnySubset`'s.
+        let mut dir_coins = Rng(seed ^ 0x6d6b_6469_7273_2121);
         for (_, ops) in std::mem::take(&mut self.pending) {
             let k = rng.below(ops.len() as u64 + 1) as usize;
             for (i, op) in ops.iter().enumerate() {
                 let keep = match (unlinks, op) {
-                    (UnlinkLoss::AnySubset, DirOp::Remove(_)) => coins.below(2) == 0,
+                    (UnlinkLoss::AnySubset | UnlinkLoss::AnySubsetAndMkdirs, DirOp::Remove(_)) => coins.below(2) == 0,
+                    (UnlinkLoss::AnySubsetAndMkdirs, DirOp::Create(_, Node::Dir)) => dir_coins.below(2) == 0,
                     _ => i < k,
                 };
                 if keep {
@@ -492,7 +502,8 @@ impl SimStorage {
         self.power_loss_with(seed, UnlinkLoss::Prefix);
     }
     /// `power_loss`, with a choice of which un-fsynced unlinks survive: a seeded prefix of each directory's queue,
-    /// as for every other operation, or a seeded arbitrary subset of each directory's unlinks.
+    /// as for every other operation, or a seeded arbitrary subset of each directory's unlinks (and, with
+    /// `AnySubsetAndMkdirs`, of its mkdirs).
     pub fn power_loss_with(&self, seed: u64, unlinks: UnlinkLoss) {
         self.m().power_loss(seed, unlinks);
     }
@@ -952,5 +963,66 @@ mod tests {
             let (unlinked, new, _) = outcome(&sim);
             assert_eq!((unlinked, new), ((1..=UNLINKS).collect(), true), "{unlinks:?}");
         }
+    }
+
+    const MKDIRS: u64 = 4;
+
+    /// `/d` durable with a synced file `old`; then, unsynced in `/d`'s queue: mkdirs `m1` to `m4`, and a rename of
+    /// `old` to `new` after them (a create then commit, as a journal create does).
+    fn mkdir_scenario() -> Arc<SimStorage> {
+        let sim = SimStorage::new();
+        sim.create_dir(Path::new("/d")).unwrap();
+        sim.sync_dir(Path::new("/")).unwrap();
+        sim.open(Path::new("/d/old"), OpenMode::CreateNew).unwrap().sync_data().unwrap();
+        sim.sync_dir(Path::new("/d")).unwrap();
+        for i in 1..=MKDIRS {
+            sim.create_dir(&PathBuf::from(format!("/d/m{i}"))).unwrap();
+        }
+        sim.rename(Path::new("/d/old"), Path::new("/d/new")).unwrap();
+        sim
+    }
+
+    /// The mkdirs a power loss kept, and whether it kept the rename.
+    fn mkdir_outcome(sim: &SimStorage) -> (Vec<u64>, bool) {
+        let names = sim.list(Path::new("/d")).unwrap();
+        let kept = (1..=MKDIRS).filter(|i| names.contains(&format!("m{i}"))).collect();
+        (kept, names.contains(&"new".to_string()))
+    }
+
+    /// `AnySubsetAndMkdirs` keeps each mkdir on its own: over the seeds, some keep the rename and drop an earlier
+    /// mkdir, which `Prefix` and `AnySubset` never do. Its unlink and data choices equal `AnySubset`'s.
+    #[test]
+    fn power_loss_with_any_subset_and_mkdirs_keeps_each_mkdir_on_its_own() {
+        let mut rename_without_mkdir = 0;
+        let mut sizes = BTreeSet::new();
+        for seed in 0..200 {
+            let (a, again) = (mkdir_scenario(), mkdir_scenario());
+            a.power_loss_with(seed, UnlinkLoss::AnySubsetAndMkdirs);
+            again.power_loss_with(seed, UnlinkLoss::AnySubsetAndMkdirs);
+            let (kept, renamed) = mkdir_outcome(&a);
+            assert_eq!((kept.clone(), renamed), mkdir_outcome(&again), "seed {seed}: not deterministic");
+            if renamed && kept.len() < MKDIRS as usize {
+                rename_without_mkdir += 1;
+            }
+            sizes.insert(kept.len());
+            for unlinks in [UnlinkLoss::Prefix, UnlinkLoss::AnySubset] {
+                let b = mkdir_scenario();
+                b.power_loss_with(seed, unlinks);
+                let (kept, renamed) = mkdir_outcome(&b);
+                assert!(!renamed || kept.len() == MKDIRS as usize, "seed {seed} {unlinks:?}: rename without a mkdir");
+            }
+            // Without mkdirs in the queue, the choices are exactly `AnySubset`'s.
+            let (x, y) = (scenario(), scenario());
+            x.power_loss_with(seed, UnlinkLoss::AnySubsetAndMkdirs);
+            y.power_loss_with(seed, UnlinkLoss::AnySubset);
+            assert_eq!(outcome(&x), outcome(&y), "seed {seed}");
+        }
+        assert!(rename_without_mkdir > 0, "no seed kept the rename and dropped an earlier mkdir");
+        assert_eq!(sizes, (0..=MKDIRS as usize).collect::<BTreeSet<_>>(), "not every subset size occurs");
+        // A directory sync makes every mkdir durable.
+        let sim = mkdir_scenario();
+        sim.sync_dir(Path::new("/d")).unwrap();
+        sim.power_loss_with(5, UnlinkLoss::AnySubsetAndMkdirs);
+        assert_eq!(mkdir_outcome(&sim), ((1..=MKDIRS).collect(), true));
     }
 }

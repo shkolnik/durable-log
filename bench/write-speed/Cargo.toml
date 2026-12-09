@@ -18,5 +18,10 @@ rand = { version = "0.9", features = ["small_rng"] }
 libc = "0.2"
 durable-log = { path = "../../crates/durable-log" }
 
+[features]
+# The crate's storage counters and the full tail scan, for `write-speed open` only. Latency runs use the build
+# without it.
+open-stats = ["durable-log/fault-injection"]
+
 [lints]
 workspace = true

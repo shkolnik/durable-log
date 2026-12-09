@@ -1,0 +1,18 @@
+{
+  "cell": "quiet",
+  "certifies": 0,
+  "clock_checkpoint_secs": 30,
+  "kind": "idle",
+  "mode": "idle",
+  "prefill": "background",
+  "records": 100,
+  "rep": 1,
+  "secs": 300,
+  "segment_mib": 32,
+  "store": "durable-log-crate",
+  "syncs": 10,
+  "syncs_per_hour": 120.0,
+  "syscw": 10,
+  "syscw_per_hour": 120.0,
+  "wchar_bytes": 960
+}

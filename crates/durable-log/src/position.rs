@@ -2,7 +2,10 @@
 
 use crate::error::{Error, Result};
 
-/// The generation of a journal open. Every successful open starts a higher one.
+/// The generation of a journal run. The create of a journal starts generation 1, and every open after an unclean
+/// stop (a kill, a power loss, a failed journal) starts a higher one. An open after a clean `close` continues the
+/// generation. So the same generation after a restart means nothing was lost, and a higher one means an unclean stop
+/// since, where an unsynced tail may have been lost.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Generation(u64);
 
@@ -18,6 +21,11 @@ impl Generation {
 }
 
 /// Where a record sits in the journal. Orders like the journal: by generation, then by sequence number.
+///
+/// Within a generation, positions are dense and strictly increasing. A position is never reused for another record,
+/// also not after a power loss: the open after it starts a new generation. To store one, use [`Position::encode`],
+/// the `Display` form or [`Position::parts`]; all three are stable. To resume from a stored position without
+/// asking whether it still exists, read from [`Start::AtOrAfter`](crate::Start::AtOrAfter).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Position {
     generation: Generation,
@@ -32,8 +40,9 @@ impl Position {
     /// The position with this generation and sequence number, for consumers that store the two numbers
     /// themselves. Every pair is accepted, `(0, 0)` and `(u64::MAX, u64::MAX)` included. Whether the journal issued
     /// it is checked where it is used: reads and [`Journal::wait_durable`](crate::Journal::wait_durable) answer
-    /// `UnknownPosition` for a position never issued and `PositionLost` for one lost in a crash, exactly as for a
-    /// stored position. `Position::from_parts(g, s).parts() == (g, s)` for every pair.
+    /// `UnknownPosition` for a position never issued and `PositionLost` for one lost in a crash, and reads answer
+    /// `Trimmed` below the trim floor, exactly as for a stored position.
+    /// `Position::from_parts(g, s).parts() == (g, s)` for every pair.
     pub const fn from_parts(generation: u64, seq: u64) -> Position {
         Position { generation: Generation(generation), seq }
     }

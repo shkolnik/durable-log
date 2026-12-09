@@ -1,0 +1,165 @@
+=== btrfs v1 seed 1 (reapable 0): guest exit 0, 186 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload v1, seed 1, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: workload start: seed 1, reapable false, fs_type btrfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 60 syncs, 62 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 
+replay: log /dev/vdb has 2060 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 1885 writes (34697216 bytes), 204 flush or FUA entries, 64 marks, 0 discards; 186 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1489, fua+metadata, after mark m14): CHECK ok: 1500 acknowledged, 338 records present, 6 barriers and durable up to g1.300 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1691, fua+metadata, after mark m32): CHECK ok: 1500 acknowledged, 799 records present, 15 barriers and durable up to g1.750 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1883, fua+metadata, after mark m50): CHECK ok: 1500 acknowledged, 1249 records present, 24 barriers and durable up to g1.1200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 186 (entry 2057, fua+metadata, after mark m62): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+=== btrfs v1 seed 2 (reapable 1): guest exit 0, 342 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload v1, seed 2, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: workload start: seed 2, reapable true, fs_type btrfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 62 syncs, 62 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 
+replay: log /dev/vdb has 2781 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 2528 writes (45740032 bytes), 360 flush or FUA entries, 64 marks, 0 discards; 342 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1480, fua+metadata, after mark m8): CHECK ok: 1500 acknowledged, 150 records present, 3 barriers and durable up to g1.150 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1663, fua+metadata, after mark m18): CHECK ok: 1500 acknowledged, 450 records present, 8 barriers and durable up to g1.400 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1861, fua+metadata, after mark m30): CHECK ok: 1500 acknowledged, 749 records present, 14 barriers and durable up to g1.700 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 200 (entry 2038, fua+metadata, after mark m38): CHECK ok: 1500 acknowledged, 900 records present, 18 barriers and durable up to g1.900 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 250 (entry 2259, fua+metadata, after mark m44): CHECK ok: 1500 acknowledged, 1100 records present, 21 barriers and durable up to g1.1050 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 300 (entry 2525, fua+metadata, after mark m54): CHECK ok: 1500 acknowledged, 1300 records present, 26 barriers and durable up to g1.1300 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 342 (entry 2778, fua+metadata, after mark m62): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+=== btrfs trim-clean seed 1 (reapable 0): guest exit 0, 198 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload trim-clean, seed 1, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: phase start: records 0..750, seed 1, reapable false, fs_type btrfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.500
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 1, reapable false, fs_type btrfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 2100 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 1913 writes (35061760 bytes), 216 flush or FUA entries, 70 marks, 0 discards; 198 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1485, fua+metadata, after mark m12): CHECK ok: 750 acknowledged, 300 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1684, fua+metadata, after mark m28): CHECK ok: 750 acknowledged, 700 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1879, fua+metadata, after mark m51): CHECK ok: 1500 acknowledged, 600 records present, 22 barriers and durable up to g1.1050 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+POINT ok point 198 (entry 2097, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1001 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+=== btrfs trim-clean seed 2 (reapable 1): guest exit 0, 358 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload trim-clean, seed 2, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: phase start: records 0..750, seed 2, reapable true, fs_type btrfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.550
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 2, reapable true, fs_type btrfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 32 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 69 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 2829 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 2561 writes (46182400 bytes), 376 flush or FUA entries, 71 marks, 0 discards; 358 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1480, fua+metadata, after mark m8): CHECK ok: 750 acknowledged, 150 records present, 3 barriers and durable up to g1.150 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1659, fua+metadata, after mark m16): CHECK ok: 750 acknowledged, 400 records present, 7 barriers and durable up to g1.350 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1855, fua+metadata, after mark m28): CHECK ok: 750 acknowledged, 650 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 200 (entry 2036, fua+metadata, after mark m41): CHECK ok: 1500 acknowledged, 301 records present, 17 barriers and durable up to g1.800 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 250 (entry 2236, fua+metadata, after mark m49): CHECK ok: 1500 acknowledged, 501 records present, 21 barriers and durable up to g1.1000 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 300 (entry 2492, fua+metadata, after mark m57): CHECK ok: 1500 acknowledged, 651 records present, 25 barriers and durable up to g1.1200 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 350 (entry 2760, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 901 records present, 30 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 358 (entry 2826, fua+metadata, after mark m69): CHECK ok: 1500 acknowledged, 951 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+=== btrfs +C v1 seed 1 (reapable 0): guest exit 0, 186 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload v1, seed 1, 1500 records, reapable 0, nocow 1
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: journal directory attributes: ---------------C------ /mnt/j/journal
+Q: workload start: seed 1, reapable false, fs_type btrfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 60 syncs, 62 marks
+Q: segment attributes: 4 of 4 files have C
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 
+replay: log /dev/vdb has 2017 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 1842 writes (33980416 bytes), 204 flush or FUA entries, 64 marks, 0 discards; 186 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1489, fua+metadata, after mark m14): CHECK ok: 1500 acknowledged, 338 records present, 6 barriers and durable up to g1.300 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1680, fua+metadata, after mark m32): CHECK ok: 1500 acknowledged, 799 records present, 15 barriers and durable up to g1.750 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1872, fua+metadata, after mark m50): CHECK ok: 1500 acknowledged, 1249 records present, 24 barriers and durable up to g1.1200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 186 (entry 2014, fua+metadata, after mark m62): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+=== btrfs +C v1 seed 2 (reapable 1): guest exit 0, 346 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload v1, seed 2, 1500 records, reapable 1, nocow 1
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: journal directory attributes: ---------------C------ /mnt/j/journal
+Q: workload start: seed 2, reapable true, fs_type btrfs, generation 1
+Q: workload done: 1500 records, 30 barriers, 64 syncs, 64 marks
+Q: segment attributes: 4 of 4 files have C
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 
+replay: log /dev/vdb has 2567 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 2310 writes (42070016 bytes), 364 flush or FUA entries, 66 marks, 0 discards; 346 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1480, fua+metadata, after mark m8): CHECK ok: 1500 acknowledged, 150 records present, 3 barriers and durable up to g1.150 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1667, fua+metadata, after mark m20): CHECK ok: 1500 acknowledged, 450 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1850, fua+metadata, after mark m30): CHECK ok: 1500 acknowledged, 711 records present, 14 barriers and durable up to g1.700 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 200 (entry 2029, fua+metadata, after mark m37): CHECK ok: 1500 acknowledged, 900 records present, 17 barriers and durable up to g1.850 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 250 (entry 2207, fua+metadata, after mark m45): CHECK ok: 1500 acknowledged, 1050 records present, 21 barriers and durable up to g1.1050 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 300 (entry 2386, fua+metadata, after mark m53): CHECK ok: 1500 acknowledged, 1300 records present, 25 barriers and durable up to g1.1250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 346 (entry 2564, fua+metadata, after mark m64): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g1.1450 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+=== btrfs +C trim-clean seed 1 (reapable 0): guest exit 0, 204 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload trim-clean, seed 1, 1500 records, reapable 0, nocow 1
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: journal directory attributes: ---------------C------ /mnt/j/journal
+Q: phase start: records 0..750, seed 1, reapable false, fs_type btrfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.500
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 1, reapable false, fs_type btrfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: segment attributes: 4 of 4 files have C
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 2081 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 1891 writes (34652160 bytes), 222 flush or FUA entries, 70 marks, 0 discards; 204 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1485, fua+metadata, after mark m12): CHECK ok: 750 acknowledged, 300 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1673, fua+metadata, after mark m28): CHECK ok: 750 acknowledged, 700 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1864, fua+metadata, after mark m49): CHECK ok: 1500 acknowledged, 551 records present, 21 barriers and durable up to g1.1000 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+POINT ok point 200 (entry 2056, fua+metadata, after mark m67): CHECK ok: 1500 acknowledged, 1001 records present, 30 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+POINT ok point 204 (entry 2078, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1001 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+=== btrfs +C trim-clean seed 2 (reapable 1): guest exit 0, 348 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: btrfs, workload trim-clean, seed 2, 1500 records, reapable 1, nocow 1
+Q: fs_type at /mnt/j: statfs magic 0x9123683e (UNKNOWN)
+Q: journal directory attributes: ---------------C------ /mnt/j/journal
+Q: phase start: records 0..750, seed 2, reapable true, fs_type btrfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.550
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 2, reapable true, fs_type btrfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 32 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 69 marks
+Q: segment attributes: 4 of 4 files have C
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 2574 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 2311 writes (42135552 bytes), 366 flush or FUA entries, 71 marks, 0 discards; 348 flush points checked, 0 failed
+POINT ok point 1 (entry 1301, flush, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 1480, fua+metadata, after mark m8): CHECK ok: 750 acknowledged, 150 records present, 3 barriers and durable up to g1.150 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 1663, fua+metadata, after mark m18): CHECK ok: 750 acknowledged, 450 records present, 8 barriers and durable up to g1.400 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 1850, fua+metadata, after mark m30): CHECK ok: 750 acknowledged, 749 records present, 14 barriers and durable up to g1.700 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 200 (entry 2035, fua+metadata, after mark m45): CHECK ok: 1500 acknowledged, 351 records present, 19 barriers and durable up to g1.900 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 250 (entry 2211, fua+metadata, after mark m51): CHECK ok: 1500 acknowledged, 551 records present, 22 barriers and durable up to g1.1050 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 300 (entry 2389, fua+metadata, after mark m59): CHECK ok: 1500 acknowledged, 751 records present, 26 barriers and durable up to g1.1250 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 348 (entry 2571, fua+metadata, after mark m69): CHECK ok: 1500 acknowledged, 951 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+=== btrfs ENOSPC probe: guest exit 0
+Q: btrfs ENOSPC probe: copy-on-write on, a 512 MiB disk
+Q: fs_type at /mnt/b: statfs magic 0x9123683e (UNKNOWN)
+Q: probe: fs_type btrfs, generation 1
+Q: probe: 1 spares ready; the filler took 421 MiB
+Q: probe: append 21 failed after 0 appends (0 KiB) on the full filesystem: the journal failed and must be reopened: writer: write (/mnt/b/journal/main/00000000000000000001.seg): No space left on device (os error 28)
+Q: probe: the next append: the journal failed and must be reopened: writer: write (/mnt/b/journal/main/00000000000000000001.seg): No space left on device (os error 28)
+Q: probe: close: the journal failed and must be reopened: writer: write (/mnt/b/journal/main/00000000000000000001.seg): No space left on device (os error 28)
+Q: probe: reopened as generation 2, 20 acknowledged, 1 barriers
+PROBE ok: the full filesystem failed the journal, which reopened once space was freed
+Data, single: total=431.00MiB, used=9.05MiB
+System, DUP: total=8.00MiB, used=16.00KiB
+Metadata, DUP: total=32.00MiB, used=144.00KiB
+GlobalReserve, single: total=5.50MiB, used=0.00B
+Q: btrfs ENOSPC probe: exit 0

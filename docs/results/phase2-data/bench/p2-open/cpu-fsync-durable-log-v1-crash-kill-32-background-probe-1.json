@@ -1,0 +1,12 @@
+{
+  "kind": "open",
+  "store": "durable-log-v1",
+  "state": "crash-kill",
+  "cell": "cpu-fsync",
+  "rep": 1,
+  "segment_mib": 32,
+  "prefill": "-",
+  "tail_check": "-",
+  "open_ms": 787.184377,
+  "wchar_bytes": 33554584
+}

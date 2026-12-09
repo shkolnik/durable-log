@@ -303,6 +303,9 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
 
 - A new generation starts when a journal is created (generation 1) and at every crash open (section 8):
   `g = max(last table entry, highest generation in any frame or segment header recovery read) + 1`.
+- A create commits generation 1 by renaming a complete, fsynced `generations` into place, after `main/` and `reap/`
+  are durable (section 5.6, gate 4 fix). A power loss during create leaves either no `generations`, and the next
+  open creates the journal again, or a complete one with both directories, and the next open is a crash open.
 - A crash open appends `{generation, first seq, crc}` to `<dir>/generations` and fsyncs it, then writes a
   `GenerationStart` frame and syncs it, before `open` returns. Open may fsync; appends do not.
 - A crash between the two leaves a table entry with no `GenerationStart`; the next open is a crash open again and
@@ -316,9 +319,10 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
   every position the run issued is on disk as a `Record`, a `ReapRef` or a `Withdrawn` frame, and the next seq is
   free. A run that failed leaves no close mark, so it ends its generation. A run dropped without `close` drains
   and writes the close mark on its own (section 12), so the next open is clean in the same generation; only a
-  drop cut short by a process exit before the mark leaves none and ends the generation. One more case does: a `close` on a disk so full that the mark has no room in the segment and no
-  short segment can be made for it (section 5.2). That close is complete and loses nothing, but the next open
-  cannot tell it from a crash, so it is counted as an unclean stop.
+  drop cut short by a process exit before the mark leaves none and ends the generation. One more case does: a
+  `close` on a disk so full that the mark has no room in the segment and no short segment can be made for it
+  (section 5.2). That close is complete and loses nothing, but the next open cannot tell it from a crash, so it is
+  counted as an unclean stop.
 - Sequence numbers continue from the last surviving position + 1. If the crash lost positions `seq 101..105` of
   generation 7, generation 8 starts at seq 101. `(7, 103)` is then a lost position; `(8, 103)` is a new record.
 - What a consumer can read from it: a higher generation than the one it stored means the journal went through an
@@ -336,12 +340,29 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
 ### 5.6 The `generations` file
 
 `header: magic "DLOGGEN\0" | version u16 | salt u64 | crc` then entries. Created, with `main/` and `reap/`, the first
-time a journal is opened in an empty directory: files written, fsynced, then the parent directory and the journal
-directory fsynced (the parent also when the directory existed before the open). If the parent cannot be opened for
-its fsync because permission is denied (write and search, no read), that one fsync is skipped: the caller owns the
-parent's entry, as with any directory it made; any other error, and any error from the fsync itself, fails the
-open (gate 2 decision, for the owner to confirm). An existing `main/` with activated segments and no `generations`
-file is `Corrupt`.
+time a journal is opened in an empty directory, in this order (gate 4 fix):
+
+1. Make `main/` and `reap/` (each only if missing), then fsync the journal directory, also when both existed: an
+   earlier create cut by a kill may have made them without a sync.
+2. Write the table to `generations.tmp` and `fdatasync` it.
+3. Rename it to `generations`. This commits the create.
+4. Fsync the journal directory's parent, then the journal directory (the parent also when the directory existed
+   before the open).
+
+Anything a committed `generations` depends on is durable before the rename of step 3. POSIX gives no order between
+unsynced namespace operations, even in one directory: without the fsync of step 1, a power loss replayed on btrfs
+kept `LOCK` and a complete `generations` but neither `main/` nor `reap/`, and every later open failed. The parent
+needs no fsync before step 3: if the journal directory's entry is lost, everything in it is lost too, which reads as
+a power loss before the create. An unfinished create (no `generations`) is cleared first, before step 1: its valid
+spares, temp files and `generations.tmp` are unlinked; if any was, `main/` and `reap/` (those that exist) and the
+journal directory are then fsynced. With nothing to unlink, nothing is fsynced there. That is harmless: step 1
+fsyncs the journal directory in any case, which makes the entries of an existing `main/` and `reap/` durable, and
+their contents did not change. An existing `main/` with activated segments and no `generations` file is
+`Corrupt`.
+
+If the parent cannot be opened for its fsync because permission is denied (write and search, no read), that one
+fsync is skipped: the caller owns the parent's entry, as with any directory it made; any other error, and any error
+from the fsync itself, fails the open (gate 2 decision, for the owner to confirm).
 
 ### 5.7 Room for later
 
@@ -546,14 +567,14 @@ When `Failed` is set:
 
 Open reads the frames written since the last certified position, so its time is proportional to the data unsynced at
 the crash (roughly bounded by `sync_trigger_bytes` plus one fsync's worth of appends), not to history
-(requirement 13). It also reads the first 256 bytes of every main segment that is left (the header and the opening
-frame) to build the catalog: 3,200 small reads for 100 GiB of history in 32 MiB segments.
+(requirement 13). It also reads the 64-byte header of every main segment that is left (its activation names the
+segment's first position) to build the catalog: 3,200 small reads for 100 GiB of history in 32 MiB segments.
 
 What an open writes depends on how the last run ended (R5, R7, D9):
 
 | Open | Writes | Syncs |
 |---|---|---|
-| New journal | the `generations` file; one short segment (1 MiB of zeros); a `GenerationStart` | about 4 `fdatasync`, 3 directory fsyncs |
+| New journal | the `generations` file; one short segment (1 MiB of zeros); a `GenerationStart` | about 4 `fdatasync`, 4 directory fsyncs (one added by the gate 4 fix, section 5.6) |
 | Clean open (the last run closed cleanly) | one range: the internal frames since the last record (the close mark is the last), an open mark, and zeros up to 4 KiB after the close mark | 1 `fdatasync`, 2 directory fsyncs with nothing pending |
 | Crash open | the table; the rewrite of step 7 (bounded by the data unsynced at the crash); at most 1 MiB of zeros with R7, up to one segment without it; a `GenerationStart` | 4 to 6 `fdatasync`, 5 to 7 directory fsyncs |
 | Any, with `Prefill::OnOpen` | also the spares: `spare_segments x segment_size` of zeros, and the reap spare | one `fdatasync` per 8 MiB |
@@ -815,21 +836,21 @@ section 23 lists the choice.
    power loss in a later run could revert its header to the spare's over a stale body, and a clean open would keep
    it as its reap spare (C6). A segment activated at or below the certified position has its header on disk: the
    writer activates it before it writes the record whose seq is its first seq, so the sync that certified that seq
-   synced the header too. A header that does not parse is deleted when no walked `ReapRef` names its id and either its id is at or
-   above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when that checkpoint was
-   written, so no `ReapRef` before the walk can name it), or a walk of the main segments before the walk start, from
-   segment K + 1 (K is the final `trimmed_through`; the leftovers are gone by now and are never read) with the rules
-   of step 4, reads every `ReapRef` there and none names it. Deleting it then loses nothing: no record that is left
-   has its body there (a `ReapRef` in a trimmed segment is gone with its segment). That walk reads the older history
-   once, only for such a header, so its cost is paid rarely. If it cannot reach the walk start (damage or a gap in
-   that history), nothing can be ruled out. Any other damaged header, and any header with another journal's salt, is
-   `Corrupt`. This covers every torn activation, a dedicated segment activated after a higher id (section 9) included:
-   a crash cuts an activation only while the `ReapRef`s to it are above the certified position, and the checks of step
-   5 end the prefix before the first of them. Bit rot in the header of a reap segment that no record in the valid
-   prefix references reads the same way and is deleted too; it held no body anyone can read, so nothing is lost (the
-   inspector reports it). No reap segment is resumed: the writer activates a new one for the next reapable append. The
-   next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id named by any walked
-   ReapRef + 1)`, counted before any deletion, `.tmp` files included.
+   synced the header too. A header that does not parse is deleted when no walked `ReapRef` names its id and either
+   its id is at or above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when
+   that checkpoint was written, so no `ReapRef` before the walk can name it), or a walk of the main segments before
+   the walk start, from segment K + 1 (K is the final `trimmed_through`; the leftovers are gone by now and are never
+   read) with the rules of step 4, reads every `ReapRef` there and none names it. Deleting it then loses nothing: no
+   record that is left has its body there (a `ReapRef` in a trimmed segment is gone with its segment). That walk
+   reads the older history once, only for such a header, so its cost is paid rarely. If it cannot reach the walk start
+   (damage or a gap in that history), nothing can be ruled out. Any other damaged header, and any header with another
+   journal's salt, is `Corrupt`. This covers every torn activation, a dedicated segment activated after a higher id
+   (section 9) included: a crash cuts an activation only while the `ReapRef`s to it are above the certified position,
+   and the checks of step 5 end the prefix before the first of them. Bit rot in the header of a reap segment that
+   no record in the valid prefix references reads the same way and is deleted too; it held no body anyone can read,
+   so nothing is lost (the inspector reports it). No reap segment is resumed: the writer activates a new one for
+   the next reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1,
+   highest id named by any walked ReapRef + 1)`, counted before any deletion, `.tmp` files included.
 9. Start the new generation. First fsync the journal directory's parent and the journal directory, whatever
    earlier opens did: a create cut by a kill or a failed directory sync may have left the entries of the journal
    directory, `generations`, `main/` and `reap/` in the page cache only, and a power loss after this open certified
@@ -1373,8 +1394,8 @@ nothing. `TrimReport` and `Prefill` are `#[non_exhaustive]` from the start.
 - `Info::generation` and `Info::syncs` keep their names and change meaning (table above).
 - The generation no longer changes at every open (R6). A consumer that read a generation change as "the process
   restarted" must read it as "there was an unclean stop".
-- A read or barrier on a position below the first segment that is left returns `Trimmed` (R10), where v1 had an
-  `UnknownPosition` branch it could not reach.
+- A read of a position below the first segment that is left returns `Trimmed` (R10), where v1 had an
+  `UnknownPosition` branch it could not reach. A barrier on such a position returns `Ok` (section 10).
 - `open` refuses network filesystems unless `Options::allow_network_fs` is set (R12). An open that worked on such
   a mount with v1 now fails.
 - On disk: a journal that this revision has opened cannot be opened by a v1 build (R17). A new journal starts in a
@@ -2104,7 +2125,7 @@ cannot tell why from the public docs. The text here is the content, not the fina
   spares ready, or `Prefill::Explicit` without a `prepare()` call. Raise `spare_segments` for bursts.
 - **Retention grain:** `trim_before` and `trim_older_than` drop whole segments, never the active one. Choose a
   segment small enough that it fills within the retention period the consumer wants.
-- **History cost:** 40 bytes of memory and one 256-byte read at open per segment kept.
+- **History cost:** 40 bytes of memory and one 64-byte read at open per segment kept.
 
 Worked examples (sizes from the formulas above; times are inferred until section 21 is measured):
 

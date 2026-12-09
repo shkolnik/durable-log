@@ -755,9 +755,9 @@ impl Writer {
     }
 
     /// The close request (spec 12): the final sync's `Checkpoint`, marked as the close. Waiting `Reaped` and
-    /// `Trimmed` requests go first; the mark is the last frame this run writes. With neither room nor a ready spare, the writer waits
-    /// for a short segment (spec 5.2); a full disk leaves the close without its mark. Either way the close request
-    /// counts as served.
+    /// `Trimmed` requests go first; the mark is the last frame this run writes. With neither room nor a ready spare,
+    /// the writer waits for a short segment (spec 5.2); a full disk leaves the close without its mark. Either way the
+    /// close request counts as served.
     fn serve_close(&mut self, req: CheckpointReq, tx: SyncSender<InternalReply>) {
         self.close_served = true;
         let answered = self.write_close(req, tx);

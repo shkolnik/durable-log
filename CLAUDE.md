@@ -141,3 +141,11 @@ The review's estimate for the full design: 1,800-2,600 production and 2,800-4,20
    Adoption: "Leaning towards yes, but the lead agent on the project has established specific criteria."
 10. First-consumer feedback (2026-12-08) is designed in spec revision 5. The owner said its open questions are not
    blockers: "can you continue now and we discuss later?" The proposals stay marked for the owner to correct.
+11. Phase 2 hand-off (gate 4 results, `docs/results/phase2-durable-log.md`), open. Q3, sealing after a crash
+   (gate 5): a zeroing crash open measured 65 ms quiet and 0.8 s under load at 32 MiB; the owner's lean, not yet a
+   decision: "My intuition is that we can probably deprioritize part 5, but we can defer that decision to be made
+   later with all available data. If we decide to deprioritize it, we can always revisit that decision if a
+   consuming application runs into an issue that the segment sealing after crash functionality would help." D7,
+   the load target reading, with both p99s (plain 8.1 ms, all appends 131 ms). Q2 (probe), Q8 (default
+   `segment_size`), Q9 (btrfs `+C`), the unconfirmed revision 5 proposals (Q1, Q4-Q7, Q10-Q14) and D11. Decided
+   2026-12-09: tag v0.2.0 after gate 4, "regardless of whether we build Gate 5."

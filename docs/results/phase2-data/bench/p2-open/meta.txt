@@ -1,0 +1,17 @@
+date_utc: 2026-12-09T17:10:30Z
+kernel: 6.12.118+deb13-amd64
+arch: x86_64
+filesystem: ext4
+rustc: rustc 1.98.0 (88d9e12ae 2026-08-18)
+commit: 0137b9f
+binary: target/release/write-speed
+open-stats: no
+reps: 3
+cells: quiet cpu-fsync
+segment_mib: 32 4
+stores: durable-log-crate durable-log-v1
+states: new clean crash-kill crash-long-tail crash-short-tail
+prefill: background on-open
+tail_check: probe
+v1: commit e1162a0, binary target/open-v1/release/open-v1
+durable-log-v1 skips (v1 does not have them): state crash-long-tail, state crash-short-tail, prefill on-open

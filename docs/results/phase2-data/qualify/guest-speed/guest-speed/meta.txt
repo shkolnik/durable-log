@@ -1,0 +1,7 @@
+date_utc: 2026-12-09T20:17:52Z
+kernel: 6.12.118+deb13-amd64 (host and guest)
+arch: x86_64
+binary: write-speed, static musl, features open-stats (open-stats: yes)
+rustc: rustc 1.98.0 (88d9e12ae 2026-08-18)
+secs: 30 reps: 3 load: 1 cold_open: 1
+disks: raw image files on the host, QEMU virtio, cache=none

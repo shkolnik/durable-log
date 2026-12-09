@@ -1,0 +1,22 @@
+=== guest-speed: guest exit 0, 36 runs
+Q: fs_type at /mnt/e: statfs magic 0xef53 (ext2/ext3)
+Q: fs_type at /mnt/merged: statfs magic 0x794c7630 (overlayfs)
+Q: 1. bursty appends of the crate (plain p99, barrier p50 and p99) on ext4 and on the overlay
+Q: fsync load: six dd writers with conv=fsync on the ext4
+Q: 2. btrfs, copy-on-write on and with chattr +C: a pre-written file against a growing one
+Q: fs_type at /mnt/b: statfs magic 0x9123683e (UNKNOWN)
+Q: attributes: ---------------------- /mnt/b/cow / ---------------C------ /mnt/b/nocow
+Q: 3. the clean open with a cold page cache: probe and full scan, 32 MiB and 4 MiB segments, on ext4
+Q: guest-ext4-cold open clean 32 MiB background probe rep1: open 11.16 ms, wrote 4288 bytes, first spare 100.1 ms
+Q: guest-ext4-cold open clean 32 MiB background scan rep1: open 64.39 ms, wrote 4192 bytes, first spare 109.1 ms
+Q: guest-ext4-cold open clean 4 MiB background probe rep1: open 10.66 ms, wrote 4192 bytes, first spare 10.7 ms
+Q: guest-ext4-cold open clean 4 MiB background scan rep1: open 19.71 ms, wrote 4192 bytes, first spare 19.7 ms
+Q: guest-ext4-cold open clean 32 MiB background probe rep2: open 12.95 ms, wrote 4288 bytes, first spare 70.2 ms
+Q: guest-ext4-cold open clean 32 MiB background scan rep2: open 96.79 ms, wrote 4192 bytes, first spare 96.8 ms
+Q: guest-ext4-cold open clean 4 MiB background probe rep2: open 11.86 ms, wrote 4192 bytes, first spare 11.9 ms
+Q: guest-ext4-cold open clean 4 MiB background scan rep2: open 20.65 ms, wrote 4192 bytes, first spare 20.7 ms
+Q: guest-ext4-cold open clean 32 MiB background probe rep3: open 12.41 ms, wrote 4288 bytes, first spare 12.4 ms
+Q: guest-ext4-cold open clean 32 MiB background scan rep3: open 98.08 ms, wrote 4192 bytes, first spare 98.1 ms
+Q: guest-ext4-cold open clean 4 MiB background probe rep3: open 15.51 ms, wrote 4192 bytes, first spare 15.5 ms
+Q: guest-ext4-cold open clean 4 MiB background scan rep3: open 21.58 ms, wrote 4192 bytes, first spare 21.6 ms
+Q: guest-speed: exit 0

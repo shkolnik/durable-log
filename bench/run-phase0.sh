@@ -9,7 +9,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DATA=${BENCH_DATA:-$ROOT/target/bench-data}
 BIN=$ROOT/target/release/write-speed
 # STORES, MODES and CELLS can be overridden (space-separated) for follow-up experiments.
-read -r -a STORES <<< "${STORES:-redb-immediate redb-none-periodic fjall durable-log-bare durable-log-barrier durable-log-nosync}"
+ALL_STORES="redb-immediate redb-none-periodic fjall durable-log-bare durable-log-barrier durable-log-nosync"
+read -r -a STORES <<< "${STORES:-$ALL_STORES}"
 read -r -a MODES <<< "${MODES:-bursty max}"
 read -r -a CELLS <<< "${CELLS:-quiet cpu cpu-fsync}"
 CORES=$(nproc)
@@ -41,6 +42,10 @@ stop_loads() {
 trap 'stop_loads; exit 130' INT TERM
 trap stop_loads EXIT
 
+# A run that failed: named on the console now, listed in meta.txt at the end, and the script exits 1.
+FAILED=()
+failed() { echo "FAILED: $1"; FAILED+=("$1"); }
+
 {
   echo "date_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "kernel: $(uname -r)"
@@ -68,7 +73,7 @@ for cell in "${CELLS[@]}"; do
         rm -rf "$dir"
         settle "$cell"
         "$BIN" run --store "$store" --mode "$mode" --cell "$cell" --rep "$rep" --secs "$SECS" \
-          --dir "$dir" --out "$OUT/$cell-$store-$mode-$rep.json" || echo "FAILED: $cell $store $mode $rep"
+          --dir "$dir" --out "$OUT/$cell-$store-$mode-$rep.json" || failed "$cell-$store-$mode-$rep"
         rm -rf "$dir"
       done
     done
@@ -77,3 +82,9 @@ for cell in "${CELLS[@]}"; do
 done
 "$BIN" report "$OUT" > "$OUT/tables.md"
 echo "done: $OUT/tables.md"
+if [ ${#FAILED[@]} -gt 0 ]; then
+  echo "failed runs: ${FAILED[*]}" >> "$OUT/meta.txt"
+  echo "FAILED: ${#FAILED[@]} runs: ${FAILED[*]}" >&2
+  exit 1
+fi
+echo "failed runs: none" >> "$OUT/meta.txt"

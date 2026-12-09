@@ -1,11 +1,15 @@
-//! Test support: a frame scanner over a journal directory. Feature `fault-injection` only; not a stable API.
+//! Test support: a frame scanner over a journal directory, and a storage that counts writes and syncs. Feature
+//! `fault-injection` only; not a stable API.
 
+use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::format::frame::{FRAME_HEAD, FrameKind, HeadParse, check_frame, frame_len, parse_head};
 use crate::format::header::HEADER_LEN;
 use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, SegName, parse_segment_name, segment_name};
-use crate::storage::{OpenMode, Storage};
+use crate::storage::{LockGuard, OpenMode, Storage, StorageFile};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ScannedKind {
@@ -165,6 +169,13 @@ pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {
 pub fn all_synced(journal: &crate::Journal) -> bool {
     let book = journal.inner.shared.book.lock().unwrap_or_else(|e| e.into_inner());
     book.files.iter().all(|f| f.written == f.synced)
+}
+
+/// Threads asleep right now waiting for a synced offset (a trim waiting for its `Trimmed` frame's sync, the
+/// reaper). Counted under the lock the sync thread publishes under: once a test sees a waiter, it stays asleep until
+/// a later publish.
+pub fn synced_offset_waiters(journal: &crate::Journal) -> usize {
+    journal.inner.shared.synced.parked.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Main spare fills registered and not yet finished (R8): with `Prefill::Explicit`, 1 after an append found no
@@ -330,6 +341,102 @@ pub fn overwrite_main_frame(
     let path = dir.join(MAIN_DIR).join(segment_name(segment));
     storage.open(&path, OpenMode::ReadWrite)?.write_all_at(&buf, offset)?;
     Ok(buf.len() as u64)
+}
+
+/// What a [`CountingStorage`] has seen: calls that succeeded, from every thread of every journal that uses it.
+#[derive(Default, Debug)]
+pub struct StorageCounts {
+    /// Bytes of every `write_all_at`.
+    pub bytes_written: AtomicU64,
+    /// `StorageFile::sync_data` calls.
+    pub data_syncs: AtomicU64,
+    /// Directory syncs: `sync_dir`, and `open_and_sync_dir` whose sync ran.
+    pub dir_syncs: AtomicU64,
+}
+
+/// A [`Storage`] that passes every call to another one and counts writes and syncs, for the benchmark's open
+/// statistics.
+pub struct CountingStorage {
+    inner: Arc<dyn Storage>,
+    counts: Arc<StorageCounts>,
+}
+
+impl CountingStorage {
+    /// `inner`, counted. Give the first value to a `TestEnv`'s `storage`; read the second one at any time.
+    pub fn wrap(inner: Arc<dyn Storage>) -> (Arc<dyn Storage>, Arc<StorageCounts>) {
+        let counts = Arc::new(StorageCounts::default());
+        (Arc::new(CountingStorage { inner, counts: counts.clone() }), counts)
+    }
+}
+
+impl Storage for CountingStorage {
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir(path)
+    }
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn StorageFile>> {
+        let inner = self.inner.open(path, mode)?;
+        Ok(Arc::new(CountingFile { inner, counts: self.counts.clone() }))
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_file(path)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        self.inner.exists(path)
+    }
+    fn is_dir(&self, path: &Path) -> io::Result<bool> {
+        self.inner.is_dir(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.inner.sync_dir(dir)?;
+        self.counts.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn open_and_sync_dir(&self, dir: &Path) -> io::Result<io::Result<()>> {
+        let r = self.inner.open_and_sync_dir(dir)?;
+        if r.is_ok() {
+            self.counts.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(r)
+    }
+    fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
+        self.inner.try_lock(path)
+    }
+    fn fs_type(&self, path: &Path) -> Option<String> {
+        self.inner.fs_type(path)
+    }
+}
+
+struct CountingFile {
+    inner: Arc<dyn StorageFile>,
+    counts: Arc<StorageCounts>,
+}
+
+impl StorageFile for CountingFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.inner.read_at(buf, offset)
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.inner.read_exact_at(buf, offset)
+    }
+    fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        self.inner.write_all_at(buf, offset)?;
+        self.counts.bytes_written.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        self.inner.sync_data()?;
+        self.counts.data_syncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn len(&self) -> io::Result<u64> {
+        self.inner.len()
+    }
 }
 
 #[cfg(test)]

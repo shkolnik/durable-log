@@ -6,6 +6,11 @@
 # start_guest     boots the host kernel in QEMU with that initramfs, a run script and virtual disks; sets QEMU_PID.
 # wait_guest      waits for the guest to power off and returns the exit code the run script reported.
 # kill_guest      kills the QEMU process by its exact PID after checking its command line.
+# replay_cell     one dm-log-writes replay cell (qualify/guest/replay-v02.sh) with a summary.
+# btrfs_available true when the host kernel has the btrfs module. With GUEST_BTRFS=1, build_guest adds the module,
+#                 mkfs.btrfs, btrfs, chattr and lsattr to the initramfs.
+# With GUEST_WRITE_SPEED=1, build_guest also builds the static musl open-stats build of the write-speed benchmark
+# and puts it into the initramfs as /bin/write-speed (qualify/guest-speed.sh).
 #
 # Needs no root and no Docker. Uses KVM when /dev/kvm is usable, directly or through `sg kvm`; otherwise TCG.
 
@@ -27,6 +32,13 @@ die() { echo "qualify: $*" >&2; exit 1; }
 
 # Modules in load order. Their dependencies come from modules.dep and are loaded first.
 GUEST_MODULES=(virtio_blk crc32c_generic crc32c-intel ext4 xfs overlay dm-snapshot dm-log-writes)
+GUEST_BTRFS=${GUEST_BTRFS:-0}
+GUEST_WRITE_SPEED=${GUEST_WRITE_SPEED:-0}
+
+# The guest boots the host's kernel, so btrfs is there only if the host has its module.
+btrfs_available() {
+  [ -d "$MODDIR/kernel/fs/btrfs" ]
+}
 
 # Prints the module paths (relative to MODDIR) for "$@" with dependencies first, each once.
 module_paths() {
@@ -74,6 +86,9 @@ build_guest() {
   mkdir -p "$WORK"
   say "building musl binaries"
   (cd "$REPO" && cargo build --release --locked --target "$TARGET" -p durable-log-qualify >&2)
+  if [ "$GUEST_WRITE_SPEED" = 1 ]; then
+    (cd "$REPO" && cargo build --release --locked --target "$TARGET" -p write-speed --features open-stats >&2)
+  fi
   local json
   json=$(cd "$REPO" && cargo test --locked --target "$TARGET" -p durable-log --features fault-injection \
     --no-run --message-format=json 2>/dev/null)
@@ -99,8 +114,23 @@ build_guest() {
     mkdir -p "$root/usr/share" && cp -r "$WORK/pkg/xfsprogs/usr/share/xfsprogs" "$root/usr/share/"
   fi
 
+  local modules=("${GUEST_MODULES[@]}")
+  if [ "$GUEST_BTRFS" = 1 ]; then
+    btrfs_available || die "btrfs module not found in $MODDIR"
+    modules+=(btrfs)
+    fetch_deb btrfs-progs
+    copy_with_libs "$root" "$WORK/pkg/btrfs-progs/usr/sbin/mkfs.btrfs" sbin/mkfs.btrfs
+    copy_with_libs "$root" "$WORK/pkg/btrfs-progs/usr/bin/btrfs" sbin/btrfs
+    # busybox's chattr and lsattr may not know the C flag: the host's e2fsprogs tools replace them.
+    local tool
+    for tool in chattr lsattr; do
+      rm -f "$root/bin/$tool"
+      copy_with_libs "$root" "$(command -v "$tool" || echo "/usr/bin/$tool")" "bin/$tool"
+    done
+  fi
+
   local i=10 p name
-  for p in $(module_paths "${GUEST_MODULES[@]}"); do
+  for p in $(module_paths "${modules[@]}"); do
     name=$(basename "$p"); name=${name%%.ko*}
     case "$p" in
       *.xz) xz -dc "$MODDIR/$p" > "$root/modules/$i-$name.ko" ;;
@@ -113,6 +143,9 @@ build_guest() {
 
   install -m 0755 "$REPO/target/$TARGET/release/dlog-qualify" "$REPO/target/$TARGET/release/dlog-replay" \
     "$root/bin/"
+  if [ "$GUEST_WRITE_SPEED" = 1 ]; then
+    install -m 0755 "$REPO/target/$TARGET/release/write-speed" "$root/bin/"
+  fi
   # The crate's test binaries: the library's unit tests and the integration tests that use real files.
   local t exe
   for t in durable_log crash_process open_errors recovery read; do
@@ -230,4 +263,39 @@ run_guest() {
 new_disk() {
   rm -f "$1"
   truncate -s "$2" "$1"
+}
+
+# replay_cell SUMMARY FS WORKLOAD SEED RECORDS NOCOW: one boot that runs a workload on a dm-log-writes target and
+# checks the journal at every flush point of the replay (qualify/guest/replay-v02.sh). Odd seeds are plain, even
+# seeds add reapable records. Appends the cell's summary to SUMMARY; returns 1 if the cell failed. The full log
+# stays in $WORK; the disks are deleted.
+replay_cell() {
+  local summary=$1 fs=$2 workload=$3 seed=$4 records=$5 nocow=$6
+  local reapable=$(( (seed + 1) % 2 )) rc=0 log points failed generation label
+  new_disk "$WORK/rp-data.img" 1G
+  new_disk "$WORK/rp-log.img" 4G
+  new_disk "$WORK/rp-replay.img" 1G
+  new_disk "$WORK/rp-cow.img" 512M
+  printf 'FS=%s\nWORKLOAD=%s\nSEED=%s\nRECORDS=%s\nREAPABLE=%s\nNOCOW=%s\n. /qualify/replay-v02.sh\n' \
+    "$fs" "$workload" "$seed" "$records" "$reapable" "$nocow" > "$WORK/run-replay.sh"
+  label="$fs$([ "$nocow" = 1 ] && echo ' +C') $workload seed $seed (reapable $reapable)"
+  log=$WORK/replay-$fs-$nocow-$workload-$seed.log
+  # No machine crash happens here: the power loss is modeled by the replay inside the guest, so the host cache mode
+  # does not matter and cache=unsafe keeps it fast.
+  run_guest "$log" 7200 "$WORK/run-replay.sh" -- "$WORK/rp-data.img,cache=unsafe" "$WORK/rp-log.img,cache=unsafe" \
+    "$WORK/rp-replay.img,cache=unsafe" "$WORK/rp-cow.img,cache=unsafe" || rc=$?
+  rm -f "$WORK/rp-data.img" "$WORK/rp-log.img" "$WORK/rp-replay.img" "$WORK/rp-cow.img" "$WORK/run-replay.sh"
+  tr -d '\r' < "$log" > "$log.txt"
+  points=$(grep -cE '^POINT (ok|FAIL) ' "$log.txt" || true)
+  failed=$(grep -c '^POINT FAIL' "$log.txt" || true)
+  generation=$(grep '^POINT FAIL' "$log.txt" | grep -c 'generation rule' || true)
+  {
+    echo "=== $label: guest exit $rc, $points flush points checked, $failed failed" \
+      "($generation of them on the generation rule)"
+    grep -E '^Q: |^replay: |^FAIL' "$log.txt" | grep -v '^Q: guest kernel' || true
+    grep '^POINT FAIL' "$log.txt" | head -n 20 || true
+    # A sample of passing points: the first, every 50th and the last.
+    grep '^POINT ok' "$log.txt" | sed -n '1p;0~50p;$p' || true
+  } >> "$summary"
+  [ "$rc" -eq 0 ] && [ "$failed" -eq 0 ] && [ "$points" -gt 0 ]
 }

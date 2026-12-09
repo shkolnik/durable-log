@@ -31,7 +31,7 @@ for fs in $FILESYSTEMS; do
     run_guest "$log" 7200 "$WORK/run-dm.sh" -- "$WORK/dm-data.img,cache=unsafe" "$WORK/dm-log.img,cache=unsafe" \
       "$WORK/dm-replay.img,cache=unsafe" "$WORK/dm-cow.img,cache=unsafe" || rc=$?
     tr -d '\r' < "$log" > "$log.txt"
-    points=$(grep -c '^POINT ' "$log.txt" || true)
+    points=$(grep -cE '^POINT (ok|FAIL) ' "$log.txt" || true)
     failed=$(grep -c '^POINT FAIL' "$log.txt" || true)
     {
       echo "=== $fs seed $seed (reapable $reapable): guest exit $rc, $points flush points checked, $failed failed"

@@ -255,7 +255,8 @@ mod tests {
         assert!(hit(&empty, "sync.before_publish").is_ok());
 
         let fp = FailPoints::parse(
-            "sync.before_publish:error:1, writer.before_reply:hold:0,preparer.after_fill:panic:2,reaper.after_marker:abort:3",
+            "sync.before_publish:error:1, writer.before_reply:hold:0,preparer.after_fill:panic:2,\
+             reaper.after_marker:abort:3",
         );
         assert_eq!(
             fp.armed(),

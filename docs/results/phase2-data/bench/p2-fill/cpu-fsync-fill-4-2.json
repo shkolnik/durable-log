@@ -1,0 +1,21 @@
+{
+  "cell": "cpu-fsync",
+  "child_bytes": null,
+  "data_syncs": null,
+  "dir_syncs": null,
+  "disk_bytes_after_open": 5246976,
+  "disk_bytes_after_rollover": 9441280,
+  "first_spare_ready_ms": 1655.74207,
+  "kind": "open",
+  "open_ms": 1243.306341,
+  "open_stats": false,
+  "opened_clean": false,
+  "prefill": "explicit",
+  "prepare_ms": 412.415035,
+  "rep": 2,
+  "segment_mib": 4,
+  "state": "new",
+  "store": "durable-log-crate",
+  "tail_check": "probe",
+  "wchar_bytes": 1048840
+}

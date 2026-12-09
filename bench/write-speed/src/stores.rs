@@ -36,8 +36,9 @@ pub enum Kind {
     LogPrewritten,
     /// As `LogBare`, writing into a file reserved with `fallocate` (unwritten extents) before the run.
     LogFallocate,
-    /// The durable-log crate itself, with `Options::default()` (32 MiB segments, 100 ms sync interval). Some appends
-    /// use the crate's durable barrier (the caller decides which). The crate times no syncs; only its count is read.
+    /// The durable-log crate itself, with `Options::default()` (32 MiB segments, 100 ms sync interval) unless the
+    /// `CrateConfig` changes them. Some appends use its durable barrier (the caller decides which). The bench does not
+    /// time its syncs; `Journal::info()` gives the crate's own timing.
     Crate,
 }
 
@@ -158,6 +159,100 @@ impl Shared {
     }
 }
 
+/// When the crate store pays for its spare fills (`Options::prefill`). `ExplicitPrepared` is `Prefill::Explicit`
+/// plus a caller of its own that runs `Journal::prepare()` once after open and again whenever no main spare is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillMode {
+    Background,
+    OnOpen,
+    Explicit,
+    ExplicitPrepared,
+}
+
+impl PrefillMode {
+    pub fn parse(s: &str) -> Option<PrefillMode> {
+        Some(match s {
+            "background" => PrefillMode::Background,
+            "on-open" => PrefillMode::OnOpen,
+            "explicit" => PrefillMode::Explicit,
+            "explicit-prepared" => PrefillMode::ExplicitPrepared,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            PrefillMode::Background => "background",
+            PrefillMode::OnOpen => "on-open",
+            PrefillMode::Explicit => "explicit",
+            PrefillMode::ExplicitPrepared => "explicit-prepared",
+        }
+    }
+    fn prefill(self) -> durable_log::Prefill {
+        match self {
+            PrefillMode::Background => durable_log::Prefill::Background,
+            PrefillMode::OnOpen => durable_log::Prefill::OnOpen,
+            PrefillMode::Explicit | PrefillMode::ExplicitPrepared => durable_log::Prefill::Explicit,
+        }
+    }
+}
+
+/// Settings of the `durable-log-crate` store. Other stores ignore them.
+#[derive(Clone, Copy, Debug)]
+pub struct CrateConfig {
+    pub segment_mib: u64,
+    pub prefill: PrefillMode,
+    /// Set for the idle mode, which appends reapable records.
+    pub reap_ttl: Option<Duration>,
+    pub clock_checkpoint: Option<Duration>,
+}
+
+impl Default for CrateConfig {
+    fn default() -> Self {
+        CrateConfig { segment_mib: 32, prefill: PrefillMode::Background, reap_ttl: None, clock_checkpoint: None }
+    }
+}
+
+/// `Options::default()` with the benchmark's sync interval and `cfg` applied. `max_record` is lowered to half a
+/// segment when the segment is smaller than 32 MiB, as `Options::validate` requires.
+pub fn crate_options(interval: Duration, cfg: &CrateConfig) -> durable_log::Options {
+    let mut options = durable_log::Options::default();
+    options.sync_interval = interval;
+    options.segment_size = cfg.segment_mib << 20;
+    options.max_record = options.max_record.min((options.segment_size / 2) as usize);
+    options.prefill = cfg.prefill.prefill();
+    options.reap_ttl = cfg.reap_ttl;
+    options.clock_checkpoint_interval = cfg.clock_checkpoint;
+    options
+}
+
+/// The caller of `prepare()` for `PrefillMode::ExplicitPrepared`: a thread that checks every 10 ms and prepares
+/// when no main spare is ready, as a consumer would at a quiet moment.
+struct PrepareCaller {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Result<(), String>>,
+}
+
+impl PrepareCaller {
+    fn start(journal: durable_log::Journal) -> PrepareCaller {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let thread = spawn("prepare-caller", move || {
+            while !s.load(Ordering::SeqCst) {
+                if journal.info().main_spares_ready == 0 {
+                    journal.prepare().map_err(|e| format!("prepare: {e}"))?;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        });
+        PrepareCaller { stop, thread }
+    }
+    fn stop(self) -> Result<(), String> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.join().map_err(|_| "prepare caller panicked".to_string())?
+    }
+}
+
 pub struct Store {
     pub kind: Kind,
     tx: Option<mpsc::Sender<Req>>,
@@ -165,28 +260,30 @@ pub struct Store {
     threads: Vec<JoinHandle<Result<(), String>>>,
     /// Set for `Kind::Crate` only; the crate runs its own threads.
     journal: Option<durable_log::Journal>,
+    prepare_caller: Option<PrepareCaller>,
 }
 
 impl Store {
-    pub fn open(kind: Kind, dir: &Path, interval: Duration) -> Result<Store, String> {
+    pub fn open(kind: Kind, dir: &Path, interval: Duration, cfg: &CrateConfig) -> Result<Store, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let (tx, rx) = mpsc::channel::<Req>();
         let shared = Shared::new();
         let mut threads = Vec::new();
         let mut journal = None;
+        let mut prepare_caller = None;
         match kind {
             Kind::Crate => {
-                // The defaults: 32 MiB segments, so rollovers and the preparer run during a run; a 10 MiB sync trigger.
-                let mut options = durable_log::Options::default();
-                options.sync_interval = interval;
-                if options.segment_size != 32 << 20 {
-                    return Err(format!("expected 32 MiB default segments, got {} bytes", options.segment_size));
-                }
+                // Defaults unless set: 32 MiB segments, so rollovers and the preparer run during a run; a 10 MiB sync
+                // trigger; background prefill.
+                let options = crate_options(interval, cfg);
                 // Blocking open; this runs before the tokio runtime starts.
-                journal = Some(
-                    durable_log::Journal::open(dir.join("journal"), options)
-                        .map_err(|e| format!("journal open: {e}"))?,
-                );
+                let j = durable_log::Journal::open(dir.join("journal"), options)
+                    .map_err(|e| format!("journal open: {e}"))?;
+                if cfg.prefill == PrefillMode::ExplicitPrepared {
+                    j.prepare().map_err(|e| format!("prepare: {e}"))?;
+                    prepare_caller = Some(PrepareCaller::start(j.clone()));
+                }
+                journal = Some(j);
             }
             Kind::RedbImmediate | Kind::RedbNonePeriodic => {
                 let db =
@@ -254,7 +351,7 @@ impl Store {
                 threads.push(spawn("log-writer", move || log_writer_at(file, s, rx)));
             }
         }
-        Ok(Store { kind, tx: Some(tx), shared, threads, journal })
+        Ok(Store { kind, tx: Some(tx), shared, threads, journal, prepare_caller })
     }
 
     /// Append one record; returns once it is visible (and, with `barrier`, durable).
@@ -286,15 +383,23 @@ impl Store {
         Ok(())
     }
 
-    /// The crate's own count of sync passes that synced at least one file (`Info::syncs`). `None` for other stores,
-    /// which record each sync with its timing instead.
-    pub fn sync_count(&self) -> Option<u64> {
-        self.journal.as_ref().map(|j| j.info().syncs)
+    /// The crate's `Journal::info()`: its sync-pass count and timing, exposure and spare waits. `None` for other
+    /// stores, which record each sync with its timing instead.
+    pub fn info(&self) -> Option<durable_log::Info> {
+        self.journal.as_ref().map(|j| j.info())
+    }
+
+    /// The crate store's journal, for modes that call it directly (idle).
+    pub fn journal(&self) -> Option<&durable_log::Journal> {
+        self.journal.as_ref()
     }
 
     /// Stop all threads (no final sync is measured) and return the recorded syncs. The crate store closes its journal
-    /// cleanly (drain, final sync, lock released) and returns no sync events: the crate does not time its syncs.
+    /// cleanly (drain, final sync, lock released) and returns no sync events: the crate times its syncs itself.
     pub fn close(mut self) -> Result<Vec<SyncEvent>, String> {
+        if let Some(p) = self.prepare_caller.take() {
+            p.stop()?;
+        }
         if let Some(j) = self.journal.take() {
             let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
             rt.block_on(j.close()).map_err(|e| format!("journal close: {e}"))?;

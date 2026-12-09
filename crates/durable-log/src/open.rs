@@ -232,6 +232,12 @@ fn create_new(dir: &Path, options: Options, env: Env, lock_guard: Box<dyn LockGu
             storage.create_dir(&d).map_err(io_err(&d))?;
         }
     }
+    // Gate 4 fix: `main/` and `reap/` are made durable before the rename that commits `generations`. POSIX gives no
+    // order between unsynced namespace operations, even in one directory: btrfs kept the rename without the mkdirs,
+    // and every later open failed. This sync runs even when the mkdirs were skipped: an earlier create, cut by a
+    // kill, may have made them without a sync. The parent needs no sync here: if the journal directory's entry is
+    // lost, everything in it is lost too, which is a power loss before the create.
+    storage.sync_dir(dir).map_err(io_err(dir))?;
     let salt = env.salt.unwrap_or_else(|| random_salt(&env));
 
     // The table under a temporary name, synced, then renamed and the directory synced: a power loss leaves either
