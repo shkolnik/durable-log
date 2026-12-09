@@ -15,10 +15,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use durable_log::testing::{
-    ScannedFrame, ScannedKind, TestFrame, overwrite_main_frame, scan_main, set_trimmed_through,
+    ScannedFrame, ScannedKind, TestFrame, all_synced, overwrite_main_frame, scan_main, set_trimmed_through,
+    trimmed_request_check,
 };
 use durable_log::{
-    Class, Crash, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimStorage, Start, Storage,
+    Class, Crash, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimOp, SimStorage, Start, Storage,
     TestClock, TestEnv, TrimReport, UnlinkLoss, inspect_with,
 };
 
@@ -163,7 +164,11 @@ impl Fx {
     }
 
     fn power_loss(&mut self, seed: u64, release: &[&str]) {
-        self.sim.power_loss(seed);
+        self.power_loss_with(seed, UnlinkLoss::Prefix, release);
+    }
+
+    fn power_loss_with(&mut self, seed: u64, unlinks: UnlinkLoss, release: &[&str]) {
+        self.sim.power_loss_with(seed, unlinks);
         for name in release {
             self.env.failpoints.release(name);
         }
@@ -284,6 +289,15 @@ impl Fx {
         thread::spawn(move || j.trim_before(p))
     }
 
+    /// Waits until no sync pass has work left: every byte written is synced. Call it before holding
+    /// `sync.after_capture` to keep a later frame unsynced. A pass that is past that point when the hold is set (the
+    /// writer kicks one after every internal frame, a barrier's `Checkpoint` included) would otherwise sync the
+    /// whole file, a frame written after its capture included.
+    fn sync_idle(&self) {
+        let journal = self.j().clone();
+        wait_for("no sync work left", move || all_synced(&journal));
+    }
+
     /// Waits until a thread is parked at the `Hold` point `name`.
     fn held(&self, name: &'static str) {
         let failpoints = self.env.failpoints.clone();
@@ -376,7 +390,9 @@ fn power_loss_before_marker_sync_trims_nothing() {
         let (mut fx, _) = six_segments(seed, false);
         let first5 = fx.first_pos(5);
         // The writer kicks the sync thread right after the frame (spec 5.4), so the frame is usually synced before
-        // the trim reaches `trim.after_frame`. Hold the sync thread after its capture to keep the frame unsynced.
+        // the trim reaches `trim.after_frame`. Hold the sync thread after its capture to keep the frame unsynced,
+        // once the pass the barrier's `Checkpoint` kicked is done.
+        fx.sync_idle();
         fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
@@ -475,7 +491,9 @@ fn kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call() {
         fx.append_durable(vec![1; 100]);
         let first5 = fx.first_pos(5);
         // The writer kicks the sync thread right after the frame (spec 5.4). Hold that pass after its capture, so
-        // the frame and the records after it stay in the page cache only.
+        // the frame and the records after it stay in the page cache only. First wait for the pass that the
+        // barrier's `Checkpoint` kicked: one already past the hold point would sync the frame with its file.
+        fx.sync_idle();
         fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
@@ -488,6 +506,36 @@ fn kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call() {
         let _ = trim.join().unwrap();
         let t = fx.frames().into_iter().find(|f| f.kind == ScannedKind::Trimmed).expect("the Trimmed frame");
         assert_eq!(t.segment, 5);
+        fx
+    });
+    // The clean variant, through the API (gate 3 review): the writer held before the close mark, a trim started,
+    // and the final sync fails. The `Trimmed` frame and the mark are in the page cache only, so the reopen in the
+    // same boot is a clean open, and its C7 sync must come before its C8 unlinks.
+    cut_open_at_every_call("clean", |seed| {
+        let (mut fx, _) = six_segments(seed, false);
+        let first5 = fx.first_pos(5);
+        let active = fx.last_frame().segment;
+        fx.env.failpoints.set("close.before_mark", FailAction::Hold, 0);
+        let journal = fx.journal.take().unwrap();
+        let trimmer = journal.clone();
+        let pending = trimmed_request_check(&journal);
+        let closing = fx.rt.spawn(async move { journal.close().await });
+        fx.held("close.before_mark");
+        let trim = thread::spawn(move || trimmer.trim_before(first5));
+        wait_for("the trim's request", &pending);
+        // By name: a file the preparer made keeps its `.tmp` name in the sim's trace and fault matching.
+        fx.sim.fail_next(SimOp::SyncData, &format!("{active:020}.seg"), std::io::ErrorKind::Other);
+        fx.env.failpoints.release("close.before_mark");
+        let trimmed = trim.join().unwrap();
+        assert!(matches!(trimmed, Err(Error::Failed(_))), "the trim: {trimmed:?}");
+        let closed = fx.block(closing).unwrap();
+        assert!(closed.is_err(), "close: {closed:?}");
+        fx.wait_threads();
+        let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
+        assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "the frame is not synced");
+        assert!(fx.frames().iter().any(|f| f.kind == ScannedKind::Trimmed), "the frame is in the cache");
+        let probe = inspect_with(DIR, &fx.env.after_crash(&fx.sim)).unwrap();
+        assert_eq!(probe.state, "clean", "{:?}", probe.crash_reason);
         fx
     });
 }
@@ -697,7 +745,8 @@ fn trimmed_frame_behind_a_reapref_cut_counts_for_nothing() {
 }
 
 /// Each `trim.*` point, as a kill and as a power loss, then two opens: never `Corrupt`, and every barrier-confirmed
-/// record at or above the floor reads back.
+/// record at or above the floor reads back. A power loss keeps a prefix of the unlinks that were not fsynced
+/// (`UnlinkLoss::Prefix`, one seed) or any subset of them (`AnySubset`, four seeds), as the crash drivers' do.
 #[test]
 fn trim_cut_at_every_failure_point() {
     const POINTS: [&str; 7] = [
@@ -709,15 +758,19 @@ fn trim_cut_at_every_failure_point() {
         "trim.before_dir_sync",
         "trim.after_dir_sync",
     ];
+    let crashes =
+        [(None, 0), (Some(UnlinkLoss::Prefix), 0)].into_iter().chain((0..4).map(|k| (Some(UnlinkLoss::AnySubset), k)));
+    let crashes: Vec<(Option<UnlinkLoss>, u64)> = crashes.collect();
     for (i, point) in POINTS.into_iter().enumerate() {
-        for power_loss in [false, true] {
-            let seed = 100 + i as u64;
+        for &(power_loss, k) in &crashes {
+            let seed = 100 + i as u64 + 10 * k;
             let (mut fx, acked) = six_segments(seed, true);
             let first5 = fx.first_pos(5);
             // At `trim.after_frame` the frame is written, not synced. The writer kicks the sync thread right after
             // the frame (spec 5.4), so that pass is held after its capture to keep the frame in the page cache only.
             let mut held = vec![point];
             if point == "trim.after_frame" {
+                fx.sync_idle();
                 held.push("sync.after_capture");
             }
             for name in &held {
@@ -731,14 +784,13 @@ fn trim_cut_at_every_failure_point() {
                 let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
                 assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "{point}: the frame is not synced");
             }
-            if power_loss {
-                fx.power_loss(seed, &held);
-            } else {
-                fx.kill(&held);
+            match power_loss {
+                Some(loss) => fx.power_loss_with(seed, loss, &held),
+                None => fx.kill(&held),
             }
             let _ = trim.join().unwrap();
             for open in 0..2 {
-                let what = format!("{point} power loss {power_loss} open {open}");
+                let what = format!("{point} seed {seed} power loss {power_loss:?} open {open}");
                 fx.reopen().unwrap_or_else(|e| panic!("{what}: {e}"));
                 let floor = fx.first_kept().map_or(0, seq_of);
                 let read = fx.read_all();
@@ -865,6 +917,72 @@ fn no_valid_opening_frame_and_no_segment_one_is_corrupt() {
     assert!(is_corrupt(&opened), "{opened:?}");
 }
 
+/// An empty `main/` (gate 3 review, minor 2). The crash open's table entry starts above seq 1: it found records, so
+/// a segment held them. With every segment gone the next open is `Corrupt`.
+#[test]
+fn empty_main_dir_after_records_is_corrupt() {
+    let mut fx = create(18);
+    fx.fill_to_segment(2, false);
+    fx.append_durable(vec![1; 100]);
+    fx.kill(&[]);
+    fx.reopen().unwrap();
+    fx.close();
+    let ids = fx.ids();
+    assert!(!ids.is_empty());
+    fx.hand_unlink(ids, true);
+    let opened = fx.reopen();
+    assert!(is_corrupt(&opened), "{opened:?}");
+}
+
+/// A create cut by a kill at each storage call, and the crash open after it cut again at each of its calls: the
+/// next open succeeds. Each crash open of a create that never activated a segment adds a table entry at seq 1 and
+/// may be cut before its segment, so an empty `main/` under a table of several such entries is no loss.
+#[test]
+fn create_cut_twice_still_opens() {
+    let mut empty_twice = 0;
+    'create: for n in 1..80u64 {
+        for m in 1..80u64 {
+            let (mut env, sim, _clock) = TestEnv::sim(n * 1000 + m);
+            env.short_segment = Some(64 * KIB as u64);
+            sim.crash_at_op(n, Crash::Kill);
+            let first = Journal::open_with(DIR, options(), &env);
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            let created = first.is_ok();
+            drop(first);
+            let threads = env.threads.clone();
+            bounded(move || threads.wait_all_exited());
+            if created {
+                break 'create;
+            }
+            let env = env.after_crash(&sim);
+            let main_empty = |sim: &SimStorage| {
+                !sim.exists(&dir().join("main")).unwrap() || sim.list(&dir().join("main")).unwrap().is_empty()
+            };
+            let empty_after_create = main_empty(&sim) && sim.exists(&dir().join("generations")).unwrap();
+            sim.crash_at_op(m, Crash::Kill);
+            let second = Journal::open_with(DIR, options(), &env);
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            let reopened = second.is_ok();
+            drop(second);
+            let threads = env.threads.clone();
+            bounded(move || threads.wait_all_exited());
+            if empty_after_create && main_empty(&sim) {
+                empty_twice += 1;
+            }
+            let env = env.after_crash(&sim);
+            let third = Journal::open_with(DIR, options(), &env);
+            let third = third.unwrap_or_else(|e| panic!("create cut at {n}, reopen cut at {m}: the next open: {e}"));
+            let rt = rt();
+            rt.block_on(third.close()).unwrap();
+            bounded(move || env.threads.wait_all_exited());
+            if reopened {
+                break;
+            }
+        }
+    }
+    assert!(empty_twice > 0, "no case left main/ empty after both cuts");
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The floor across reopens, header times, reap segments, the inspector.
 
@@ -964,6 +1082,31 @@ fn damaged_reap_header_named_only_by_trimmed_refs_is_deleted() {
     fx.hand_unlink(1..=3, true);
     fx.forge(&reap_path(reap_id), 0, &[0xAB; 64]);
     fx.reopen().unwrap();
+    assert!(!fx.sim.exists(&reap_path(reap_id)).unwrap());
+    fx.close();
+}
+
+/// The same with the walk starting in a trim leftover (gate 3 review, minor 5): the walk reads the `ReapRef` in the
+/// leftover, but a ref in a trimmed segment is gone with it, so no check applies and it names nothing. Built by
+/// hand: no record was certified before segment 5, so W is segment 1, and the marker drops 1 to 4 with every file
+/// still there.
+#[test]
+fn damaged_reap_header_named_only_by_a_ref_in_a_leftover_is_deleted() {
+    let mut fx = create_with(19, options_ttl(), |_| {});
+    fx.block(fx.j().append(vec![7; 1000], Class::Reapable)).unwrap();
+    fx.fill_to_segment(5, false);
+    fx.append_durable(vec![1; 100]);
+    let first5 = fx.first_pos(5);
+    let r = fx.frames().into_iter().find(|f| f.kind == ScannedKind::ReapRef).expect("the ReapRef");
+    assert!(r.segment <= 4, "the ReapRef is in a segment the marker drops");
+    let reap_id = u64_at(&r.payload, 0);
+    assert_eq!(fx.opening_cert_segment(5), 1, "W");
+    fx.kill(&[]);
+    fx.hand_trimmed_frame(4, true);
+    fx.forge(&reap_path(reap_id), 0, &[0xAB; 64]);
+    fx.reopen().unwrap();
+    assert_eq!(fx.first_kept(), Some(first5));
+    assert!(fx.ids().iter().all(|&id| id >= 5), "{:?}", fx.ids());
     assert!(!fx.sim.exists(&reap_path(reap_id)).unwrap());
     fx.close();
 }

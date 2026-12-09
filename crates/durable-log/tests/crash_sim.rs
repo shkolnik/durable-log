@@ -34,7 +34,9 @@ use std::sync::{Arc, Once};
 use std::thread;
 use std::time::Duration;
 
-use durable_log::testing::{ScannedKind, failure_check};
+use durable_log::testing::{
+    ScannedFrame, ScannedKind, all_synced, failure_check, tracked_main_segments, trimmed_request_check,
+};
 use durable_log::{
     Clock, Crash, Error, FailAction, Journal, OpenMode, Options, Position, Prefill, SimOp, SimStorage, Storage,
     TestClock, TestEnv, TrimReport, UnlinkLoss, inspect_with,
@@ -342,6 +344,7 @@ fn calibrate() -> Calls {
     let before = ops(&sim);
     let rt = rt();
     let mut w = Witness::new();
+    w.use_clock(clock.clone());
     workload(&rt, &journal, &clock, &mut w, 0, &mut StdRng::seed_from_u64(0), 0, RECORDS);
     let workload_calls = ops(&sim) - before;
     sim.kill();
@@ -717,6 +720,7 @@ fn power_loss_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
@@ -746,6 +750,7 @@ fn kill_then_power_loss_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
 
@@ -798,6 +803,7 @@ fn crash_during_reopen_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
@@ -882,6 +888,261 @@ fn crash_during_reopen_witness() {
     println!("crash_during_reopen_witness: {crashed_opens} reopens crashed inside, {finished_opens} finished first");
 }
 
+/// Appends records `first..` one at a time, with no barrier, until the active main segment is `rolls` above the one
+/// active now (at most `RECORDS` records). Returns the next record index. Every append is acknowledged to the witness.
+fn append_until_rolled(
+    case: &Case,
+    rt: &tokio::runtime::Runtime,
+    j: &Journal,
+    w: &mut Witness,
+    first: u64,
+    rolls: u64,
+) -> u64 {
+    let start = active_segment(j);
+    let mut i = first;
+    while active_segment(j) < start + rolls && i < first + 4 * RECORDS {
+        let (bytes, class) = (record(case.seed, i), class_of(case.seed, i));
+        match rt.block_on(async { tokio::time::timeout(HANG, j.append(bytes, class)).await.expect("append hung") }) {
+            Ok(p) => w.acked(p, i),
+            Err(e) => case.fail("trim cut after its frame", &case.sim.trace(), &format!("append failed: {e}")),
+        }
+        i += 1;
+    }
+    i
+}
+
+/// A `trim_before` target: the next position to be issued three times in four, else an acknowledged one.
+fn trim_target(w: &Witness, rng: &mut StdRng) -> Position {
+    let target = match rng.random_range(0..4u32) {
+        0 if w.acked_count() > 0 => w.acked_nth(rng.random_range(0..w.acked_count())),
+        _ => w.next_to_issue(),
+    };
+    target.expect("a position")
+}
+
+/// `Trimmed` frames in the page cache.
+fn trimmed_frames(sim: &SimStorage) -> usize {
+    Scan::of(sim, dir()).expect("scan the cache").frames.iter().filter(|f| f.kind == ScannedKind::Trimmed).count()
+}
+
+fn active_segment(j: &Journal) -> u64 {
+    tracked_main_segments(j).iter().find(|(_, active)| *active).map_or(0, |(id, _)| *id)
+}
+
+/// Spec 10: the `through` of a `Trimmed` frame is below the active segment and below the segment that holds the end
+/// of the certified prefix. `durable` is the certified position when the frame was written (the sync thread was held
+/// since every pass was done, so the writer's certified state and the published `durable` are the same).
+fn check_trim_clamp(case: &Case, cache: &Scan, durable: Option<Position>, active: u64) {
+    let Some(t) = cache.frames.iter().rfind(|f| f.kind == ScannedKind::Trimmed) else { return };
+    let through = u64::from_le_bytes(t.payload[..8].try_into().unwrap());
+    let certified_segment = durable.map_or(0, |d| {
+        let (g, s) = d.parts();
+        let holds = |f: &&ScannedFrame| {
+            matches!(f.kind, ScannedKind::Record | ScannedKind::ReapRef | ScannedKind::Withdrawn)
+                && (f.generation, f.seq) == (g, s)
+        };
+        cache.frames.iter().find(holds).map_or(0, |f| f.segment)
+    });
+    if through >= active || through >= certified_segment {
+        let msg = format!(
+            "a Trimmed frame through {through} with the active segment {active} and the certified prefix ending in \
+             segment {certified_segment} (durable {durable:?})"
+        );
+        case.fail("trim cut after its frame", &case.sim.trace(), &msg);
+    }
+}
+
+/// A trim cut after its `Trimmed` frame was written and before it was synced, then an open cut by a power loss
+/// (gate 3 review, major 1). Each seed takes one of two ways:
+///
+/// - crash: the sync thread held after its capture (`sync.after_capture`, once every pass is done), records appended
+///   past the certified segment, a trim held at `trim.after_frame`, sometimes more records into a later segment (so
+///   the frame is not in the segment the crash open's step 6 syncs), then a kill. The frame's `through` is checked
+///   against the writer's clamp on the cache;
+/// - clean: the writer held before the close mark (`close.before_mark`), a trim's request served in front of it, and
+///   the final sync fails. The frame and the mark are in the page cache only, so the next open is a clean open.
+///
+/// Then each of `REOPENS` reopens is cut at a seeded storage call by a power loss that keeps any subset of the
+/// unlinks that were not fsynced (`UnlinkLoss::AnySubset`), or is checked and crashed when it finishes first; then a
+/// last reopen is checked against the witness. An open that unlinks trim leftovers before its own sync (step 7, C7)
+/// loses the frame and keeps the unlinks.
+#[test]
+fn trim_cut_after_its_frame_witness() {
+    let calls = calibrate();
+    let rt = rt();
+    let mut tally = Tally::default();
+    let (mut framed, mut clean_cases, mut crashed_opens) = (0u64, 0u64, 0u64);
+    for seed in seeds(300) {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7472_6366);
+        let (env, sim, clock) = TestEnv::sim(seed);
+        let mut case = Case::new(seed, &sim, &clock);
+        let mut w = Witness::new();
+        w.use_clock(clock.clone());
+        let journal = first_open(&case, &env, &mut w, options());
+        let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
+        let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, RECORDS / 2);
+        if phase.failed {
+            case.fail(
+                "trim cut after its frame",
+                &sim.trace(),
+                "an append, barrier or trim failed with no fault armed",
+            );
+        }
+        // Segments to drop: roll over once or twice, then certify everything.
+        let next = append_until_rolled(&case, &rt, &journal, &mut w, phase.next, rng.random_range(1..=2));
+        if let Some(p) = w.max_acked() {
+            match rt.block_on(journal.wait_durable(p)) {
+                Ok(()) => w.barrier(p),
+                Err(e) => case.fail("trim cut after its frame", &sim.trace(), &format!("barrier failed: {e}")),
+            }
+        }
+        let clean = rng.random_bool(0.5);
+        let what = if clean { "trim before a failed close mark" } else { "trim killed after its frame" };
+        let (durable, expect) = if clean {
+            clean_cases += 1;
+            let active = active_segment(&journal);
+            let frames_before = trimmed_frames(&sim);
+            let target = trim_target(&w, &mut rng);
+            env.failpoints.set("close.before_mark", FailAction::Hold, 0);
+            let trimmer = journal.clone();
+            let pending = trimmed_request_check(&journal);
+            let handle = journal.clone();
+            let closing = rt.spawn(async move { tokio::time::timeout(HANG, journal.close()).await });
+            let fp = env.failpoints.clone();
+            bounded(move || fp.wait_until_held("close.before_mark"));
+            let id = w.trim_called(TrimTarget::Before(target));
+            let trim = thread::spawn(move || trimmer.trim_before(target));
+            // The request waits in the writer's slot, or the trim returned first: nothing to drop.
+            let trim = bounded(move || {
+                while !pending() && !trim.is_finished() {
+                    thread::yield_now();
+                }
+                trim
+            });
+            // By name: a file the preparer made keeps its `.tmp` name in the sim's fault matching.
+            sim.fail_next(SimOp::SyncData, &format!("{active:020}.seg"), std::io::ErrorKind::Other);
+            env.failpoints.release("close.before_mark");
+            let trimmed = trim.join().expect("trim thread");
+            TrimTally::note(&trimmed);
+            match &trimmed {
+                Ok(report) => w.trim_returned(id, Ok(report.first_kept)),
+                Err(e) => w.trim_returned(id, Err(e)),
+            }
+            let closed = rt.block_on(closing).expect("close task").expect("close hung");
+            framed += u64::from(trimmed_frames(&sim) > frames_before);
+            let durable = handle.durable();
+            stop(handle, &env);
+            (durable, if closed.is_ok() { Expect::Clean } else { Expect::Either })
+        } else {
+            // Once every pass is done, so the pass that holds is one this phase starts: the frame stays unsynced.
+            let j = journal.clone();
+            bounded(move || {
+                while !all_synced(&j) {
+                    thread::yield_now();
+                }
+            });
+            env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
+            let durable = journal.durable();
+            // Records past the certified segment, so a target past them tests the writer's clamp.
+            let next = append_until_rolled(&case, &rt, &journal, &mut w, next, rng.random_range(0..=1));
+            let target = trim_target(&w, &mut rng);
+            env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
+            let id = w.trim_called(TrimTarget::Before(target));
+            let trimmer = journal.clone();
+            let trim = thread::spawn(move || trimmer.trim_before(target));
+            let fp = env.failpoints.clone();
+            // The trim reaches its frame, or returns first when the writer's clamp leaves nothing new to drop.
+            let (reached, trim) = bounded(move || {
+                loop {
+                    if fp.hits("trim.after_frame") > 0 {
+                        return (true, trim);
+                    }
+                    if trim.is_finished() {
+                        return (false, trim);
+                    }
+                    thread::yield_now();
+                }
+            });
+            let active = active_segment(&journal);
+            if reached {
+                framed += 1;
+                if rng.random_bool(0.5) {
+                    append_until_rolled(&case, &rt, &journal, &mut w, next, 1);
+                }
+            } else {
+                let trimmed = trim.join().expect("trim thread");
+                TrimTally::note(&trimmed);
+                match &trimmed {
+                    Ok(report) => w.trim_returned(id, Ok(report.first_kept)),
+                    Err(e) => w.trim_returned(id, Err(e)),
+                }
+            }
+            check_trim_clamp(&case, &Scan::of(&*sim, dir()).unwrap(), durable, active);
+            sim.kill();
+            env.failpoints.release("trim.after_frame");
+            env.failpoints.release("sync.after_capture");
+            stop(journal, &env);
+            check_cache_after_kill(&case, what, &w, &sim.trace());
+            (durable, Expect::Crash)
+        };
+        let trace = sim.trace();
+        let (mut durable, mut expect) = (durable, expect);
+        let mut env = env;
+        for round in 0..REOPENS {
+            let what = format!("{what}: cut reopen {round}");
+            let (m, then) = draw_crash(&mut rng, &mut case.draws, 2 * calls.reopen, seed * 11 + round, true);
+            env = env.after_crash(&sim);
+            arm(&sim, m);
+            let opened = Journal::open_with(DIR, options(), &env);
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            let alive = env.storage.exists(dir()).is_ok();
+            if !alive {
+                after_fired(&sim, then);
+            }
+            match opened {
+                Ok(journal) => {
+                    let info = journal.info();
+                    if expect == Expect::Crash && info.opened_clean {
+                        case.fail(&what, &trace, "the stop was unclean, but the open was a clean open");
+                    }
+                    case.check_opened(&what, &trace, &journal);
+                    let after = disk_scan(&sim);
+                    if let Err(msg) = w.check_open(seed, &after, durable, info.generation, info.opened_clean) {
+                        case.fail(&what, &trace, &msg);
+                    }
+                    w.settle(seed, &after);
+                    w.opened(info.generation);
+                    durable = durable.max(w.max_issued());
+                    expect = Expect::Crash;
+                    if alive {
+                        crash_now(&sim, then);
+                    }
+                    stop(journal, &env);
+                }
+                Err(e) if alive => case.fail(&what, &trace, &format!("reopen failed without a crash: {e}")),
+                Err(_) => {
+                    crashed_opens += 1;
+                    if expect == Expect::Clean {
+                        expect = Expect::Either;
+                    }
+                    let threads = env.threads.clone();
+                    bounded(move || threads.wait_all_exited());
+                }
+            }
+        }
+        let what = format!("{what}: reopen after cut reopens");
+        let (journal, env) =
+            reopen_and_check(&case, &what, &env, &mut w, durable, &trace, expect, &mut tally, options());
+        stop(journal, &env);
+    }
+    tally.print("trim_cut_after_its_frame_witness", calls);
+    TrimTally::print("trim_cut_after_its_frame_witness");
+    println!(
+        "trim_cut_after_its_frame_witness: {framed} trims wrote their frame, {clean_cases} clean cases, \
+         {crashed_opens} reopens crashed inside"
+    );
+}
+
 /// Every failure point that exists by gate 3 (spec 16).
 const FAILPOINTS: [&str; 9] = [
     "sync.after_capture",
@@ -932,6 +1193,7 @@ fn failpoint_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         // Armed after open: the first spare's preparation is part of open. A phase makes only a few trims that
         // reach their frame, so a trim point fires at its first or second hit.
@@ -1018,6 +1280,7 @@ fn generation_changes_exactly_at_unclean_stops() {
         env.short_segment = Some(64 * KIB as u64);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let mut tally = Tally::default();
         let mut journal = first_open(&case, &env, &mut w, options());
         let mut generation = journal.info().generation;
@@ -1144,6 +1407,7 @@ fn failed_sync_witness() {
         env.short_segment = Some(64 * KIB as u64);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         if rng.random_bool(0.5) {
             if rng.random_bool(0.5) {
                 sim.crash_at_op(rng.random_range(1..=40), Crash::Kill);
@@ -1280,6 +1544,7 @@ fn tail_is_zero_on_disk_whenever_open_returns() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, opts.clone());
         let count = rng.random_range(1..=RECORDS);
         let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0, count);

@@ -624,7 +624,10 @@ Steps 1 to 5 read and decide. They change nothing on disk. Then the open is eith
    The walk notes whether the last frame it accepted is the close mark.
 5. Where the walk stops is the end of the valid prefix, E. Then, after the whole walk, in this order:
    - a. If E is below the certified position, it is `Corrupt { segment, offset, position, detail }`.
-   - b. Each `ReapRef` at or below the certified position must point into a reap segment that exists with a valid,
+   - b. A `ReapRef` in a main segment at or below the final `trimmed_through` K is not checked, here or by the
+     damaged-header rule of step 8 or the rewrite of step 7: its segment is a trim leftover, gone with its records,
+     and its body may be reaped already (gate 3 decision, for the owner to confirm). Each other `ReapRef` at or
+     below the certified position must point into a reap segment that exists with a valid,
      activated header (with `expires-at` at or above the `ReapRef`'s expiry) and a body frame whose position
      matches, or into one covered by `reaped_through`. Otherwise `Corrupt`. Above the certified position, a failed
      check (including a reap header that still reads as spare) ends the valid prefix there: E moves down to that
@@ -642,7 +645,13 @@ Steps 1 to 5 read and decide. They change nothing on disk. Then the open is eith
      hole; a walk that started in a leftover read intact data and is valid. Above K: missing ids, damaged headers,
      spare headers between activated segments, and non-zero bytes that are not frames are `Corrupt` at or below the
      certified position; above it they end the prefix. If no remaining segment has a valid opening frame and segment 1
-     is missing, nothing proves a trim: `Corrupt`.
+     is missing, nothing proves a trim: `Corrupt`. An empty `main/` is `Corrupt` when some `generations` entry
+     starts above seq 1: a crash open writes such an entry only when it found records, so a segment held them and
+     every one is gone. Entries at seq 1 alone prove nothing: a create cut before its first segment, and each crash
+     open after it cut the same way, add such an entry (seq 1 of a new generation), so that state must still open.
+     The gate 3 brief asked for `Corrupt` whenever the table has more than its first entry; that rule refuses a
+     create cut twice. The rule above leaves one gap: a loss of every segment of a journal whose every generation
+     starts at seq 1 still opens, empty (gate 3 decision, for the owner to confirm).
    - d. The tail check. Conditions a to d of "Clean or crash" below use only what the walk has read. If they hold,
      read the clean probe (condition e). If the probe is all zero, the state is clean and the tail check is done.
      In every other case run the full scan: the remaining bytes of E's segment and of every later segment,
@@ -763,7 +772,10 @@ section 23 lists the choice.
 
 6. Repair. Rewrite the whole `generations` table in place and `fdatasync` it (after a failed sync the table's
    pages may be clean in the cache but missing on disk; the table is small). Unlink every main segment after E's,
-   spares included, highest id first; delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
+   spares included, highest id first, with an fsync of `main/` after each unlink but the last (unlinks that were
+   not fsynced may persist in any order: a lower one kept and a higher one lost would leave a hole below an
+   activated segment, which step 5c reads as a lost segment; found by the gate 3 fix's crash driver, gate 3
+   decision, for the owner to confirm); delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
    until step 8. A spare's header says nothing about its body after a crash, so no spare survives a crash open.
    Then the tail of E's segment, `T = size - E`. Gates 1 to 4 build the first rule only; R7 (gate 5) replaces
    it with the second:
@@ -1084,9 +1096,13 @@ all of these hold:
   more segment than needed until the next rollover and would still need a rule for the step-back path;
 - for `trim_before(p)`: every position in `k` is below `p`. That is so when the first position of segment `k + 1`
   (its header's generation and first seq) is at or below `p`;
-- for `trim_older_than(age)`: every record in `k` is older than `age`. That is so when segment `k + 1` was
-  activated more than `age` ago in journal time (its header's `activated-at`): every record in `k` was appended
-  before that.
+- for `trim_older_than(age)`: every record in `k` is at least `age` old. That is so when segment `k + 1` was
+  activated at or before `now - age` in journal time (its header's `activated-at`; the comparison is `<=`, so a
+  segment activated exactly `age` ago counts): every record in `k` was appended before that. Journal time never
+  goes back, but it follows the system clock forward (section 9): a forward step of the system clock makes
+  every later `trim_older_than` call drop early, by the size of the step. The other choice, monotonic time only,
+  would not survive a restart; a consumer that must not lose a record to a clock step uses `trim_before` (gate 3
+  decision, for the owner to confirm).
 Which `p` `trim_before` takes. It uses `p` by its order only, as `AtOrAfter` does, so a stored position still
 works after the journal lost or dropped it: a lost position, one in a generation that is not in the table, one
 below its generation's first seq, and one that is already trimmed (nothing to drop) are all accepted. One kind is
@@ -1112,11 +1128,19 @@ Order of a trim through segment `K` (the pattern of the reaper's `Reaped` frame,
 3. Unlink the files, lowest id first, fsync `main/`, evict their cached handles.
 If the writer has no room for the frame (a full segment that v1 filled, and no spare), the call returns `NoSpace`.
 On a full disk the reserved room (section 5.2) lets one trim through, so trimming can free space. A failed journal
-returns `Failed`: a trim needs a durable marker first. Any I/O error in steps 1 to 3 fails the journal (section 7).
+returns `Failed`: a trim needs a durable marker first. Any I/O error in steps 1 to 3 fails the journal (section 7),
+with one exception: an error in step 3 after `close` has committed (it waits at the gate) or after the journal
+closed fails only the trim. The trim returns `Failed` with that error as its cause; `close` still returns `Ok`.
+The marker is durable, so the next open unlinks what is left (step 8, C8) and nothing is lost; failing the close
+for a cleanup the next open redoes would turn a clean close into an error the caller cannot act on (gate 3
+decision, for the owner to confirm). A trim always returns the real error: `Failed` with the cause, never a
+`Closed` that hides an I/O error. A panic of the sync thread also fails the journal first, so a trim that waits
+on a sync gets `Failed`, not `Closed`.
 
 Calls are serialized by a trim gate that a call holds from before step 1 to the end of step 3. `close` passes
 through the same gate before it releases `LOCK` (section 12). A trim that already has its marker synced finishes
-its unlinks and the directory fsync first, a bounded amount of work, so no unlink of this process can run after
+its unlinks and the directory fsync first, a bounded amount of work (one unlink per dropped segment and one
+directory sync; gate 3 decision, for the owner to confirm), so no unlink of this process can run after
 another process has taken the lock. A trim that races a `close` follows section 12, which is the one rule: a
 `Trimmed` request that waits when the writer serves the close request is written in front of the mark, the final
 sync covers it, and the trim finishes its unlinks while `close` waits at the gate. A request that comes later gets
@@ -1239,7 +1263,9 @@ impl Position {
    not `close`'s result: everything is certified, and the next open removes the temporary files. It fails the
    close only if the mark then cannot be written because of it (gate 2 decision, for the owner to confirm).
 4. Threads stop and are joined; followers' `next_batch` returns end-of-journal; nothing waits for readers.
-5. Pass the trim gate (section 10), so that no trim of this process is still unlinking. Then release `LOCK`.
+5. Pass the trim gate (section 10), so that no trim of this process is still unlinking. Then release `LOCK`. The
+   wait is bounded: at most one unlink per dropped segment and one directory sync. An error there fails the trim,
+   not the close (section 10; gate 3 decision, for the owner to confirm).
 
 The close mark must be the last write of its run to any main segment; the clean open of section 8 depends on it.
 v1 does not guarantee that, and revision 5 adds the mechanism (review round 1, M2). In v1 the reaper looks at the
@@ -1255,7 +1281,8 @@ after the mark. The new rule lives in the writer, the only thread that writes ma
   thread's last pass; its trim would wait for a sync that never comes, hold the trim gate, and `close` would hang
   at step 5.
 - When the sync thread exits, it wakes every waiter on a sync with `Closed`, as v1 does for the reaper. A trim or
-  a reaper pass whose frame is written and not synced returns then and unlinks nothing.
+  a reaper pass whose frame is written and not synced returns then and unlinks nothing. A sync thread that exits
+  by a panic fails the journal before it wakes them, so they return `Failed`, not `Closed`.
 - A failure point `close.before_mark` holds the writer between the final sync and the mark, and `close.after_mark`
   holds it after the mark. The race test starts a reaper pass and a trim at each.
 If the rule is ever broken, the error is in the safe direction: a frame after the mark makes the next open a crash

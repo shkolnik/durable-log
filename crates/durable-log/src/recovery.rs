@@ -384,7 +384,16 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         None => w,
     };
     let start_ok = matches!(segs.get(&start), Some(s) if matches!(s.head, Head::Active(_)));
-    if !opening_found && !segs.contains_key(&1) && !segs.is_empty() {
+    if segs.is_empty()
+        && let Some(e) = generations.entries.iter().find(|e| e.first_seq > 1)
+    {
+        // A crash open writes an entry above seq 1 only when it found records, so a segment held them: every one
+        // is gone (gate 3 decision, for the owner to confirm). Entries at seq 1 alone prove nothing: a create cut
+        // before its first segment, and each crash open after it cut the same way, add such an entry.
+        let path = main_dir.join(segment_name(1));
+        let (g, s) = (e.generation, e.first_seq);
+        ctx.corrupt(&path, 0, None, format!("main/ holds no segment, but generation {g} starts at seq {s}"))?;
+    } else if !opening_found && !segs.contains_key(&1) && !segs.is_empty() {
         // Spec 8.5c: segment 1 is gone and no opening frame names a trim floor. Nothing proves a trim.
         let path = main_dir.join(segment_name(1));
         ctx.corrupt(&path, 0, None, "segment 1 is missing and no segment has a valid opening frame".into())?;
@@ -544,7 +553,7 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
             }
             // Spec 8.8: deleted only when no `ReapRef` in the valid prefix names it, so deleting it loses nothing.
             ReapHead::Damaged(why) => {
-                let unnamed = if walk.refs.iter().any(|r| r.r.reap_id == id) {
+                let unnamed = if walk.kept_refs().any(|r| r.r.reap_id == id) {
                     false
                 } else if id >= lower_bound.next_reap_id {
                     // Allocated after the walk's starting checkpoint: no `ReapRef` before the walk can name it.
@@ -739,7 +748,7 @@ fn read_reap_dir(env: &Env, reap_dir: &Path, salt: u64, mode: Mode, ctx: &mut Ct
 /// position and length match. A failure at or below the certified position is `Corrupt`. Above it, the first
 /// failure ends the valid prefix: its frame start is returned, and the walk reruns up to it.
 fn check_refs(reap: &ReapDir, walk: &Walk, salt: u64, ctx: &mut Ctx) -> Result<Option<FrameAt>> {
-    for at in &walk.refs {
+    for at in walk.kept_refs() {
         if at.r.reap_id <= walk.cert.reaped_through {
             continue;
         }
@@ -906,6 +915,13 @@ impl Walk {
             close_mark: None,
             frame_counts: FrameCounts::default(),
         }
+    }
+
+    /// The `ReapRef`s in segments above the walk's trim floor. A walk that starts in a trim leftover reads refs at or
+    /// below it, and those are gone with their segment (spec 10): no check applies to them, and they name nothing.
+    fn kept_refs(&self) -> impl Iterator<Item = &RefAt> {
+        let floor = self.cert.trimmed_through;
+        self.refs.iter().filter(move |r| r.start.segment_id > floor)
     }
 
     /// Walks from the start of segment `start` (activated) through the later activated segments. Returns E.
@@ -1198,6 +1214,11 @@ fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Pos
 /// Step 6: zero everything after E in E's segment, unlink every later main segment (spares included) from the
 /// highest id down, remove leftover temp files and stale `generations.tmp`, then sync the directories.
 ///
+/// `main/` is synced after each of those unlinks but the last, so a power loss leaves the later segments that are
+/// still there as one run on top of E's. Unlinks that were not fsynced may persist in any order: a lower one kept
+/// and a higher one lost would leave a hole below an activated segment, which the next open must read as a lost
+/// segment (step 5c). This is a crash open's cost only, one directory sync per extra segment.
+///
 /// The zeros are written whatever the page cache shows. After a failed sync of an earlier open's zeros, the cache
 /// reads zeros that are not on disk (spec 7); skipping "already zero" bytes would leave the stale tail on disk.
 fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Result<()> {
@@ -1213,8 +1234,12 @@ fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Resul
         seg.file.sync_data().map_err(io_err(&seg.path))?;
     }
     let main_dir = dir.join(MAIN_DIR);
-    for seg in segs.values().rev().filter(|s| s.id > e.segment_id) {
+    let mut later = segs.values().rev().filter(|s| s.id > e.segment_id).peekable();
+    while let Some(seg) = later.next() {
         storage.remove_file(&seg.path).map_err(io_err(&seg.path))?;
+        if later.peek().is_some() {
+            storage.sync_dir(&main_dir).map_err(io_err(&main_dir))?;
+        }
     }
     for sub in [MAIN_DIR, REAP_DIR] {
         let d = dir.join(sub);
@@ -1262,7 +1287,9 @@ fn recovery_sync(
 ) -> Result<()> {
     let storage = &*env.storage;
     let mut touched = BTreeMap::new();
-    for at in refs.iter().filter(|at| at.end > cert_at(cert) && at.r.reap_id > cert.reaped_through) {
+    // Refs in trim leftovers are skipped as `check_refs` skips them (`Walk::kept_refs`).
+    let kept = |at: &&RefAt| at.start.segment_id > cert.trimmed_through;
+    for at in refs.iter().filter(kept).filter(|at| at.end > cert_at(cert) && at.r.reap_id > cert.reaped_through) {
         // `check_refs` accepted it, so the segment exists and the body lies inside it.
         let seg = &reap.segs[&at.r.reap_id];
         if touched.insert(at.r.reap_id, seg).is_none() {

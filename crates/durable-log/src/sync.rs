@@ -69,6 +69,12 @@ struct ExitSignal<'a> {
 
 impl Drop for ExitSignal<'_> {
     fn drop(&mut self) {
+        // A panic fails the journal before anyone is woken, as `Writer::drop` does: a waiter woken below must see
+        // `Failed`, not a journal that looks open with its sync thread gone (`Closed`). The spawn wrapper's own
+        // `fail` comes later and changes nothing (the first failure wins).
+        if std::thread::panicking() {
+            self.shared.fail(FailCause { what: "durable-log-sync thread panicked".into(), path: None, source: None });
+        }
         self.shared.sync_done.store(true, Ordering::SeqCst);
         // The reaper may wait in `Synced::wait_covers` for a frame this thread will never sync.
         self.shared.synced.wake();
@@ -912,6 +918,18 @@ mod tests {
         rig.kick();
         let (req, reply) = rig.next_checkpoint();
         assert!(req.close);
+        // The pass published its synced offsets before it asked for the `Checkpoint`, and that publish woke the
+        // waiter. Wait until the waiter is asleep again after it: else it may look only after the exit guard set
+        // `sync_done`, and the test would pass with the wake dropped. No publish follows: the stub writes no frame.
+        let synced = &rig.shared.synced;
+        let published = synced.publishes.load(Ordering::SeqCst);
+        assert!(published > 0, "the final pass published nothing");
+        let deadline = Instant::now() + HANG;
+        while synced.parked_after.load(Ordering::SeqCst) != published {
+            assert!(Instant::now() < deadline, "the waiter never parked again after the last publish");
+            assert!(!waiter.is_finished(), "the waiter returned while the sync thread runs");
+            thread::yield_now();
+        }
         assert!(!waiter.is_finished(), "the waiter returned while the sync thread runs");
         reply.expect("a manual reply").send(InternalReply::Written(FrameAt::default())).unwrap();
         loop {

@@ -1281,7 +1281,7 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 | Seeded bug | Test that must fail |
 |---|---|
 | Unlink before the marker is synced | `trimmed_frame_is_synced_before_the_first_unlink` |
-| Unlink trim leftovers in step 6 or C6 | `kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call` |
+| Unlink trim leftovers in step 6 or C6 | `kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call` (its clean variant catches C6), `hand_kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call` |
 | Fail when the walk-start segment is missing | `reopen_after_trim_through_segment_below_active` |
 | Accept a walk-start gap the floor does not cover | `walk_start_gap_must_be_covered_by_the_floor` |
 | Count a `Trimmed` frame above a cut | `trimmed_frame_behind_a_reapref_cut_counts_for_nothing` |

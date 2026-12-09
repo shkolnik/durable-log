@@ -167,11 +167,12 @@ fn nothing(catalog: &Catalog) -> TrimReport {
     TrimReport { first_kept: catalog.first_kept(), segments_removed: 0, bytes_freed: 0 }
 }
 
-/// Fails the journal (spec 10: any I/O error in the steps of a trim) and returns the error the caller gets.
+/// Fails the journal (spec 10: any I/O error in the steps of a trim) and returns this error to the caller, whatever
+/// the lifecycle says. Once the writer committed to the close mark, or the journal is closed, the journal does not
+/// fail (spec 12, gate 3 decision): every record is certified, and the next open finishes the trim.
 fn fail(inner: &Inner, what: &str, path: &std::path::Path, source: std::io::Error) -> Error {
     let path: PathBuf = path.to_path_buf();
-    inner.shared.fail(FailCause { what: what.into(), path: Some(path), source: Some(source) });
-    refusal(inner)
+    Error::Failed(inner.shared.fail_trim(FailCause { what: what.into(), path: Some(path), source: Some(source) }))
 }
 
 /// `Failed` or `Closed`, whichever the lifecycle says (`Closed` while it still reads `Open` or `Closing`).

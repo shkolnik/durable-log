@@ -13,10 +13,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use durable_log::testing::{ReapBody, ScannedFrame, ScannedKind, reap_bodies, scan_main};
-use durable_log::{Class, Error, Generation, Journal, Limits, OpenMode, Position, Start, Storage};
+use durable_log::{Class, Clock, Error, Generation, Journal, Limits, OpenMode, Position, Start, Storage, TestClock};
 use rand::rngs::StdRng;
 use rand::{Rng, RngCore, SeedableRng};
 
@@ -187,6 +188,21 @@ pub struct Witness {
     conflicts: Vec<String>,
     /// Every trim call, in call order (R10).
     trims: Vec<TrimCall>,
+    /// The test clock, if the driver gave it (`use_clock`).
+    clock: Option<WallClock>,
+    /// With a clock: the test clock's wall time when each record index was acknowledged, withdrawn or found in
+    /// flight. The drivers move the clock only with nothing in flight, so it is the time the record was written.
+    times: BTreeMap<u64, i64>,
+}
+
+/// The test clock, for the witness. A wrapper only so `Witness` stays `Debug`.
+#[derive(Clone)]
+struct WallClock(Arc<TestClock>);
+
+impl std::fmt::Debug for WallClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WallClock({})", self.0.wall_nanos())
+    }
 }
 
 /// What a trim call asked for (R10, spec 10).
@@ -194,8 +210,8 @@ pub struct Witness {
 pub enum TrimTarget {
     /// `trim_before(p)`: only positions below `p` can go.
     Before(Position),
-    /// `trim_older_than(age)`: the witness does not know journal time, so it bounds this call only by what was
-    /// issued when it was made.
+    /// `trim_older_than(age)`: with the test clock (`Witness::use_clock`), only records written at least `age`
+    /// before the call can go; without it, any record issued before the call.
     OlderThan(Duration),
 }
 
@@ -208,17 +224,34 @@ struct TrimCall {
     issued: Option<Position>,
     /// For `Before`: whether the target is at or below the next seq to be issued, so `UnknownPosition` is wrong.
     known: bool,
+    /// The test clock's wall time when the call was made, if the witness has the clock.
+    at: Option<i64>,
     /// `Some(first_kept)` when the call returned `Ok`: it completed, and its unlinks are durable.
     returned: Option<Option<Position>>,
 }
 
 impl TrimCall {
-    /// Whether this call could have dropped `p`.
-    fn may_drop(&self, p: Position) -> bool {
+    /// Whether this call could have dropped `p`, written at `written` (test clock wall time, if known).
+    ///
+    /// A call may drop what its target allows: below a `trim_before` target; for `trim_older_than(age)`, segment `k`
+    /// goes only when segment `k + 1` was activated at least `age` before the call (spec 10), after every record in
+    /// `k` was written. In the drivers journal time is the test clock's wall time (the clock never goes back, so no
+    /// reading is ahead of it), so a record written less than `age` before the call stays. A completed call also
+    /// left everything from the `first_kept` it returned on: only what lies below it can be gone. A position below
+    /// it that this call's target does not allow is covered by the earlier call that dropped it.
+    fn may_drop(&self, p: Position, written: Option<i64>) -> bool {
+        if let Some(first_kept) = self.returned
+            && Some(p) >= first_kept
+        {
+            return false;
+        }
         Some(p) <= self.issued
             && match self.target {
                 TrimTarget::Before(t) => p < t,
-                TrimTarget::OlderThan(_) => true,
+                TrimTarget::OlderThan(age) => match (self.at, written) {
+                    (Some(at), Some(w)) => w <= at.saturating_sub(i64::try_from(age.as_nanos()).unwrap_or(i64::MAX)),
+                    _ => true,
+                },
             }
     }
 }
@@ -234,6 +267,7 @@ impl Witness {
 
     /// Record `i` was acknowledged at `p`.
     pub fn acked(&mut self, p: Position, i: u64) {
+        self.note_time(i);
         if let Some(old) = self.acked.insert(p, i)
             && old != i
         {
@@ -249,6 +283,7 @@ impl Witness {
 
     /// The observer of record `i` panicked at `p`: the append returned `ObserverPanicked { position: p }`.
     pub fn withdrawn(&mut self, p: Position, i: u64) {
+        self.note_time(i);
         if let Some(old) = self.withdrawn.insert(p, i)
             && old != i
         {
@@ -275,7 +310,8 @@ impl Witness {
             TrimTarget::Before(t) => self.next_to_issue().is_some_and(|next| t <= next),
             TrimTarget::OlderThan(_) => true,
         };
-        self.trims.push(TrimCall { target, issued, known, returned: None });
+        let at = self.now();
+        self.trims.push(TrimCall { target, issued, known, at, returned: None });
         TrimId(self.trims.len() - 1)
     }
 
@@ -334,17 +370,40 @@ impl Witness {
 
     /// Whether a completed or cut trim call could have dropped `p`.
     fn trim_may_drop(&self, p: Position) -> bool {
-        self.trims.iter().any(|c| c.may_drop(p))
+        let i = self.acked.get(&p).or_else(|| self.withdrawn.get(&p));
+        let written = i.and_then(|i| self.times.get(i)).copied();
+        self.trims.iter().any(|c| c.may_drop(p, written))
+    }
+
+    /// Gives the witness the test clock, so it knows when each record was written and bounds what a
+    /// `trim_older_than` call may drop by it (R10). Call it before the first append. Without it such a call may
+    /// drop any record issued before it.
+    pub fn use_clock(&mut self, clock: Arc<TestClock>) {
+        self.clock = Some(WallClock(clock));
+    }
+
+    /// The test clock's wall time, if the witness has the clock.
+    fn now(&self) -> Option<i64> {
+        self.clock.as_ref().map(|c| c.0.wall_nanos())
+    }
+
+    /// With a clock: notes when record `i` was written (its first sighting: acknowledged, withdrawn or in flight).
+    fn note_time(&mut self, i: u64) {
+        if let Some(now) = self.now() {
+            self.times.entry(i).or_insert(now);
+        }
     }
 
     /// Record `i` failed or was cancelled after it may have been accepted: it may be present or absent.
     pub fn inflight(&mut self, i: u64) {
+        self.note_time(i);
         self.inflight.insert(i);
     }
 
     /// As `inflight`, for a record whose observer was set to panic: it may be present, absent, or a `Withdrawn`
     /// frame.
     pub fn inflight_observed(&mut self, i: u64) {
+        self.note_time(i);
         self.inflight.insert(i);
         self.may_withdraw.insert(i);
     }
@@ -1434,6 +1493,49 @@ mod witness_tests {
             w.check(SEED, &scan, Some(pos(1, 10)), generation(2)),
             "first_kept g1.3, below g1.5 of an earlier completed",
         );
+    }
+
+    #[test]
+    fn rejects_absence_from_a_completed_trims_first_kept_on() {
+        // `trim_before(g1.8)` returned first_kept g1.5: g1.5 to g1.7 were kept, though the target allowed them.
+        let (mut w, scan) = trim_case(7..=10);
+        let id = w.trim_called(TrimTarget::Before(pos(1, 8)));
+        w.trim_returned(id, Ok(Some(pos(1, 5))));
+        rejects(w.check(SEED, &scan, Some(pos(1, 10)), generation(2)), "g1.5 (record 4) is missing but was");
+        // The same call cut: the floor may be anywhere below its target.
+        let (mut w, scan) = trim_case(7..=10);
+        w.trim_called(TrimTarget::Before(pos(1, 8)));
+        w.check(SEED, &scan, Some(pos(1, 10)), generation(2)).unwrap();
+    }
+
+    #[test]
+    fn older_than_drops_only_records_old_enough_by_the_test_clock() {
+        // g1.1 to g1.4 written at 0 s, g1.5 to g1.10 at 10 s; `trim_older_than(5 s)` cut at 12 s: only what was
+        // written at or before 7 s may be gone.
+        let case = |survivors: std::ops::RangeInclusive<u64>| {
+            let clock = TestClock::new(0);
+            let mut w = Witness::new();
+            w.use_clock(clock.clone());
+            w.opened(generation(1));
+            for seq in 1..=10 {
+                if seq == 5 {
+                    clock.advance(Duration::from_secs(10));
+                }
+                w.acked(pos(1, seq), seq - 1);
+            }
+            w.barrier(pos(1, 10));
+            clock.advance(Duration::from_secs(2));
+            w.trim_called(TrimTarget::OlderThan(Duration::from_secs(5)));
+            w.check(SEED, &sf(survivors), Some(pos(1, 10)), generation(2))
+        };
+        case(5..=10).unwrap();
+        rejects(case(6..=10), "g1.5 (record 4) is missing but was");
+        // Without the clock the witness cannot tell: any record issued before the call may be gone.
+        let mut w = acked_g1(10);
+        w.opened(generation(1));
+        w.barrier(pos(1, 10));
+        w.trim_called(TrimTarget::OlderThan(Duration::from_secs(5)));
+        w.check(SEED, &sf(6..=10), Some(pos(1, 10)), generation(2)).unwrap();
     }
 
     #[test]
