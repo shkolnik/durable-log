@@ -660,6 +660,10 @@ impl Preparer {
     }
 
     /// Blocks until a spare is ready, or returns `DiskFull` while the flag is set, or `Stopped`.
+    #[cfg_attr(
+        not(all(test, feature = "fault-injection")),
+        allow(dead_code, reason = "since gate 2 the open makes a short segment; only tests take spares")
+    )]
     pub fn take(&self) -> Result<Spare, SpareError> {
         let mut state = lock(&self.shared.state);
         loop {
