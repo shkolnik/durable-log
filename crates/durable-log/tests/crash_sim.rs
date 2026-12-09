@@ -342,6 +342,7 @@ fn calibrate() -> Calls {
     let before = ops(&sim);
     let rt = rt();
     let mut w = Witness::new();
+    w.use_clock(clock.clone());
     workload(&rt, &journal, &clock, &mut w, 0, &mut StdRng::seed_from_u64(0), 0, RECORDS);
     let workload_calls = ops(&sim) - before;
     sim.kill();
@@ -717,6 +718,7 @@ fn power_loss_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
@@ -746,6 +748,7 @@ fn kill_then_power_loss_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
 
@@ -798,6 +801,7 @@ fn crash_during_reopen_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
@@ -932,6 +936,7 @@ fn failpoint_witness() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, options());
         // Armed after open: the first spare's preparation is part of open. A phase makes only a few trims that
         // reach their frame, so a trim point fires at its first or second hit.
@@ -1018,6 +1023,7 @@ fn generation_changes_exactly_at_unclean_stops() {
         env.short_segment = Some(64 * KIB as u64);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let mut tally = Tally::default();
         let mut journal = first_open(&case, &env, &mut w, options());
         let mut generation = journal.info().generation;
@@ -1144,6 +1150,7 @@ fn failed_sync_witness() {
         env.short_segment = Some(64 * KIB as u64);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         if rng.random_bool(0.5) {
             if rng.random_bool(0.5) {
                 sim.crash_at_op(rng.random_range(1..=40), Crash::Kill);
@@ -1280,6 +1287,7 @@ fn tail_is_zero_on_disk_whenever_open_returns() {
         let (env, sim, clock) = TestEnv::sim(seed);
         let case = Case::new(seed, &sim, &clock);
         let mut w = Witness::new();
+        w.use_clock(clock.clone());
         let journal = first_open(&case, &env, &mut w, opts.clone());
         let count = rng.random_range(1..=RECORDS);
         let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0, count);
