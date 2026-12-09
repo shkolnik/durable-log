@@ -303,6 +303,9 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
 
 - A new generation starts when a journal is created (generation 1) and at every crash open (section 8):
   `g = max(last table entry, highest generation in any frame or segment header recovery read) + 1`.
+- A create commits generation 1 by renaming a complete, fsynced `generations` into place, after `main/` and `reap/`
+  are durable (section 5.6, gate 4 fix). A power loss during create leaves either no `generations`, and the next
+  open creates the journal again, or a complete one with both directories, and the next open is a crash open.
 - A crash open appends `{generation, first seq, crc}` to `<dir>/generations` and fsyncs it, then writes a
   `GenerationStart` frame and syncs it, before `open` returns. Open may fsync; appends do not.
 - A crash between the two leaves a table entry with no `GenerationStart`; the next open is a crash open again and
@@ -336,8 +339,22 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
 ### 5.6 The `generations` file
 
 `header: magic "DLOGGEN\0" | version u16 | salt u64 | crc` then entries. Created, with `main/` and `reap/`, the first
-time a journal is opened in an empty directory: files written, fsynced, then the parent directory and the journal
-directory fsynced (the parent also when the directory existed before the open). If the parent cannot be opened for
+time a journal is opened in an empty directory, in this order (gate 4 fix):
+
+1. Make `main/` and `reap/` (each only if missing), then fsync the journal directory, also when both existed: an
+   earlier create cut by a kill may have made them without a sync.
+2. Write the table to `generations.tmp` and `fdatasync` it.
+3. Rename it to `generations`. This commits the create.
+4. Fsync the journal directory's parent, then the journal directory (the parent also when the directory existed
+   before the open).
+
+Anything a committed `generations` depends on is durable before the rename of step 3. POSIX gives no order between
+unsynced namespace operations, even in one directory: without the fsync of step 1, a power loss replayed on btrfs
+kept `LOCK` and a complete `generations` but neither `main/` nor `reap/`, and every later open failed. The parent
+needs no fsync before step 3: if the journal directory's entry is lost, everything in it is lost too, which reads as
+a power loss before the create. An unfinished create (no `generations`) is cleared first: its valid spares, temp
+files and `generations.tmp` are unlinked and `main/`, `reap/` and the journal directory fsynced, all before step 1.
+If the parent cannot be opened for
 its fsync because permission is denied (write and search, no read), that one fsync is skipped: the caller owns the
 parent's entry, as with any directory it made; any other error, and any error from the fsync itself, fails the
 open (gate 2 decision, for the owner to confirm). An existing `main/` with activated segments and no `generations`
@@ -553,7 +570,7 @@ What an open writes depends on how the last run ended (R5, R7, D9):
 
 | Open | Writes | Syncs |
 |---|---|---|
-| New journal | the `generations` file; one short segment (1 MiB of zeros); a `GenerationStart` | about 4 `fdatasync`, 3 directory fsyncs |
+| New journal | the `generations` file; one short segment (1 MiB of zeros); a `GenerationStart` | about 4 `fdatasync`, 4 directory fsyncs (one added by the gate 4 fix, section 5.6) |
 | Clean open (the last run closed cleanly) | one range: the internal frames since the last record (the close mark is the last), an open mark, and zeros up to 4 KiB after the close mark | 1 `fdatasync`, 2 directory fsyncs with nothing pending |
 | Crash open | the table; the rewrite of step 7 (bounded by the data unsynced at the crash); at most 1 MiB of zeros with R7, up to one segment without it; a `GenerationStart` | 4 to 6 `fdatasync`, 5 to 7 directory fsyncs |
 | Any, with `Prefill::OnOpen` | also the spares: `spare_segments x segment_size` of zeros, and the reap spare | one `fdatasync` per 8 MiB |

@@ -12,7 +12,7 @@ use std::time::Duration;
 use durable_log::testing::{ScannedFrame, ScannedKind, scan_main};
 use durable_log::{
     Class, Crash, Error, FailAction, Journal, Options, Position, SimOp, SimStorage, Storage, TestClock, TestEnv,
-    inspect_with,
+    UnlinkLoss, inspect_with,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -635,6 +635,59 @@ fn unfinished_create_is_reinitialized() {
         }
         assert!(finished, "open never got past the crash points");
     }
+}
+
+/// A new-journal open, then one barrier append and a close, cut at every storage call by a power loss that keeps
+/// each un-fsynced mkdir on its own (`UnlinkLoss::AnySubsetAndMkdirs`, several seeds). POSIX gives no order between
+/// unsynced namespace operations: btrfs kept `generations` without `main/` and `reap/`, and every later open failed.
+/// The next open must succeed, as a new journal or the created one, and keep the record if its barrier returned.
+#[test]
+fn create_cut_by_power_loss_with_lost_mkdirs_reopens() {
+    const SEEDS: u64 = 6;
+    let options = small_segments();
+    let rt = rt();
+    let block = |f| rt.block_on(async { tokio::time::timeout(HANG, f).await.expect("hung") });
+    let mut finished = false;
+    for n in 1..1000u64 {
+        for seed in 0..SEEDS {
+            let (env, sim, _clock) = TestEnv::sim(n);
+            sim.crash_at_op(n, Crash::Kill);
+            let mut acked = None;
+            if let Ok(journal) = Journal::open_with(DIR, options.clone(), &env) {
+                acked = rt
+                    .block_on(async {
+                        tokio::time::timeout(HANG, journal.append_durable(record(n, 0), Class::Durable)).await
+                    })
+                    .expect("hung")
+                    .ok();
+                let closed = block(journal.close());
+                finished |= acked.is_some() && closed.is_ok();
+            }
+            let threads = env.threads.clone();
+            bounded(move || threads.wait_all_exited());
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            sim.power_loss_with(n * SEEDS + seed, UnlinkLoss::AnySubsetAndMkdirs);
+            let created = sim.exists(&dir().join("generations")).unwrap();
+            let env = env.after_crash(&sim);
+            let journal = Journal::open_with(DIR, options.clone(), &env)
+                .unwrap_or_else(|e| panic!("crash at op {n}, seed {seed}: reopen: {e}"));
+            // A new journal is generation 1. The created one is 2 after a crash, or still 1 if its close got its
+            // clean mark to disk (R6).
+            let generation = journal.info().generation.get();
+            assert!(generation == 1 || (created && generation == 2), "op {n}, seed {seed}: generation {generation}");
+            if let Some(p) = acked {
+                let records = records_of(&scan_main(&*sim, dir()).unwrap());
+                assert_eq!(records.get(&p), Some(&record(n, 0)), "op {n}, seed {seed}: barrier record {p} lost");
+            }
+            block(journal.close()).unwrap();
+            let threads = env.threads.clone();
+            bounded(move || threads.wait_all_exited());
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the run never got past the crash points");
 }
 
 /// Writes `bytes` to a new file at `path` in the simulated cache and on disk.
