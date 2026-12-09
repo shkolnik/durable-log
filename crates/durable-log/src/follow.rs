@@ -26,8 +26,10 @@ use crate::state::Visible;
 ///   a follower that must see them all keeps a handle open until it is caught up, or reads them after reopening.
 ///
 /// `Corrupt`, `UnknownPosition` and `PositionLost` leave the cursor where it was, so the next call returns the same
-/// error. A follower from [`Start::AtOrAfter`] never gets a position error: with nothing at or after its position
-/// yet, it keeps that start and waits, as at the end.
+/// error. So does `Trimmed`, which a follower gets on every call once a trim has passed its cursor (spec 10): it
+/// missed records, and the consumer decides; `follow(Start::AtOrAfter(first_kept))` reads on from the floor. A
+/// follower from [`Start::AtOrAfter`] never gets a position error: with nothing at or after its position yet, it
+/// keeps that start and waits, as at the end.
 pub struct Follower {
     inner: Weak<Inner>,
     rx: tokio::sync::watch::Receiver<Visible>,
