@@ -330,6 +330,29 @@ fn crash_open_without_room_or_space_is_nospace() {
     fx.close();
 }
 
+/// Case b with another I/O error than a full disk: `Io` with the true source and the path of the call that failed,
+/// never `NoSpace`.
+#[test]
+fn crash_open_short_segment_io_error_carries_its_source() {
+    let (mut fx, a, b) = no_room_state(4);
+    fx.sim.fail_while(SimOp::Create, "/main/", std::io::ErrorKind::PermissionDenied);
+    let err = fx.reopen(options(MIB)).expect_err("the short segment cannot be made");
+    match &err {
+        Error::Io { path, source } => {
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied, "{err:?}");
+            assert_eq!(path, &dir().join("main").join(format!("{:020}.seg.tmp", 2)), "{err:?}");
+        }
+        _ => panic!("expected Io: {err:?}"),
+    }
+    fx.journal = None;
+    fx.wait_threads();
+    fx.sim.clear_faults();
+    fx.reopen(options(MIB)).unwrap();
+    let records = fx.records();
+    assert!(records.contains_key(&a) && records.contains_key(&b));
+    fx.close();
+}
+
 /// Case b never reuses a spare: a kill leaves a prepared spare with stale bytes in its data area; the crash open
 /// removes it and makes a new short segment under the same id.
 #[test]

@@ -593,7 +593,14 @@ fn clean_open_short_segment_io_error_is_not_nospace() {
     let mut fx = close_with_8_bytes_left(22, MIB, Some(64 * KIB), false);
     fx.sim.fail_while(SimOp::Create, "/j/main/", io::ErrorKind::PermissionDenied);
     let err = fx.reopen(opts(MIB)).expect_err("the short segment cannot be made");
-    assert!(matches!(err, durable_log::Error::Io { .. }), "{err:?}");
+    // The true source and the path of the call that failed.
+    match &err {
+        durable_log::Error::Io { path, source } => {
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+            assert!(path.starts_with(dir().join("main")) && path.extension().is_some(), "{err:?}");
+        }
+        _ => panic!("expected Io: {err:?}"),
+    }
     fx.journal = None;
     fx.wait_threads();
     fx.sim.clear_faults();

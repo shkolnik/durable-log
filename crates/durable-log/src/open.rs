@@ -488,6 +488,7 @@ fn begin_generation(dir: &Path, options: &Options, env: &Env, st: NextGeneration
             let spare = match make_short(&short_env, &main_dir, salt, id) {
                 Ok(spare) => spare,
                 Err(SpareError::DiskFull) => return Err(Error::NoSpace),
+                Err(SpareError::Io(path, source)) => return Err(Error::Io { path, source }),
                 Err(SpareError::Stopped) => {
                     let source = io::Error::other("making a short segment failed");
                     return Err(Error::Io { path: main_dir.join(segment_name(id)), source });

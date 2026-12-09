@@ -225,6 +225,7 @@ fn write_open_mark(
             Ok(spare) => (spare, true),
             Err(SpareError::DiskFull) => return Err(Error::NoSpace),
             // Any other error of the short segment: an I/O failure of the open, never `NoSpace`.
+            Err(SpareError::Io(path, source)) => return Err(Error::Io { path, source }),
             Err(SpareError::Stopped) => {
                 let source = io::Error::other("the short segment for the open mark could not be made");
                 return Err(Error::Io { path: main_dir.to_path_buf(), source });

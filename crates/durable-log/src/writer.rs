@@ -758,7 +758,8 @@ impl Writer {
         let short = match self.preparer.request_short().recv() {
             Ok(Ok(short)) => short,
             Ok(Err(SpareError::DiskFull)) => return Some(InternalReply::NoRoom),
-            Ok(Err(SpareError::Stopped)) | Err(_) => {
+            // `Io` comes only from `make_short`, never from the preparer thread.
+            Ok(Err(SpareError::Stopped | SpareError::Io(..))) | Err(_) => {
                 // The preparer reported its failure before stopping, after the commit to the mark: that failure is
                 // the cause. The fallback only covers a stop with none.
                 self.shared.fail_after_commit(FailCause {
