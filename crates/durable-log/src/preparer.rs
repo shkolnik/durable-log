@@ -11,6 +11,14 @@
 //! - `wait_ready` must also return when the caller's `Kick` fires, and a `Kick` can only be waited on through
 //!   `Clock::sleep_until`. So the caller sleeps on its kick (far deadline) and registers it with the preparer,
 //!   which kicks it when a spare is ready, the disk is full or the preparer stops. No helper thread, no polling.
+//! - `prepare_now` blocks on `changed` too, until the spares are ready, a fill reports the disk full, or a stop.
+//!
+//! Prefill modes (spec 6.3, R8): `Background` and `OnOpen` keep `spares` ready at all times. `Explicit` makes only
+//! the fills that `prepare_now`, or a `wait_ready` that found nothing ready, registered.
+//!
+//! Short segments (spec 6.3): `make_short` makes one on the calling thread (an open); `request_short` asks the
+//! preparer thread for one with the next main id (the writer at close). Both take the same steps as a spare and hit
+//! `open.short.after_rename` between the rename and the directory fsync, and none of the `preparer.*` points.
 
 use std::collections::VecDeque;
 use std::io;
@@ -117,9 +125,15 @@ struct PrepShared {
     dir: PathBuf,
     /// Reap preparers only: the id source.
     reap: Option<Arc<Mutex<ReapBook>>>,
-    /// Spares the thread keeps ready.
+    /// Spares the thread keeps ready, and up to which `prepare_now` fills.
     spares: usize,
+    /// `Prefill::Explicit`: fill only what was registered in `PrepState::wanted`.
+    explicit: bool,
+    /// The environment of the short segments the thread makes, with `short_segment` already at most `size`.
+    short_env: Env,
 }
+
+type ShortReply = std::sync::mpsc::Sender<Result<Spare, SpareError>>;
 
 /// Guarded by `PrepShared::state`.
 struct PrepState {
@@ -131,6 +145,26 @@ struct PrepState {
     waiter: Option<Arc<Kick>>,
     /// Dedicated segments asked for: size and where to send it. Dropped on stop.
     requests: VecDeque<(u64, DedicatedReply)>,
+    /// Short segments asked for (main preparer only), served before any fill. Answered `Stopped` on stop.
+    shorts: VecDeque<ShortReply>,
+    /// `Explicit` only: fills registered and not yet finished. A fill in progress still counts.
+    wanted: usize,
+    /// Fills that ended in a full disk so far; `prepare_now` waits for it to move.
+    full_count: u64,
+    /// Set by `prepare_now`: end an ENOSPC backoff and try again now.
+    retry: bool,
+}
+
+impl PrepState {
+    /// Fills the thread should still make.
+    fn need(&self, spares: usize, explicit: bool) -> usize {
+        if explicit { self.wanted } else { spares.saturating_sub(self.ready.len()) }
+    }
+
+    /// Something ends an ENOSPC backoff early.
+    fn urgent(&self) -> bool {
+        self.retry || !self.requests.is_empty() || !self.shorts.is_empty()
+    }
 }
 
 /// Write size of the fill.
@@ -189,6 +223,9 @@ impl PrepShared {
         state.stopped = true;
         // Their appends see the sender gone: `Closed` or `Failed`.
         state.requests.clear();
+        for reply in state.shorts.drain(..) {
+            let _ = reply.send(Err(SpareError::Stopped));
+        }
         self.signal(state);
         self.work.kick();
     }
@@ -243,28 +280,44 @@ struct Job {
 }
 
 impl Job {
-    /// The thread body. Returns on stop or on a failure it has reported. Dedicated requests come before spares.
+    /// The thread body. Returns on stop or on a failure it has reported. Short segments come first, then dedicated
+    /// requests, then spares.
     fn run(&self, mut next_local: u64) {
         let clock = &self.shared.clock;
         let mut backoff = BACKOFF_START;
         // A reap id is allocated once and kept across ENOSPC retries.
         let mut held = None;
         loop {
-            let request = {
+            let (short, request) = {
                 let mut state = lock(&self.shared.state);
                 if state.stopped {
                     return;
                 }
-                match state.requests.pop_front() {
-                    Some(request) => Some(request),
-                    None if state.ready.len() >= self.spares => {
-                        drop(state);
-                        clock.sleep_until(clock.now() + FAR, &self.shared.work);
-                        continue;
+                if let Some(reply) = state.shorts.pop_front() {
+                    (Some(reply), None)
+                } else {
+                    match state.requests.pop_front() {
+                        Some(request) => (None, Some(request)),
+                        None if state.need(self.spares, self.shared.explicit) == 0 => {
+                            drop(state);
+                            clock.sleep_until(clock.now() + FAR, &self.shared.work);
+                            continue;
+                        }
+                        None => {
+                            // This attempt is the retry `prepare_now` asked for.
+                            state.retry = false;
+                            (None, None)
+                        }
                     }
-                    None => None,
                 }
             };
+            if let Some(reply) = short {
+                match self.serve_short(next_local, reply) {
+                    Some(made) => next_local += u64::from(made),
+                    None => return,
+                }
+                continue;
+            }
             if let Some((size, reply)) = request {
                 if !self.serve(size, reply) {
                     return;
@@ -280,6 +333,9 @@ impl Job {
                     let mut state = lock(&self.shared.state);
                     state.ready.push_back(spare);
                     state.disk_full = false;
+                    if self.shared.explicit {
+                        state.wanted = state.wanted.saturating_sub(1);
+                    }
                     self.shared.signal(state);
                     // Queued before it stops being pending, so the writer's clamp always sees it one way or the other.
                     self.shared.release(id);
@@ -290,6 +346,7 @@ impl Job {
                 Attempt::Full => {
                     let mut state = lock(&self.shared.state);
                     state.disk_full = true;
+                    state.full_count += 1;
                     self.shared.signal(state);
                     if !self.back_off(backoff) {
                         return;
@@ -304,22 +361,42 @@ impl Job {
     /// One try at a segment of `size` bytes: made; disk full (cleaned up, so the id can be retried); or the thread
     /// must exit (stopped, or a failure it reported).
     fn attempt(&self, id: u64, size: u64) -> Attempt {
-        let mut created = false;
-        let mut renamed = false;
-        match self.make(id, size, &mut created, &mut renamed) {
+        let mut progress = Progress::default();
+        let made = build(
+            &Maker {
+                storage: &*self.shared.storage,
+                failpoints: &self.failpoints,
+                dir: &self.shared.dir,
+                kind: self.kind,
+                salt: self.salt,
+                points: SPARE_POINTS,
+                stopped: &|| self.shared.stopped(),
+            },
+            id,
+            size,
+            &mut progress,
+        );
+        self.settle(id, made, progress)
+    }
+
+    /// Turns the result of `build` into an `Attempt`: cleans up after ENOSPC, reports other errors.
+    fn settle(&self, id: u64, made: Result<Spare, PrepError>, progress: Progress) -> Attempt {
+        match made {
             Ok(spare) => Attempt::Made(spare),
             Err(PrepError::Stopped) => {
                 // Best effort: the thread is going away and recovery removes stray temp files.
                 let _ = self.shared.storage.remove_file(&self.shared.dir.join(temp_name(id)));
                 Attempt::Exit
             }
-            Err(PrepError::Io(_, _, e)) if is_full(&e) => match self.clean_up(id, created, renamed) {
-                Ok(()) => Attempt::Full,
-                Err(cause) => {
-                    (self.on_failure)(cause);
-                    Attempt::Exit
+            Err(PrepError::Io(_, _, e)) if is_full(&e) => {
+                match clean_up(&*self.shared.storage, &self.shared.dir, id, progress) {
+                    Ok(()) => Attempt::Full,
+                    Err(cause) => {
+                        (self.on_failure)(cause);
+                        Attempt::Exit
+                    }
                 }
-            },
+            }
             Err(PrepError::Io(what, path, e)) => {
                 (self.on_failure)(FailCause { what: format!("preparer: {what}"), path: Some(path), source: Some(e) });
                 Attempt::Exit
@@ -327,7 +404,50 @@ impl Job {
         }
     }
 
-    /// Waits out an ENOSPC backoff; a dedicated request ends it early. False on stop.
+    /// Makes one short segment with id `id` for a `request_short` and sends it. `Some(true)` when it used the id,
+    /// `Some(false)` on a full disk (the id stays free; the reply is `DiskFull`), `None` when the thread must exit
+    /// (the reply is `Stopped`).
+    fn serve_short(&self, id: u64, reply: ShortReply) -> Option<bool> {
+        let env = &self.shared.short_env;
+        let mut progress = Progress::default();
+        let made = build(
+            &Maker {
+                storage: &*self.shared.storage,
+                failpoints: &self.failpoints,
+                dir: &self.shared.dir,
+                kind: self.kind,
+                salt: self.salt,
+                points: SHORT_POINTS,
+                stopped: &|| false,
+            },
+            id,
+            env.short_segment,
+            &mut progress,
+        );
+        match self.settle(id, made, progress) {
+            Attempt::Made(spare) => {
+                // The receiver is gone only if its writer is: the file is removed, and the id stays free so the
+                // main ids stay consecutive. A file the removal leaves is a spare the next fill renames over.
+                if let Err(std::sync::mpsc::SendError(Ok(spare))) = reply.send(Ok(spare)) {
+                    let path = self.shared.dir.join(segment_name(spare.id));
+                    drop(spare);
+                    let _ = self.shared.storage.remove_file(&path);
+                    return Some(false);
+                }
+                Some(true)
+            }
+            Attempt::Full => {
+                let _ = reply.send(Err(SpareError::DiskFull));
+                Some(false)
+            }
+            Attempt::Exit => {
+                let _ = reply.send(Err(SpareError::Stopped));
+                None
+            }
+        }
+    }
+
+    /// Waits out an ENOSPC backoff; a dedicated or short request, or a `prepare_now`, ends it early. False on stop.
     fn back_off(&self, wait: Duration) -> bool {
         let clock = &self.shared.clock;
         let deadline = clock.now() + wait;
@@ -337,7 +457,7 @@ impl Job {
                 if state.stopped {
                     return false;
                 }
-                if !state.requests.is_empty() {
+                if state.urgent() {
                     return true;
                 }
             }
@@ -372,70 +492,104 @@ impl Job {
             }
         }
     }
+}
 
-    /// Removes the half-made spare after ENOSPC, so the retry can use the same id.
-    fn clean_up(&self, id: u64, created: bool, renamed: bool) -> Result<(), FailCause> {
-        let path = match (created, renamed) {
-            (_, true) => self.shared.dir.join(segment_name(id)),
-            (true, false) => self.shared.dir.join(temp_name(id)),
-            (false, false) => return Ok(()),
-        };
-        match self.shared.storage.remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => {
-                Err(FailCause { what: "preparer: remove after disk full".into(), path: Some(path), source: Some(e) })
-            }
+/// What `build` has done so far, so the caller knows what to remove after ENOSPC.
+#[derive(Default, Clone, Copy)]
+struct Progress {
+    created: bool,
+    renamed: bool,
+}
+
+/// The failure points `build` hits, by step. A short segment hits only its own point, so a test that holds the
+/// preparer never holds an open's short segment.
+struct Points {
+    after_fill: Option<&'static str>,
+    after_sync: Option<&'static str>,
+    after_rename: &'static str,
+}
+
+const SPARE_POINTS: Points = Points {
+    after_fill: Some("preparer.after_fill"),
+    after_sync: Some("preparer.after_sync"),
+    after_rename: "preparer.after_rename",
+};
+const SHORT_POINTS: Points = Points { after_fill: None, after_sync: None, after_rename: "open.short.after_rename" };
+
+/// The fixed inputs of `build`.
+struct Maker<'a> {
+    storage: &'a dyn Storage,
+    failpoints: &'a FailPoints,
+    dir: &'a Path,
+    kind: SegmentKind,
+    salt: u64,
+    points: Points,
+    /// Checked before each chunk of the fill.
+    stopped: &'a dyn Fn() -> bool,
+}
+
+fn hit_opt(fp: &FailPoints, point: Option<&'static str>) -> io::Result<()> {
+    point.map_or(Ok(()), |name| hit(fp, name))
+}
+
+/// Makes one segment of `size` bytes (spec 6.3): `<id>.seg.tmp`, the spare header and zeros, `sync_data`, rename to
+/// `<id>.seg`, `sync_dir`. `progress` tells the caller what to clean up.
+fn build(m: &Maker<'_>, id: u64, size: u64, progress: &mut Progress) -> Result<Spare, PrepError> {
+    let tmp = m.dir.join(temp_name(id));
+    let seg = m.dir.join(segment_name(id));
+    let file = m.storage.open(&tmp, OpenMode::CreateNew).map_err(io_err("create", &tmp))?;
+    progress.created = true;
+    fill(m, &*file, id, size, &tmp)?;
+    hit_opt(m.failpoints, m.points.after_fill).map_err(io_err("fill", &tmp))?;
+    file.sync_data().map_err(io_err("sync", &tmp))?;
+    hit_opt(m.failpoints, m.points.after_sync).map_err(io_err("sync", &tmp))?;
+    m.storage.rename(&tmp, &seg).map_err(io_err("rename", &tmp))?;
+    progress.renamed = true;
+    hit(m.failpoints, m.points.after_rename).map_err(io_err("rename", &seg))?;
+    m.storage.sync_dir(m.dir).map_err(io_err("directory sync", m.dir))?;
+    Ok(Spare { id, file, size })
+}
+
+/// Writes the spare header and zeros up to `size`, syncing every `SYNC_EVERY` bytes.
+fn fill(m: &Maker<'_>, file: &dyn StorageFile, id: u64, size: u64, path: &Path) -> Result<(), PrepError> {
+    debug_assert!(size >= HEADER_LEN, "segment smaller than its header");
+    let header = SegmentHeader { version: HEADER_VERSION, kind: m.kind, id, salt: m.salt, activation: None }.encode();
+    let mut buf = vec![0u8; CHUNK.min(size) as usize];
+    let head = header.len().min(buf.len());
+    buf[..head].copy_from_slice(&header[..head]);
+    let mut offset = 0u64;
+    let mut unsynced = 0u64;
+    while offset < size {
+        if (m.stopped)() {
+            return Err(PrepError::Stopped);
+        }
+        let len = CHUNK.min(size - offset) as usize;
+        file.write_all_at(&buf[..len], offset).map_err(io_err("fill", path))?;
+        if offset == 0 {
+            // Only the first chunk carries the header.
+            buf[..head].fill(0);
+        }
+        offset += len as u64;
+        unsynced += len as u64;
+        if unsynced >= SYNC_EVERY && offset < size {
+            file.sync_data().map_err(io_err("sync", path))?;
+            unsynced = 0;
         }
     }
+    Ok(())
+}
 
-    /// Makes one segment of `size` bytes. `created` and `renamed` tell the caller what to clean up.
-    fn make(&self, id: u64, size: u64, created: &mut bool, renamed: &mut bool) -> Result<Spare, PrepError> {
-        let storage = &self.shared.storage;
-        let dir = &self.shared.dir;
-        let tmp = dir.join(temp_name(id));
-        let seg = dir.join(segment_name(id));
-        let file = storage.open(&tmp, OpenMode::CreateNew).map_err(io_err("create", &tmp))?;
-        *created = true;
-        self.fill(&*file, id, size, &tmp)?;
-        hit(&self.failpoints, "preparer.after_fill").map_err(io_err("fill", &tmp))?;
-        file.sync_data().map_err(io_err("sync", &tmp))?;
-        hit(&self.failpoints, "preparer.after_sync").map_err(io_err("sync", &tmp))?;
-        storage.rename(&tmp, &seg).map_err(io_err("rename", &tmp))?;
-        *renamed = true;
-        hit(&self.failpoints, "preparer.after_rename").map_err(io_err("rename", &seg))?;
-        storage.sync_dir(dir).map_err(io_err("directory sync", dir))?;
-        Ok(Spare { id, file, size })
-    }
-
-    /// Writes the spare header and zeros up to `size`, syncing every `SYNC_EVERY` bytes.
-    fn fill(&self, file: &dyn StorageFile, id: u64, size: u64, path: &Path) -> Result<(), PrepError> {
-        debug_assert!(size >= HEADER_LEN, "segment smaller than its header");
-        let header =
-            SegmentHeader { version: HEADER_VERSION, kind: self.kind, id, salt: self.salt, activation: None }.encode();
-        let mut buf = vec![0u8; CHUNK.min(size) as usize];
-        let head = header.len().min(buf.len());
-        buf[..head].copy_from_slice(&header[..head]);
-        let mut offset = 0u64;
-        let mut unsynced = 0u64;
-        while offset < size {
-            if self.shared.stopped() {
-                return Err(PrepError::Stopped);
-            }
-            let len = CHUNK.min(size - offset) as usize;
-            file.write_all_at(&buf[..len], offset).map_err(io_err("fill", path))?;
-            if offset == 0 {
-                // Only the first chunk carries the header.
-                buf[..head].fill(0);
-            }
-            offset += len as u64;
-            unsynced += len as u64;
-            if unsynced >= SYNC_EVERY && offset < size {
-                file.sync_data().map_err(io_err("sync", path))?;
-                unsynced = 0;
-            }
-        }
-        Ok(())
+/// Removes the half-made segment after ENOSPC, so a retry can use the same id.
+fn clean_up(storage: &dyn Storage, dir: &Path, id: u64, progress: Progress) -> Result<(), FailCause> {
+    let path = match (progress.created, progress.renamed) {
+        (_, true) => dir.join(segment_name(id)),
+        (true, false) => dir.join(temp_name(id)),
+        (false, false) => return Ok(()),
+    };
+    match storage.remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(FailCause { what: "preparer: remove after disk full".into(), path: Some(path), source: Some(e) }),
     }
 }
 
@@ -447,8 +601,9 @@ impl Preparer {
     /// A panic in the thread also goes to `on_failure`. On any exit the thread marks the preparer stopped after
     /// calling `on_failure`, so a blocked `take` returns `Stopped` and finds the cause already reported.
     ///
-    /// `mode` says when spares are filled; `ready` holds spares a clean open kept, served first. Both are ignored
-    /// until gate 2 unit C: the preparer fills as `Background` does, and callers pass an empty list.
+    /// `mode` says when spares are filled (spec 6.3): `Background` and `OnOpen` keep `spares` ready; `Explicit`
+    /// fills only for `prepare_now`, or one spare when `wait_ready` finds none ready. `ready` holds spares a clean
+    /// open kept: they are served first and count as ready. `next_id` in `Ids::Local` must be above their ids.
     // The arguments mirror the plan's signature; a settings struct would only rename them.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -463,19 +618,23 @@ impl Preparer {
         mode: Prefill,
         ready: Vec<Spare>,
     ) -> Preparer {
-        let _ = (mode, ready);
         let spares = spares.max(1);
         let (next_id, reap) = match ids {
             Ids::Local(id) => (id, None),
             Ids::Reap(book) => (0, Some(book)),
         };
+        debug_assert!(reap.is_some() || ready.iter().all(|s| s.id < next_id), "kept spares must lie below next_id");
         let shared = Arc::new(PrepShared {
             state: Mutex::new(PrepState {
-                ready: VecDeque::new(),
+                ready: ready.into(),
                 disk_full: false,
                 stopped: false,
                 waiter: None,
                 requests: VecDeque::new(),
+                shorts: VecDeque::new(),
+                wanted: 0,
+                full_count: 0,
+                retry: false,
             }),
             changed: Condvar::new(),
             work: Kick::new(),
@@ -484,6 +643,8 @@ impl Preparer {
             dir: dir.to_path_buf(),
             reap,
             spares,
+            explicit: mode == Prefill::Explicit,
+            short_env: Env { short_segment: env.short_segment.min(size), ..env.clone() },
         });
         let job =
             Job { shared: shared.clone(), failpoints: env.failpoints.clone(), kind, salt, size, spares, on_failure };
@@ -528,10 +689,17 @@ impl Preparer {
     /// the disk is full or it stops; no helper thread. One waiter at a time (the writer). A ready spare, a stop or a
     /// full disk is reported even if `kick` also fired. `Kicked` can be spurious: a preparer kick that races the end
     /// of a wait stays pending for the next one.
+    ///
+    /// With `Prefill::Explicit` and nothing ready, it first registers one fill (unless one is registered already),
+    /// so an append that needs a spare gets one (spec 6.3).
     pub fn wait_ready(&self, kick: &Arc<Kick>) -> ReadyWait {
         let shared = &*self.shared;
         {
             let mut state = lock(&shared.state);
+            if shared.explicit && state.ready.is_empty() && !state.stopped && state.wanted == 0 {
+                state.wanted = 1;
+                shared.work.kick();
+            }
             if let Some(outcome) = PrepShared::outcome(&state) {
                 return outcome;
             }
@@ -560,28 +728,74 @@ impl Preparer {
         lock(&self.shared.state).ready.len()
     }
 
-    /// Fills registered and not yet finished: the spares the thread still has to make to keep `spares` ready, or 0
-    /// once it stopped.
+    /// Fills registered and not yet finished, or 0 once it stopped. `Background` and `OnOpen`: the spares the thread
+    /// still has to make to keep `spares` ready. `Explicit`: the fills `prepare_now` and `wait_ready` registered.
     #[cfg_attr(
         not(feature = "fault-injection"),
-        expect(dead_code, reason = "only testing::pending_main_fills calls it until gate 2 unit C")
+        expect(dead_code, reason = "only testing::pending_main_fills calls it")
     )]
     pub fn pending_fills(&self) -> usize {
         let state = lock(&self.shared.state);
-        if state.stopped { 0 } else { self.shared.spares.saturating_sub(state.ready.len()) }
+        if state.stopped { 0 } else { state.need(self.shared.spares, self.shared.explicit) }
     }
 
     /// Blocks until `spares` are ready, at once if they are. `DiskFull` when a fill reports it, `Stopped` when the
-    /// preparer stops first.
-    #[expect(dead_code, reason = "gate 2 unit C writes it")]
+    /// preparer stops first. Works in every mode. It ends an ENOSPC backoff, so a full disk is tried again now.
+    /// Several callers at once register the same fills: no spare is made twice.
     pub fn prepare_now(&self) -> Result<(), SpareError> {
-        todo!("gate 2 unit C")
+        let shared = &*self.shared;
+        let mut state = lock(&shared.state);
+        if state.ready.len() >= shared.spares {
+            return Ok(());
+        }
+        if state.stopped {
+            return Err(SpareError::Stopped);
+        }
+        let fulls = state.full_count;
+        state.retry = true;
+        shared.work.kick();
+        loop {
+            if state.ready.len() >= shared.spares {
+                return Ok(());
+            }
+            if state.stopped {
+                return Err(SpareError::Stopped);
+            }
+            if state.full_count != fulls {
+                return Err(SpareError::DiskFull);
+            }
+            if shared.explicit {
+                // A fill in progress is still in `wanted` and not yet in `ready`, so it is not asked for twice.
+                // Checked on every wake: a spare taken meanwhile is asked for again.
+                let missing = shared.spares - state.ready.len();
+                if state.wanted < missing {
+                    state.wanted = missing;
+                    shared.work.kick();
+                }
+            }
+            state = shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
-    /// Asks the thread for one short segment with the next main id, ahead of queued fills.
-    #[expect(dead_code, reason = "gate 2 unit C writes it")]
+    /// Asks the thread for one short segment with the next main id, ahead of queued fills (spec 5.2, 12: the close
+    /// mark when there is neither room nor a ready spare). Main preparers only. The receiver gets the segment,
+    /// `DiskFull`, or `Stopped`.
+    #[cfg_attr(
+        not(all(test, feature = "fault-injection")),
+        expect(dead_code, reason = "gate 2 unit B calls it at close")
+    )]
     pub fn request_short(&self) -> std::sync::mpsc::Receiver<Result<Spare, SpareError>> {
-        todo!("gate 2 unit C")
+        debug_assert!(self.shared.reap.is_none(), "short segments are main segments");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = lock(&self.shared.state);
+        if state.stopped {
+            let _ = tx.send(Err(SpareError::Stopped));
+        } else {
+            state.shorts.push_back(tx);
+        }
+        drop(state);
+        self.shared.work.kick();
+        rx
     }
 
     /// Removes the spare's file. Best effort: a spare left behind is never activated, so it holds no records.
@@ -644,10 +858,40 @@ impl Drop for Preparer {
 /// Makes one short segment on the calling thread (spec 6.3): `<id>.seg.tmp`, the spare header, zeros up to
 /// `env.short_segment`, `sync_data`, rename to `<id>.seg`, `sync_dir`. On ENOSPC the temp file is removed and the
 /// error is `SpareError::DiskFull`.
-#[expect(dead_code, reason = "gate 2 unit C writes it")]
+///
+/// The size is `env.short_segment` as given: a caller whose `segment_size` is smaller passes an `Env` with
+/// `short_segment` lowered to it. Failure point `open.short.after_rename` is hit after the rename and before the
+/// `sync_dir`. Any other error is `SpareError::Stopped`; the temporary or renamed file is then left for the next
+/// open's recovery, as a spare the preparer did not finish.
+#[cfg_attr(
+    not(all(test, feature = "fault-injection")),
+    expect(dead_code, reason = "gate 2 units D and E call it from the open")
+)]
 pub(crate) fn make_short(env: &Env, dir: &Path, salt: u64, id: u64) -> Result<Spare, SpareError> {
-    let _ = (env, dir, salt, id);
-    todo!("gate 2 unit C")
+    let storage = &*env.storage;
+    let mut progress = Progress::default();
+    let made = build(
+        &Maker {
+            storage,
+            failpoints: &env.failpoints,
+            dir,
+            kind: SegmentKind::Main,
+            salt,
+            points: SHORT_POINTS,
+            stopped: &|| false,
+        },
+        id,
+        env.short_segment,
+        &mut progress,
+    );
+    match made {
+        Ok(spare) => Ok(spare),
+        Err(PrepError::Io(_, _, e)) if is_full(&e) => match clean_up(storage, dir, id, progress) {
+            Ok(()) => Err(SpareError::DiskFull),
+            Err(_) => Err(SpareError::Stopped),
+        },
+        Err(PrepError::Io(..)) | Err(PrepError::Stopped) => Err(SpareError::Stopped),
+    }
 }
 
 impl Journal {
@@ -655,7 +899,20 @@ impl Journal {
     /// `spawn_blocking`. With `Prefill::Explicit` this is when the spares are made; in the other modes it returns
     /// at once if they are ready. Returns `NoSpace` if the disk is full, and `Closed` or `Failed` as appends do.
     pub fn prepare(&self) -> crate::error::Result<()> {
-        todo!("gate 2 unit C")
+        let inner = &*self.inner;
+        inner.shared.check_open()?;
+        // A stopped preparer: the journal failed (its cause is already reported) or is closing.
+        let map = |e: SpareError| match e {
+            SpareError::DiskFull => crate::error::Error::NoSpace,
+            SpareError::Stopped => inner.shared.check_open().err().unwrap_or(crate::error::Error::Closed),
+        };
+        inner.main_preparer.prepare_now().map_err(map)?;
+        if inner.options.reap_ttl.is_some()
+            && let Some(reap) = &inner.reap_preparer
+        {
+            reap.prepare_now().map_err(map)?;
+        }
+        Ok(())
     }
 }
 
@@ -704,6 +961,16 @@ mod tests {
 
     impl Fixture {
         fn start(&self, next_id: u64, size: u64, spares: usize) -> Arc<Preparer> {
+            self.start_with(next_id, size, spares, Prefill::Background, Vec::new())
+        }
+        fn start_with(
+            &self,
+            next_id: u64,
+            size: u64,
+            spares: usize,
+            mode: Prefill,
+            ready: Vec<Spare>,
+        ) -> Arc<Preparer> {
             let failures = self.failures.clone();
             let on_failure: Arc<dyn Fn(FailCause) + Send + Sync> = Arc::new(move |c| failures.lock().unwrap().push(c));
             Arc::new(Preparer::start(
@@ -715,8 +982,8 @@ mod tests {
                 size,
                 spares,
                 on_failure,
-                Prefill::Background,
-                Vec::new(),
+                mode,
+                ready,
             ))
         }
         fn failures(&self) -> usize {
@@ -956,5 +1223,384 @@ mod tests {
         assert!(f.list().contains(&segment_name(1)));
         p.discard(spare);
         assert!(!f.list().contains(&segment_name(1)));
+    }
+
+    // Gate 2 unit C: short segments, prefill modes and `prepare_now` (spec 6.3, R8).
+
+    /// A short segment size below `SIZE`, so a short segment and a spare differ.
+    const SHORT: u64 = 16 << 10;
+
+    /// Runs `f` on its own thread; the receiver gets its result.
+    fn call<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx
+    }
+
+    /// The steps that made `<dir>/<id>.seg` in `trace`, from its create to the first directory sync after its
+    /// rename; consecutive writes as one.
+    fn steps(trace: &[String], dir: &str, id: u64) -> Vec<&'static str> {
+        let tmp = format!("{dir}/{}", temp_name(id));
+        let seg = format!("{dir}/{}", segment_name(id));
+        let mut out: Vec<&'static str> = Vec::new();
+        for line in trace {
+            if out.last() == Some(&"sync_dir") && out.contains(&"rename") {
+                break;
+            }
+            if out.is_empty() && *line != format!("open {tmp} CreateNew") {
+                continue;
+            }
+            let step = if *line == format!("open {tmp} CreateNew") {
+                "create"
+            } else if line.starts_with(&format!("write {tmp} ")) {
+                "write"
+            } else if *line == format!("sync_data {tmp}") {
+                "sync_data"
+            } else if *line == format!("rename {tmp} {seg}") {
+                "rename"
+            } else if *line == format!("sync_dir {dir}") {
+                "sync_dir"
+            } else {
+                continue;
+            };
+            if !(step == "write" && out.last() == Some(&"write")) {
+                out.push(step);
+            }
+        }
+        out
+    }
+
+    /// Segment files created so far: `op_count(Create)` without the fixture's two `create_dir` calls.
+    fn creates(f: &Fixture) -> u64 {
+        f.sim.op_count(SimOp::Create) - 2
+    }
+
+    /// `wait_until_held` under the hang guard.
+    fn held(f: &Fixture, name: &'static str) {
+        let fp = f.env.failpoints.clone();
+        bounded(move || fp.wait_until_held(name));
+    }
+
+    /// Waits until a thread sits in `wait_ready` (its kick is registered).
+    fn wait_registered(p: &Arc<Preparer>) {
+        let p = p.clone();
+        bounded(move || {
+            while lock(&p.shared.state).waiter.is_none() {
+                std::thread::yield_now();
+            }
+        });
+    }
+
+    #[test]
+    fn short_segment_is_made_like_a_spare() {
+        let mut f = fixture(11);
+        f.env.short_segment = Some(SHORT);
+        let spare = make_short(&Env::from(&f.env), &f.dir, SALT, 7).unwrap();
+        assert_eq!((spare.id, spare.size), (7, SHORT));
+        assert_eq!(spare.file.len().unwrap(), SHORT);
+        assert_eq!(steps(&f.sim.trace(), "/j/main", 7), ["create", "write", "sync_data", "rename", "sync_dir"]);
+        // Durable at once: the name, the header (version 2) and the zeros.
+        let bytes = f.sim.read_disk(&f.dir.join(segment_name(7))).expect("short segment is not durable");
+        assert_spare_bytes(&bytes, 7, SHORT);
+        assert_eq!(HEADER_VERSION, 2);
+        // Its own failure point, none of the preparer's.
+        assert_eq!(f.env.failpoints.hits("open.short.after_rename"), 1);
+        for point in ["preparer.after_fill", "preparer.after_sync", "preparer.after_rename"] {
+            assert_eq!(f.env.failpoints.hits(point), 0, "{point}");
+        }
+
+        // The default size is `SHORT_SEGMENT`.
+        f.env.short_segment = None;
+        let spare = make_short(&Env::from(&f.env), &f.dir, SALT, 8).unwrap();
+        assert_eq!(spare.size, crate::options::SHORT_SEGMENT);
+        let bytes = f.sim.read_disk(&f.dir.join(segment_name(8))).expect("short segment is not durable");
+        assert_spare_bytes(&bytes, 8, crate::options::SHORT_SEGMENT);
+        assert_eq!(f.list(), [segment_name(7), segment_name(8)]);
+    }
+
+    #[test]
+    fn make_short_on_a_full_disk_leaves_no_file() {
+        let cases = [
+            (SimOp::Create, ".seg.tmp"),
+            (SimOp::Write, ".seg.tmp"),
+            (SimOp::SyncData, ".seg.tmp"),
+            (SimOp::Rename, ".seg.tmp"),
+            (SimOp::SyncDir, "/j/main"),
+        ];
+        for (op, path) in cases {
+            let mut f = fixture(12);
+            f.env.short_segment = Some(SHORT);
+            f.sim.fail_next(op, path, io::ErrorKind::StorageFull);
+            let made = make_short(&Env::from(&f.env), &f.dir, SALT, 1);
+            assert_eq!(made.err(), Some(SpareError::DiskFull), "{op:?}");
+            assert_eq!(f.list(), Vec::<String>::new(), "{op:?}: half-made short segment left behind");
+            // The id can be used again.
+            assert_eq!(make_short(&Env::from(&f.env), &f.dir, SALT, 1).map(|s| s.id).ok(), Some(1), "{op:?}");
+        }
+        // Any other error is `Stopped`.
+        let mut f = fixture(12);
+        f.env.short_segment = Some(SHORT);
+        f.sim.fail_next(SimOp::Write, ".seg.tmp", io::ErrorKind::Other);
+        assert_eq!(make_short(&Env::from(&f.env), &f.dir, SALT, 1).err(), Some(SpareError::Stopped));
+    }
+
+    #[test]
+    fn explicit_mode_fills_only_on_request() {
+        let f = fixture(13);
+        let p = f.start_with(1, SIZE, 1, Prefill::Explicit, Vec::new());
+        f.wait_sleepers(1);
+        for _ in 0..3 {
+            f.clock.advance(Duration::from_secs(60));
+        }
+        assert_eq!(f.list(), Vec::<String>::new());
+        assert_eq!(creates(&f), 0);
+        assert_eq!((p.ready_count(), p.pending_fills()), (0, 0));
+        let p2 = p.clone();
+        assert_eq!(bounded(move || p2.prepare_now()), Ok(()));
+        assert_eq!(f.sim.disk_snapshot().list(&f.dir).unwrap(), [segment_name(1)]);
+        assert_eq!((p.ready_count(), p.pending_fills()), (1, 0));
+        // Nothing refills a spare that was taken.
+        assert_eq!(p.try_take().map(|s| s.id), Some(1));
+        f.wait_sleepers(1);
+        for _ in 0..3 {
+            f.clock.advance(Duration::from_secs(60));
+        }
+        assert_eq!(creates(&f), 1);
+        assert_eq!((p.ready_count(), p.pending_fills()), (0, 0));
+        assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn explicit_wait_ready_registers_a_fill() {
+        let f = fixture(14);
+        f.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+        let p = f.start_with(1, SIZE, 1, Prefill::Explicit, Vec::new());
+        f.wait_sleepers(1);
+        assert_eq!(p.pending_fills(), 0);
+        let kick = Arc::new(Kick::new());
+        let (p2, k2) = (p.clone(), kick.clone());
+        let waiter = call(move || p2.wait_ready(&k2));
+        wait_registered(&p);
+        // Registered before it waits, so this fails at once with the bug; nothing waits for a hang.
+        assert_eq!(p.pending_fills(), 1, "wait_ready found nothing ready and registered no fill");
+        held(&f, "preparer.after_fill");
+        assert_eq!(p.pending_fills(), 1);
+        // A second waiter adds no fill.
+        kick.kick();
+        assert_eq!(waiter.recv_timeout(HANG).expect("hung"), ReadyWait::Kicked);
+        let (p2, k2) = (p.clone(), kick.clone());
+        let waiter = call(move || p2.wait_ready(&k2));
+        wait_registered(&p);
+        assert_eq!(p.pending_fills(), 1);
+        f.env.failpoints.release("preparer.after_fill");
+        assert_eq!(waiter.recv_timeout(HANG).expect("hung"), ReadyWait::Ready);
+        assert_eq!(p.pending_fills(), 0);
+        assert_eq!(p.try_take().map(|s| s.id), Some(1));
+        f.wait_sleepers(1);
+        assert_eq!(creates(&f), 1);
+        assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn short_segment_rename_is_cut_before_the_directory_fsync() {
+        let (mut renamed, mut lost) = (0, 0);
+        for seed in 1..=16 {
+            let mut f = fixture(seed);
+            f.env.short_segment = Some(SHORT);
+            f.env.failpoints.set("open.short.after_rename", FailAction::Hold, 0);
+            let env = Env::from(&f.env);
+            let dir = f.dir.clone();
+            let made = call(move || make_short(&env, &dir, SALT, 1).map(|s| s.id));
+            held(&f, "open.short.after_rename");
+            let syncs = f.sim.op_count(SimOp::SyncDir);
+            // Killed at the point, then a power loss.
+            f.sim.power_loss(seed);
+            f.env.failpoints.release("open.short.after_rename");
+            assert_eq!(made.recv_timeout(HANG).expect("hung"), Err(SpareError::Stopped));
+            assert_eq!(f.sim.op_count(SimOp::SyncDir), syncs, "the directory was synced after the point");
+            let seg = f.sim.read_disk(&f.dir.join(segment_name(1)));
+            let tmp = f.sim.read_disk(&f.dir.join(temp_name(1)));
+            assert!(seg.is_none() || tmp.is_none(), "seed {seed}: both names survived");
+            // Never a short file under either name: the bytes were synced before the rename.
+            for bytes in seg.iter().chain(tmp.iter()) {
+                assert_spare_bytes(bytes, 1, SHORT);
+            }
+            if seg.is_some() { renamed += 1 } else { lost += 1 }
+        }
+        // The rename was not durable yet at the point: some power losses keep it, some drop it.
+        assert!(renamed > 0 && lost > 0, "renamed {renamed}, lost {lost}");
+    }
+
+    #[test]
+    fn prepare_now_is_idempotent() {
+        for mode in [Prefill::Explicit, Prefill::Background, Prefill::OnOpen] {
+            let f = fixture(15);
+            let p = f.start_with(1, SIZE, 2, mode, Vec::new());
+            let p2 = p.clone();
+            assert_eq!(bounded(move || p2.prepare_now()), Ok(()), "{mode:?}");
+            assert_eq!(p.ready_count(), 2, "{mode:?}");
+            f.wait_sleepers(1);
+            let before = creates(&f);
+            assert_eq!(before, 2, "{mode:?}");
+            let p2 = p.clone();
+            assert_eq!(bounded(move || p2.prepare_now()), Ok(()), "{mode:?}");
+            f.wait_sleepers(1);
+            assert_eq!(creates(&f), before, "{mode:?}: the second call made a spare");
+            assert_eq!(f.failures(), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn prepare_now_reports_disk_full() {
+        let f = fixture(16);
+        f.sim.fail_while(SimOp::Create, "/j/main", io::ErrorKind::StorageFull);
+        let p = f.start_with(1, SIZE, 1, Prefill::Explicit, Vec::new());
+        let p2 = p.clone();
+        assert_eq!(bounded(move || p2.prepare_now()), Err(SpareError::DiskFull));
+        assert!(p.disk_full());
+        // Called again during the backoff, it tries again now: no clock moves in this test.
+        let p2 = p.clone();
+        assert_eq!(bounded(move || p2.prepare_now()), Err(SpareError::DiskFull));
+        assert_eq!(f.list(), Vec::<String>::new());
+        f.sim.clear_faults();
+        let p2 = p.clone();
+        assert_eq!(bounded(move || p2.prepare_now()), Ok(()));
+        assert!(!p.disk_full());
+        assert_eq!(p.try_take().map(|s| s.id), Some(1));
+        assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn prepare_now_returns_after_the_directory_fsync() {
+        let f = fixture(17);
+        f.env.failpoints.set("preparer.after_rename", FailAction::Hold, 0);
+        let p = f.start_with(1, SIZE, 1, Prefill::Explicit, Vec::new());
+        let p2 = p.clone();
+        let done = call(move || p2.prepare_now());
+        held(&f, "preparer.after_rename");
+        assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty), "prepare_now returned before the directory fsync");
+        assert_eq!(p.ready_count(), 0);
+        f.env.failpoints.release("preparer.after_rename");
+        assert_eq!(done.recv_timeout(HANG).expect("hung"), Ok(()));
+        // When it returns, the spare's name is durable.
+        let bytes = f.sim.read_disk(&f.dir.join(segment_name(1))).expect("the rename is not durable");
+        assert_spare_bytes(&bytes, 1, SIZE);
+        assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn kept_spares_count_as_ready() {
+        for mode in [Prefill::Background, Prefill::Explicit] {
+            let mut f = fixture(18);
+            // Two spares of the full size, as a clean open keeps them.
+            f.env.short_segment = Some(SIZE);
+            let env = Env::from(&f.env);
+            let kept = vec![make_short(&env, &f.dir, SALT, 3).unwrap(), make_short(&env, &f.dir, SALT, 4).unwrap()];
+            let before = creates(&f);
+            let p = f.start_with(5, SIZE, 2, mode, kept);
+            assert_eq!(p.ready_count(), 2, "{mode:?}");
+            assert_eq!(p.pending_fills(), 0, "{mode:?}");
+            let p2 = p.clone();
+            assert_eq!(bounded(move || p2.prepare_now()), Ok(()), "{mode:?}");
+            f.wait_sleepers(1);
+            assert_eq!(creates(&f), before, "{mode:?}: a spare was made with two kept");
+            assert_eq!(p.try_take().map(|s| s.id), Some(3), "{mode:?}");
+            assert_eq!(p.try_take().map(|s| s.id), Some(4), "{mode:?}");
+            if mode == Prefill::Background {
+                // New spares follow the kept ones.
+                assert_eq!(take(&p).map(|s| s.id).ok(), Some(5));
+            }
+            assert_eq!(f.failures(), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn request_short_is_served_before_a_queued_fill() {
+        let mut f = fixture(19);
+        f.env.short_segment = Some(SHORT);
+        f.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+        let p = f.start(1, SIZE, 2);
+        held(&f, "preparer.after_fill");
+        // Spare 1 is being filled; spare 2 is queued behind it.
+        let short = p.request_short();
+        f.env.failpoints.release("preparer.after_fill");
+        let short = short.recv_timeout(HANG).expect("hung").expect("short segment");
+        assert_eq!((short.id, short.size), (2, SHORT));
+        let bytes = f.sim.read_disk(&f.dir.join(segment_name(2))).expect("short segment is not durable");
+        assert_spare_bytes(&bytes, 2, SHORT);
+        assert_eq!(take(&p).map(|s| (s.id, s.size)).ok(), Some((1, SIZE)));
+        assert_eq!(take(&p).map(|s| (s.id, s.size)).ok(), Some((3, SIZE)));
+        let trace = f.sim.trace();
+        // The creates in order: spare 1 (held), the short segment, then the queued spare. Later ones are refills.
+        let made: Vec<_> =
+            trace.iter().filter(|l| l.starts_with("open ") && l.ends_with(" CreateNew")).take(3).collect();
+        let want: Vec<_> = (1..=3).map(|id| format!("open /j/main/{} CreateNew", temp_name(id))).collect();
+        assert_eq!(made, want.iter().collect::<Vec<_>>());
+        assert_eq!(steps(&trace, "/j/main", 2), ["create", "write", "sync_data", "rename", "sync_dir"]);
+        assert_eq!(f.env.failpoints.hits("open.short.after_rename"), 1);
+        assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn request_short_reports_disk_full_and_stopped() {
+        let mut f = fixture(20);
+        f.env.short_segment = Some(SHORT);
+        // Explicit: no fill runs beside the requests.
+        let p = f.start_with(1, SIZE, 1, Prefill::Explicit, Vec::new());
+        f.sim.fail_while(SimOp::Create, "/j/main", io::ErrorKind::StorageFull);
+        assert_eq!(p.request_short().recv_timeout(HANG).expect("hung").err(), Some(SpareError::DiskFull));
+        assert_eq!(f.list(), Vec::<String>::new());
+        assert!(!p.disk_full(), "a short segment does not set the spare flag");
+        f.sim.clear_faults();
+        // The id was not used.
+        assert_eq!(p.request_short().recv_timeout(HANG).expect("hung").map(|s| s.id).ok(), Some(1));
+        p.stop();
+        stopped_and_drained(&f, &p);
+        assert_eq!(p.request_short().recv_timeout(HANG).expect("hung").err(), Some(SpareError::Stopped));
+        assert_eq!(f.failures(), 0);
+    }
+
+    #[test]
+    fn concurrent_prepare_now_makes_each_spare_once() {
+        for mode in [Prefill::Explicit, Prefill::Background] {
+            for seed in 21..=24 {
+                let f = fixture(seed);
+                f.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+                let p = f.start_with(1, SIZE, 2, mode, Vec::new());
+                let (p1, p2, p3) = (p.clone(), p.clone(), p.clone());
+                let a = call(move || p1.prepare_now());
+                held(&f, "preparer.after_fill");
+                let b = call(move || p2.prepare_now());
+                let c = call(move || p3.prepare_now());
+                f.env.failpoints.release("preparer.after_fill");
+                for done in [a, b, c] {
+                    assert_eq!(done.recv_timeout(HANG).expect("hung"), Ok(()), "{mode:?} seed {seed}");
+                }
+                f.wait_sleepers(1);
+                assert_eq!(creates(&f), 2, "{mode:?} seed {seed}: a spare was made twice");
+                assert_eq!(p.ready_count(), 2, "{mode:?} seed {seed}");
+                assert_eq!(f.failures(), 0, "{mode:?} seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_now_racing_stop_returns_stopped() {
+        let f = fixture(25);
+        f.env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+        let p = f.start_with(1, SIZE, 1, Prefill::Explicit, Vec::new());
+        let p2 = p.clone();
+        let done = call(move || p2.prepare_now());
+        held(&f, "preparer.after_fill");
+        p.stop();
+        // Returns while the fill is still held: the stop alone ends the wait.
+        assert_eq!(done.recv_timeout(HANG).expect("hung"), Err(SpareError::Stopped));
+        f.env.failpoints.release("preparer.after_fill");
+        stopped_and_drained(&f, &p);
+        let p2 = p.clone();
+        assert_eq!(bounded(move || p2.prepare_now()), Err(SpareError::Stopped));
+        assert_eq!(f.failures(), 0);
     }
 }
