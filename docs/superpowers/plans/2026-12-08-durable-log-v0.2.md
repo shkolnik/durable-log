@@ -1779,3 +1779,35 @@ opened as `Unknown` and skipped the refusal); the `minimal tokio` script starts 
 | Minor 3. The `AtOrAfter` clamp to the first kept segment has no guard | Gate 3 unit C's test guards it; teeth row added |
 | Minor 4. `tokio-floor.sh` resolved every other dependency fresh | The copy starts from the workspace lock |
 | Nits 5 to 9 | Mount-order case documented; the rest accepted as they are |
+
+### Gate 2 (2026-12-09)
+
+Built as planned: unit 0, then the units in parallel worktrees, merged `--no-ff` (#12, `9867a7a`). All gate checks
+passed on the final head, with `crash_sim` at 20,000 seeds with and without reapable records. All 30 teeth rows
+fail as named. A v1 build refuses a revision 2 journal and leaves its files untouched. Lines against gate 1:
+production +1,458 (plan 910), test +5,724 (plan 2,220). Both run well over the plan: the review fixes, the crash
+drivers with clean opens and the v1 fixtures account for most of the test lines.
+
+Departures the reviews accepted: `OnOpen` is tested with a failpoint at the wait (the plan's test caught the bug only
+when the fill lost a race); teeth row 21 names the broad bug (frames limited by the end of the file), and the
+literal bug fails `writer_replies_noroom_when_tail_used`; `SpareError` gained an `Io` variant so `make_short` keeps
+its error; the clean open hands its kept reap spare to the reap preparer.
+
+| Review finding (Fable, two rounds; then the independent verifier and CI) | Fix |
+|---|---|
+| Major 1. An interrupted create was never made durable (also in v1): a power loss after a crash reopen could lose the journal | The crash open syncs the journal directory and its parent |
+| Re-review Major N1. That fix failed the open when the parent cannot be read (write and search only) | The parent's sync is skipped when its open is refused with a permission error; spec 5.6 marks it for the owner |
+| Minor 2. A kept reap spare went unused after a clean open | The clean open hands it to the reap preparer |
+| Minor 3. Clean condition b was untested | A test with a hand-built close mark |
+| Minor 4. A v1-full segment refused a `Checkpoint` the spec says fits | Spec 5.2 corrected to the code: the whole reserve counts as used |
+| Minor 5, N3. Negative waits checked `!is_finished()` on spawned tasks | They poll the future once |
+| Minor 6. `write_close_mark` could drop a full spare when the short segment has a lower id | Accepted and documented there: the mark is the last frame, and the file stays for the next clean open |
+| Re-review N2. A `crash_sim` arm accepted a clean reopen after a failed journal | It now requires a crash open |
+| Decision (b). A preparer or reaper failure after the writer commits to the close failed the close | It does not; spec 12 marks it for the owner |
+| Verifier. Seed 19250 with reapable records: an orphan reap segment, activated in the page cache only, became a spare with a stale body after a later power loss | Step 8 deletes a reap segment activated above the certified position that no accepted `ReapRef` names; new test, teeth row 29 |
+| Gate 3's crash driver, seed 204. Unsynced unlinks in step 6 could leave a hole | Step 6 syncs `main/` between the unlinks; teeth row 30 |
+| CI. Three tests raced the journal's threads (the orphan test, two `OnOpen` tests, the on-demand fill test) | Each holds the thread it raced or waits for it; 0 failures in 1,200 parallel runs each |
+| CI. The two suites, run one after the other, passed the test job's 30 minutes | One job per suite, in parallel |
+
+Lesson for the next gates: the local checks ran each test file alone and missed every race CI found. Each gate now
+runs its changed test files 200 times under parallel load before its pull request.
