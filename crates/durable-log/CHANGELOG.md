@@ -62,6 +62,13 @@ new variants and fields break nothing. `TrimReport` and `Prefill` are `#[non_exh
   `1.54`). It is a lower bound; your lock file picks the version. CI checks the floor.
 - An empty journal takes 33 MiB at the defaults (34 MiB with a TTL), where 0.1 took 64 MiB (65 MiB).
 
+### Fixed
+
+- Creating a journal could make `generations` durable before the `main/` and `reap/` directories. After a power loss
+  at that moment, every later open failed. 0.1 has the same order. 0.2 syncs the journal directory after making both
+  directories and before the rename. A journal whose create was cut this way by a 0.1 build is not repaired; see
+  `docs/results/phase2-durable-log.md`, section 8.
+
 ## 0.1.0
 
 The first release: visible-before-durable appends, a background sync with a per-record durable barrier, reapable
