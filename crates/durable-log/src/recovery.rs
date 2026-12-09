@@ -473,6 +473,17 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         match s.head {
             // Intentionally deleted: whatever the file holds, it goes.
             _ if id <= cert.reaped_through => reap_delete.push(id),
+            // Activated after everything certified and named by no accepted `ReapRef`: it holds only orphan bodies,
+            // and its activation may exist in the page cache alone, written by a process that died before any sync
+            // of it. Kept, a later power loss could turn it back into a spare with a stale body in it, which a clean
+            // open would keep (C6). So it goes. A segment activated at or below the certified position has its
+            // header on disk: the sync that certified a seq at or above its first seq synced the header as well.
+            ReapHead::Active(a)
+                if (a.generation, a.first_seq) > (cert.certified_generation, cert.certified_seq)
+                    && !walk.refs.iter().any(|r| r.r.reap_id == id) =>
+            {
+                reap_delete.push(id);
+            }
             ReapHead::Active(a) => {
                 reap_activated.insert(id, a.expires_at);
                 reap_clock = reap_clock.max(a.activated_at);
@@ -1134,6 +1145,11 @@ fn scan_after(segs: &BTreeMap<u64, Seg>, e: FrameAt, salt: u64, last: Option<Pos
 /// Step 6: zero everything after E in E's segment, unlink every later main segment (spares included) from the
 /// highest id down, remove leftover temp files and stale `generations.tmp`, then sync the directories.
 ///
+/// `main/` is synced after each of those unlinks but the last, so a power loss leaves the later segments that are
+/// still there as one run on top of E's. Unlinks that were not fsynced may persist in any order: a lower one kept
+/// and a higher one lost would leave a hole below an activated segment, which the next open must read as a lost
+/// segment (step 5c). This is a crash open's cost only, one directory sync per extra segment.
+///
 /// The zeros are written whatever the page cache shows. After a failed sync of an earlier open's zeros, the cache
 /// reads zeros that are not on disk (spec 7); skipping "already zero" bytes would leave the stale tail on disk.
 fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Result<()> {
@@ -1149,8 +1165,12 @@ fn repair(env: &Env, dir: &Path, segs: &BTreeMap<u64, Seg>, e: FrameAt) -> Resul
         seg.file.sync_data().map_err(io_err(&seg.path))?;
     }
     let main_dir = dir.join(MAIN_DIR);
-    for seg in segs.values().rev().filter(|s| s.id > e.segment_id) {
+    let mut later = segs.values().rev().filter(|s| s.id > e.segment_id).peekable();
+    while let Some(seg) = later.next() {
         storage.remove_file(&seg.path).map_err(io_err(&seg.path))?;
+        if later.peek().is_some() {
+            storage.sync_dir(&main_dir).map_err(io_err(&main_dir))?;
+        }
     }
     for sub in [MAIN_DIR, REAP_DIR] {
         let d = dir.join(sub);

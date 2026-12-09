@@ -750,6 +750,11 @@ The cases:
    active segment into it, and then a later close mark sits in it or after it, against condition c. The case that
    made v1 drop every spare (review 3, B1: an activated segment whose header page was lost reads as a spare with
    stale frames) needs a power loss, which leaves no close mark at the end; the crash open still drops every spare.
+   A kept reap spare needs one more step (gate 2 race fix). A reap segment activated by a run that was killed, and
+   that no sync had reached, keeps its activation in the page cache only; a later clean run never writes to it, so
+   its close never syncs it, and a power loss after that close can bring back the spare header over a stale body.
+   Step 8 deletes every such segment at the crash open, so each reap segment left activated after any open has its
+   header on disk, and a reap header that reads as spare at a clean open is one a preparer made.
 6. A directory change that was not made durable. C7 fsyncs both directories before any thread starts, as step 7
    does.
 
@@ -763,7 +768,10 @@ section 23 lists the choice.
 
 6. Repair. Rewrite the whole `generations` table in place and `fdatasync` it (after a failed sync the table's
    pages may be clean in the cache but missing on disk; the table is small). Unlink every main segment after E's,
-   spares included, highest id first; delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
+   spares included, highest id first, with an fsync of `main/` after each unlink but the last (unlinks that were
+   not fsynced may persist in any order: a lower one kept and a higher one lost would leave a hole below an
+   activated segment, which step 5c reads as a lost segment; found by the gate 3 fix's crash driver, gate 3
+   decision, for the owner to confirm); delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
    until step 8. A spare's header says nothing about its body after a crash, so no spare survives a crash open.
    Then the tail of E's segment, `T = size - E`. Gates 1 to 4 build the first rule only; R7 (gate 5) replaces
    it with the second:
@@ -789,8 +797,16 @@ section 23 lists the choice.
    reap side segments: delete those with id <= `reaped_through` that still exist (a crash came between the marker and
    the unlink, or the unlink was not durable), and those whose header was never activated (no accepted `ReapRef` can
    name one: step 5 ends the prefix before a `ReapRef` whose reap header reads as spare, and such a stale body is a
-   secret to delete), and those whose header does not parse and that no `ReapRef` in the valid prefix names; fsync
-   `reap/`. A header that does not parse is deleted when no walked `ReapRef` names its id and either its id is at or
+   secret to delete), and those activated above the certified position (the activation's generation and first seq
+   are above it) that no `ReapRef` in the valid prefix names, and those whose header does not parse and that no
+   `ReapRef` in the valid prefix names; fsync `reap/`. An activated segment of the second kind holds only orphan
+   bodies (a `ReapRef` that names it is above the certified position, so it is in the walk or lost), and its
+   activation may be in the page cache alone: a kill between the body write and its `ReapRef`, before any sync of
+   that segment, leaves exactly that, and step 7 rewrites only the segments that accepted `ReapRef`s name. Kept, a
+   power loss in a later run could revert its header to the spare's over a stale body, and a clean open would keep
+   it as its reap spare (C6). A segment activated at or below the certified position has its header on disk: the
+   writer activates it before it writes the record whose seq is its first seq, so the sync that certified that seq
+   synced the header too. A header that does not parse is deleted when no walked `ReapRef` names its id and either its id is at or
    above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when that checkpoint was
    written, so no `ReapRef` before the walk can name it), or a walk of the main segments before the walk start, from
    segment K + 1 (K is the final `trimmed_through`; the leftovers are gone by now and are never read) with the rules
