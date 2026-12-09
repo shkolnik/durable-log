@@ -354,15 +354,15 @@ pub(crate) struct Synced {
     /// `(kind, id, synced offset)`.
     files: Mutex<Vec<(SegmentKind, u64, u64)>>,
     changed: Condvar,
-    /// Unit tests only: threads asleep in `wait_covers`, so a test can wait until a waiter really sleeps.
-    #[cfg(test)]
+    /// Tests only: threads asleep in `wait_covers`, so a test can wait until a waiter really sleeps.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub parked: std::sync::atomic::AtomicUsize,
-    /// Unit tests only: calls to `publish`, counted under the lock.
-    #[cfg(test)]
+    /// Tests only: calls to `publish`, counted under the lock.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub publishes: std::sync::atomic::AtomicUsize,
-    /// Unit tests only: the `publishes` count the last waiter saw as it went to sleep, under the lock. Equal to
+    /// Tests only: the `publishes` count the last waiter saw as it went to sleep, under the lock. Equal to
     /// `publishes` once a waiter sleeps after the last publish, so only a later `wake` can wake it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-injection"))]
     pub parked_after: std::sync::atomic::AtomicUsize,
 }
 
@@ -378,7 +378,7 @@ impl Synced {
                 None => known.push((kind, id, offset)),
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-injection"))]
         self.publishes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(known);
         self.changed.notify_all();
@@ -408,14 +408,14 @@ impl Synced {
                 return Err(Error::Closed);
             }
             // Counted under the lock: once a test sees the count, `wake` cannot notify before this thread sleeps.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             {
                 self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let seen = self.publishes.load(std::sync::atomic::Ordering::SeqCst);
                 self.parked_after.store(seen, std::sync::atomic::Ordering::SeqCst);
             }
             known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
-            #[cfg(test)]
+            #[cfg(any(test, feature = "fault-injection"))]
             self.parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }

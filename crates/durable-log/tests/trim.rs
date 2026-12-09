@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use durable_log::testing::{
-    ScannedFrame, ScannedKind, all_synced, failure_check, scan_main, tracked_main_segments, trimmed_request_check,
+    ScannedFrame, ScannedKind, all_synced, failure_check, scan_main, synced_offset_waiters, tracked_main_segments,
+    trimmed_request_check,
 };
 use durable_log::{
     Batch, Class, Error, FailAction, Journal, Limits, Options, Position, SimOp, SimStorage, Start, Storage, TestClock,
@@ -210,6 +211,26 @@ impl Fx {
         spawn_trim(move || j.trim_before(p))
     }
 
+    /// Runs `trim_before(p)` on its own thread and returns once it is parked at the `Hold` point `point`, with no
+    /// thread timing deciding the order. Every sync pass is held (`sync.after_capture`) from before the `Trimmed`
+    /// frame is written until the trim is seen asleep waiting for the frame's sync; then the passes run. A trim that
+    /// does not wait reaches `point` while no pass can have synced the frame. The caller releases both points.
+    fn spawn_trim_held_at(&self, p: Position, point: &'static str) -> Running {
+        let fp = self.env.failpoints.clone();
+        fp.set("sync.after_capture", FailAction::Hold, 0);
+        fp.set(point, FailAction::Hold, 0);
+        let running = self.spawn_trim_before(p);
+        let reached = || fp.hits(point) > 0;
+        wait_for("the trim to reach its point or wait for its frame's sync", || {
+            reached() || synced_offset_waiters(self.j()) > 0
+        });
+        if !reached() {
+            fp.release("sync.after_capture");
+        }
+        held(&self.env, point);
+        running
+    }
+
     /// The `through` of every `Trimmed` frame in the page cache.
     fn trimmed_frames(&self) -> Vec<u64> {
         trimmed_in(&self.frames())
@@ -403,46 +424,23 @@ fn trim_before_extreme_positions() {
     fx.close().unwrap();
 }
 
-/// The `Trimmed` frame is on disk before the first unlink, and a power loss during the unlinks leaves each missing
-/// file at or below the marker on disk. A sync that fails after the frame is written unlinks nothing.
+/// The `Trimmed` frame is on disk before the first unlink. A sync that fails after the frame is written unlinks
+/// nothing.
 #[test]
 fn trimmed_frame_is_synced_before_the_first_unlink() {
     // Held after the sync: the frame is on disk, every file still there.
-    let fx = open_armed(8, options(), |env| env.failpoints.set("trim.after_sync", FailAction::Hold, 0));
+    let fx = open(8);
     fx.roll_to(4);
     fx.certify();
-    let running = fx.spawn_trim_before(fx.first_pos(3));
-    held(&fx.env, "trim.after_sync");
+    let running = fx.spawn_trim_held_at(fx.first_pos(3), "trim.after_sync");
     let disk = fx.sim.disk_snapshot();
     assert_eq!(trimmed_in(&scan_main(&*disk, dir()).unwrap()), vec![2], "the marker is not on disk");
     assert!((1..=4).all(|id| disk.exists(&seg_path(id)).unwrap() && fx.exists(id)));
+    fx.env.failpoints.release("sync.after_capture");
     fx.env.failpoints.release("trim.after_sync");
     assert_eq!(running.join().unwrap().segments_removed, 2);
     let mut fx = fx;
     fx.close().unwrap();
-
-    // A power loss between the unlinks.
-    for seed in 0..8 {
-        let fx = open_armed(9 + seed, options(), |env| env.failpoints.set("trim.between_unlinks", FailAction::Hold, 0));
-        fx.roll_to(4);
-        fx.certify();
-        let running = fx.spawn_trim_before(fx.first_pos(3));
-        held(&fx.env, "trim.between_unlinks");
-        fx.sim.power_loss(seed);
-        let marker = trimmed_in(&scan_main(&*fx.sim, dir()).unwrap());
-        assert_eq!(marker, vec![2], "seed {seed}: the marker is lost");
-        for id in 1..=4 {
-            if !fx.exists(id) {
-                assert!(id <= marker[0], "seed {seed}: segment {id} is missing above the marker");
-            }
-        }
-        fx.env.failpoints.release("trim.between_unlinks");
-        // The dead storage fails the rest of the trim.
-        assert!(running.join().is_err());
-        let mut fx = fx;
-        fx.journal = None;
-        fx.wait_threads();
-    }
 
     // The frame's sync fails: the journal fails and no file goes.
     let mut fx = open(30);
@@ -455,6 +453,33 @@ fn trimmed_frame_is_synced_before_the_first_unlink() {
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     assert!((1..=4).all(|id| fx.exists(id)), "a file was unlinked before its marker was synced");
     assert!(matches!(fx.close(), Err(Error::Failed(_))));
+}
+
+/// A power loss after the first unlink of a trim leaves the `Trimmed` frame on disk and each missing file at or below
+/// it.
+#[test]
+fn power_loss_after_the_first_unlink_keeps_the_marker() {
+    for seed in 0..8 {
+        let fx = open(9 + seed);
+        fx.roll_to(4);
+        fx.certify();
+        let running = fx.spawn_trim_held_at(fx.first_pos(3), "trim.between_unlinks");
+        fx.sim.power_loss(seed);
+        let marker = trimmed_in(&scan_main(&*fx.sim, dir()).unwrap());
+        assert_eq!(marker, vec![2], "seed {seed}: the marker is lost");
+        for id in 1..=4 {
+            if !fx.exists(id) {
+                assert!(id <= marker[0], "seed {seed}: segment {id} is missing above the marker");
+            }
+        }
+        fx.env.failpoints.release("sync.after_capture");
+        fx.env.failpoints.release("trim.between_unlinks");
+        // The dead storage fails the rest of the trim.
+        assert!(running.join().is_err());
+        let mut fx = fx;
+        fx.journal = None;
+        fx.wait_threads();
+    }
 }
 
 /// Spec 10, 8.5b: a pass woken only by the `Trimmed` frame's kick syncs the dirty reap segment before the main

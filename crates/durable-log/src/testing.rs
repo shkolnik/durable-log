@@ -171,6 +171,13 @@ pub fn all_synced(journal: &crate::Journal) -> bool {
     book.files.iter().all(|f| f.written == f.synced)
 }
 
+/// Threads asleep right now waiting for a synced offset (a trim waiting for its `Trimmed` frame's sync, the
+/// reaper). Counted under the lock the sync thread publishes under: once a test sees a waiter, it stays asleep until
+/// a later publish.
+pub fn synced_offset_waiters(journal: &crate::Journal) -> usize {
+    journal.inner.shared.synced.parked.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Main spare fills registered and not yet finished (R8): with `Prefill::Explicit`, 1 after an append found no
 /// spare ready, until that fill is done.
 pub fn pending_main_fills(journal: &crate::Journal) -> usize {
