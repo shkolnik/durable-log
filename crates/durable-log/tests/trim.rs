@@ -448,7 +448,9 @@ fn trimmed_frame_is_synced_before_the_first_unlink() {
     let mut fx = open(30);
     fx.roll_to(4);
     fx.certify();
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    // On the active segment only: a preparer filling a spare in `main/` must not take the failure. The writer's
+    // handle keeps the name it was filled under (`.seg.tmp`), so the match is on the id.
+    fx.sim.fail_next(SimOp::SyncData, &format!("{:020}.seg", fx.active()), std::io::ErrorKind::Other);
     let r = fx.trim_before(fx.first_pos(3));
     assert!(matches!(r, Err(Error::Failed(_))), "{r:?}");
     assert!((1..=4).all(|id| fx.exists(id)), "a file was unlinked before its marker was synced");
@@ -601,7 +603,9 @@ fn trim_on_failed_journal_errors() {
     let mut fx = open(38);
     fx.roll_to(3);
     let last = fx.append(REC);
-    fx.sim.fail_next(SimOp::SyncData, "main/", std::io::ErrorKind::Other);
+    // On the active segment only: a preparer filling a spare in `main/` must not take the failure. The writer's
+    // handle keeps the name it was filled under (`.seg.tmp`), so the match is on the id.
+    fx.sim.fail_next(SimOp::SyncData, &format!("{:020}.seg", fx.active()), std::io::ErrorKind::Other);
     assert!(matches!(fx.block(fx.j().wait_durable(last)), Err(Error::Failed(_))));
     let frames = fx.frames().len();
     assert!(matches!(fx.trim_before(fx.next()), Err(Error::Failed(_))));
