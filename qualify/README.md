@@ -170,7 +170,8 @@ runs under TCG, much slower.
 qualify/run-all.sh                     # all seven; outputs in docs/results/phase2-data/qualify/<script>/
 qualify/overlayfs.sh
 qualify/xfs-loop.sh                    # LAT_SECONDS=10 LAT_RUNS=3
-qualify/dm-log-writes.sh               # FILESYSTEMS="ext4 xfs" SEEDS="1 2 3" RECORDS=1500  (results used SEEDS="1 2 3 4 5 6")
+qualify/dm-log-writes.sh               # FILESYSTEMS="ext4 xfs" SEEDS="1 2 3" RECORDS=1500
+                                       #   (results used SEEDS="1 2 3 4 5 6")
 qualify/guest-kill.sh                  # FILESYSTEMS="ext4 xfs" KILLS=20 RECORDS=30000 MAX_DELAY_MS=4000 RANDOM_SEED=1
 qualify/replay-v02.sh                  # FILESYSTEMS="ext4 xfs" WORKLOADS="trim-clean crash-open" SEEDS="1 2 3 4 5 6"
                                        #   RECORDS=1500

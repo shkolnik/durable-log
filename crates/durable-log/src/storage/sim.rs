@@ -391,7 +391,8 @@ impl Model {
         let mut rng = Rng(seed);
         // The unlink choices of `AnySubset` draw from their own stream, so every other choice equals `Prefix`'s.
         let mut coins = Rng(seed ^ 0x756e_6c69_6e6b_7321);
-        // The mkdir choices of `AnySubsetAndMkdirs` draw from a third stream, so its unlink choices equal `AnySubset`'s.
+        // The mkdir choices of `AnySubsetAndMkdirs` draw from a third stream, so its unlink choices equal
+        // `AnySubset`'s.
         let mut dir_coins = Rng(seed ^ 0x6d6b_6469_7273_2121);
         for (_, ops) in std::mem::take(&mut self.pending) {
             let k = rng.below(ops.len() as u64 + 1) as usize;
@@ -966,8 +967,8 @@ mod tests {
 
     const MKDIRS: u64 = 4;
 
-    /// `/d` durable with a synced file `old`; then, unsynced in `/d`'s queue: mkdirs `m1` to `m4`, and a rename of `old`
-    /// to `new` after them (a create then commit, as a journal create does).
+    /// `/d` durable with a synced file `old`; then, unsynced in `/d`'s queue: mkdirs `m1` to `m4`, and a rename of
+    /// `old` to `new` after them (a create then commit, as a journal create does).
     fn mkdir_scenario() -> Arc<SimStorage> {
         let sim = SimStorage::new();
         sim.create_dir(Path::new("/d")).unwrap();

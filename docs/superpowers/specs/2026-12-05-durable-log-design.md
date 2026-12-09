@@ -319,9 +319,10 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
   every position the run issued is on disk as a `Record`, a `ReapRef` or a `Withdrawn` frame, and the next seq is
   free. A run that failed leaves no close mark, so it ends its generation. A run dropped without `close` drains
   and writes the close mark on its own (section 12), so the next open is clean in the same generation; only a
-  drop cut short by a process exit before the mark leaves none and ends the generation. One more case does: a `close` on a disk so full that the mark has no room in the segment and no
-  short segment can be made for it (section 5.2). That close is complete and loses nothing, but the next open
-  cannot tell it from a crash, so it is counted as an unclean stop.
+  drop cut short by a process exit before the mark leaves none and ends the generation. One more case does: a
+  `close` on a disk so full that the mark has no room in the segment and no short segment can be made for it
+  (section 5.2). That close is complete and loses nothing, but the next open cannot tell it from a crash, so it is
+  counted as an unclean stop.
 - Sequence numbers continue from the last surviving position + 1. If the crash lost positions `seq 101..105` of
   generation 7, generation 8 starts at seq 101. `(7, 103)` is then a lost position; `(8, 103)` is a new record.
 - What a consumer can read from it: a higher generation than the one it stored means the journal went through an
@@ -832,21 +833,21 @@ section 23 lists the choice.
    power loss in a later run could revert its header to the spare's over a stale body, and a clean open would keep
    it as its reap spare (C6). A segment activated at or below the certified position has its header on disk: the
    writer activates it before it writes the record whose seq is its first seq, so the sync that certified that seq
-   synced the header too. A header that does not parse is deleted when no walked `ReapRef` names its id and either its id is at or
-   above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when that checkpoint was
-   written, so no `ReapRef` before the walk can name it), or a walk of the main segments before the walk start, from
-   segment K + 1 (K is the final `trimmed_through`; the leftovers are gone by now and are never read) with the rules
-   of step 4, reads every `ReapRef` there and none names it. Deleting it then loses nothing: no record that is left
-   has its body there (a `ReapRef` in a trimmed segment is gone with its segment). That walk reads the older history
-   once, only for such a header, so its cost is paid rarely. If it cannot reach the walk start (damage or a gap in
-   that history), nothing can be ruled out. Any other damaged header, and any header with another journal's salt, is
-   `Corrupt`. This covers every torn activation, a dedicated segment activated after a higher id (section 9) included:
-   a crash cuts an activation only while the `ReapRef`s to it are above the certified position, and the checks of step
-   5 end the prefix before the first of them. Bit rot in the header of a reap segment that no record in the valid
-   prefix references reads the same way and is deleted too; it held no body anyone can read, so nothing is lost (the
-   inspector reports it). No reap segment is resumed: the writer activates a new one for the next reapable append. The
-   next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1, highest id named by any walked
-   ReapRef + 1)`, counted before any deletion, `.tmp` files included.
+   synced the header too. A header that does not parse is deleted when no walked `ReapRef` names its id and either
+   its id is at or above the `next_reap_id` of the checkpoint the walk starts from (the id was not allocated when
+   that checkpoint was written, so no `ReapRef` before the walk can name it), or a walk of the main segments before
+   the walk start, from segment K + 1 (K is the final `trimmed_through`; the leftovers are gone by now and are never
+   read) with the rules of step 4, reads every `ReapRef` there and none names it. Deleting it then loses nothing: no
+   record that is left has its body there (a `ReapRef` in a trimmed segment is gone with its segment). That walk
+   reads the older history once, only for such a header, so its cost is paid rarely. If it cannot reach the walk start
+   (damage or a gap in that history), nothing can be ruled out. Any other damaged header, and any header with another
+   journal's salt, is `Corrupt`. This covers every torn activation, a dedicated segment activated after a higher id
+   (section 9) included: a crash cuts an activation only while the `ReapRef`s to it are above the certified position,
+   and the checks of step 5 end the prefix before the first of them. Bit rot in the header of a reap segment that
+   no record in the valid prefix references reads the same way and is deleted too; it held no body anyone can read,
+   so nothing is lost (the inspector reports it). No reap segment is resumed: the writer activates a new one for
+   the next reapable append. The next reap id is `max(next_reap_id, highest id on disk + 1, reaped_through + 1,
+   highest id named by any walked ReapRef + 1)`, counted before any deletion, `.tmp` files included.
 9. Start the new generation. First fsync the journal directory's parent and the journal directory, whatever
    earlier opens did: a create cut by a kill or a failed directory sync may have left the entries of the journal
    directory, `generations`, `main/` and `reap/` in the page cache only, and a power loss after this open certified

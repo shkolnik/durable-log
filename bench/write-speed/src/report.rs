@@ -135,9 +135,9 @@ fn print_runs(runs: &[Run]) {
             let cell = &rs[0].cell;
             println!("\n#### {cell}, {mode}\n");
             println!(
-                "| store | settings | runs | appends/s | p50 | p99 | p99.9 | max | 200 KiB p99 / max | barrier p50 / p99 \
-                 / max | non-barrier p99 / max | burst of 12 p50 / p99 / max | syncs/s | sync p99 / max | worst append \
-                 during a sync | worst append outside syncs | exposure p99 / max |"
+                "| store | settings | runs | appends/s | p50 | p99 | p99.9 | max | 200 KiB p99 / max | barrier p50 \
+                 / p99 / max | non-barrier p99 / max | burst of 12 p50 / p99 / max | syncs/s | sync p99 / max | worst \
+                 append during a sync | worst append outside syncs | exposure p99 / max |"
             );
             println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
             last = Some((c.clone(), mode.clone()));
