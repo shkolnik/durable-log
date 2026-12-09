@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use durable_log::testing::{
     ScannedFrame, ScannedKind, TestFrame, all_synced, overwrite_main_frame, scan_main, set_trimmed_through,
+    trimmed_request_check,
 };
 use durable_log::{
-    Class, Crash, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimStorage, Start, Storage,
+    Class, Crash, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimOp, SimStorage, Start, Storage,
     TestClock, TestEnv, TrimReport, UnlinkLoss, inspect_with,
 };
 
@@ -501,6 +502,36 @@ fn kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call() {
         let _ = trim.join().unwrap();
         let t = fx.frames().into_iter().find(|f| f.kind == ScannedKind::Trimmed).expect("the Trimmed frame");
         assert_eq!(t.segment, 5);
+        fx
+    });
+    // The clean variant, through the API (gate 3 review): the writer held before the close mark, a trim started,
+    // and the final sync fails. The `Trimmed` frame and the mark are in the page cache only, so the reopen in the
+    // same boot is a clean open, and its C7 sync must come before its C8 unlinks.
+    cut_open_at_every_call("clean", |seed| {
+        let (mut fx, _) = six_segments(seed, false);
+        let first5 = fx.first_pos(5);
+        let active = fx.last_frame().segment;
+        fx.env.failpoints.set("close.before_mark", FailAction::Hold, 0);
+        let journal = fx.journal.take().unwrap();
+        let trimmer = journal.clone();
+        let pending = trimmed_request_check(&journal);
+        let closing = fx.rt.spawn(async move { journal.close().await });
+        fx.held("close.before_mark");
+        let trim = thread::spawn(move || trimmer.trim_before(first5));
+        wait_for("the trim's request", &pending);
+        // By name: a file the preparer made keeps its `.tmp` name in the sim's trace and fault matching.
+        fx.sim.fail_next(SimOp::SyncData, &format!("{active:020}.seg"), std::io::ErrorKind::Other);
+        fx.env.failpoints.release("close.before_mark");
+        let trimmed = trim.join().unwrap();
+        assert!(matches!(trimmed, Err(Error::Failed(_))), "the trim: {trimmed:?}");
+        let closed = fx.block(closing).unwrap();
+        assert!(closed.is_err(), "close: {closed:?}");
+        fx.wait_threads();
+        let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
+        assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "the frame is not synced");
+        assert!(fx.frames().iter().any(|f| f.kind == ScannedKind::Trimmed), "the frame is in the cache");
+        let probe = inspect_with(DIR, &fx.env.after_crash(&fx.sim)).unwrap();
+        assert_eq!(probe.state, "clean", "{:?}", probe.crash_reason);
         fx
     });
 }
