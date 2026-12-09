@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use durable_log::testing::{ScannedFrame, ScannedKind, all_synced, reaped_request_check, scan_main};
+use durable_log::testing::{
+    ScannedFrame, ScannedKind, all_synced, reaped_request_check, scan_main, trimmed_request_check,
+};
 use durable_log::{
     Class, Clock, Error, FailAction, Journal, Kick, Options, Position, SimOp, SimStorage, Storage, TestClock, TestEnv,
     Wake,
@@ -260,8 +262,43 @@ fn reaper_race(seed: u64, point: &'static str) -> (Vec<ScannedFrame>, bool) {
     (frames, unlinked)
 }
 
-/// Spec 12: the close mark is the last write of its run. A `Reaped` request waiting when the writer serves the close
-/// is written before the mark; one that comes after the mark gets `Closed`, unlinks nothing, and the writer exits.
+/// A trim through segment 1 sends its `Trimmed` request while the writer is held at `point` inside the close.
+/// Returns the frames after the close, the trim's result and whether segment 1 is still there.
+fn trim_race(
+    seed: u64,
+    point: &'static str,
+) -> (Vec<ScannedFrame>, durable_log::Result<durable_log::TrimReport>, bool) {
+    let mut fx = open_armed(seed, small_segments(), |_| {});
+    while fx.frames().last().unwrap().segment < 3 {
+        fx.append(vec![1; 300 * KIB]);
+    }
+    let last = fx.append(vec![2; 100]);
+    fx.block(fx.j().wait_durable(last)).unwrap();
+    let first2 = fx.frames().into_iter().find(|f| f.segment == 2 && f.kind == ScannedKind::Record).unwrap();
+    let p = Position::from_parts(first2.generation, first2.seq);
+    fx.env.failpoints.set(point, FailAction::Hold, 0);
+    let j = fx.journal.take().unwrap();
+    let trimmer = j.clone();
+    let pending = trimmed_request_check(&j);
+    let closing = fx.rt.spawn(async move { j.close().await });
+    held(&fx.env, point);
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(trimmer.trim_before(p));
+    });
+    wait_for("the trim's request", &pending);
+    fx.env.failpoints.release(point);
+    let trimmed = rx.recv_timeout(HANG).expect("the trim hung");
+    fx.block(closing).unwrap().expect("close");
+    let threads = fx.env.threads.clone();
+    bounded(move || threads.wait_all_exited());
+    let kept = fx.sim.exists(&seg_path(1)).unwrap();
+    (fx.frames(), trimmed, kept)
+}
+
+/// Spec 12: the close mark is the last write of its run. A `Reaped` or `Trimmed` request waiting when the writer
+/// serves the close is written before the mark; one that comes after the mark gets `Closed`, unlinks nothing, and
+/// the writer exits.
 #[test]
 fn nothing_is_written_after_the_close_mark() {
     // A plain close: the mark is the last non-zero byte of its segment, in the cache and on the disk model.
@@ -286,6 +323,21 @@ fn nothing_is_written_after_the_close_mark() {
     assert!(is_mark(frames.last().unwrap()), "a frame follows the mark: {:?}", frames.last());
     assert!(frames.iter().all(|f| f.kind != ScannedKind::Reaped), "a Reaped frame was written");
     assert!(!unlinked, "the reaper unlinked files after the mark");
+
+    // The trim half. Held before the mark: the waiting `Trimmed` frame goes first, and the trim completes.
+    let (frames, trimmed, kept) = trim_race(8, "close.before_mark");
+    let n = frames.len();
+    assert!(is_mark(&frames[n - 1]), "the last frame is not the mark: {:?}", frames[n - 1]);
+    assert_eq!(frames[n - 2].kind, ScannedKind::Trimmed, "the Trimmed frame is not in front of the mark");
+    assert_eq!(trimmed.expect("the trim").segments_removed, 1);
+    assert!(!kept, "segment 1 is still there");
+
+    // Held after the mark: the trim gets `Closed` and unlinks nothing.
+    let (frames, trimmed, kept) = trim_race(9, "close.after_mark");
+    assert!(is_mark(frames.last().unwrap()), "a frame follows the mark: {:?}", frames.last());
+    assert!(frames.iter().all(|f| f.kind != ScannedKind::Trimmed), "a Trimmed frame was written");
+    assert!(matches!(trimmed, Err(Error::Closed)), "{trimmed:?}");
+    assert!(kept, "the trim unlinked a segment after the mark");
 }
 
 /// Spec 5.2: the close mark is never the opening frame of a segment. With a spare ready it is the second frame of the

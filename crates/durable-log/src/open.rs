@@ -621,7 +621,7 @@ pub(crate) fn start_threads(
     let admission = Arc::new(tokio::sync::Semaphore::new(options.queue_bytes));
     let (writer, inbox) = WriterHandle::new();
     // Three threads: the writer (which joins the preparers as it exits), the sync thread and the reaper.
-    let exits = ThreadExits::new(3, shared.clone(), lock_guard);
+    let exits = ThreadExits::new(3, shared.clone(), lock_guard, env.failpoints.clone());
     let setup = WriterSetup {
         inbox,
         main_preparer: preparer.clone(),

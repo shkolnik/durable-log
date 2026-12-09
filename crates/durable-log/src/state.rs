@@ -163,7 +163,6 @@ pub(crate) enum InternalReq {
     /// `through`, which the writer clamps (spec 9).
     Reaped(u64, SyncSender<InternalReply>),
     /// `through`, which the writer clamps below its active segment and the certified segment (spec 10).
-    #[expect(dead_code, reason = "gate 3 unit A sends it")]
     Trimmed(u64, SyncSender<InternalReply>),
 }
 
@@ -255,6 +254,13 @@ impl WriterHandle {
         move || lock(&slots).reaped.is_some()
     }
 
+    /// The same check for a `Trimmed` request (tests of the close rule with a trim, spec 12).
+    #[cfg(feature = "fault-injection")]
+    pub fn trimmed_pending_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let slots = self.slots.clone();
+        move || lock(&slots).trimmed.is_some()
+    }
+
     /// False if the writer is gone.
     pub fn send(&self, msg: WriterMsg) -> bool {
         self.tx.send(msg).is_ok()
@@ -312,8 +318,10 @@ pub(crate) struct Shared {
     pub close_served: AtomicBool,
     /// Serializes trims (spec 10): held by a trim from before its `Trimmed` frame to the end of its unlinks.
     /// `close` passes it before it releases `LOCK` (spec 12).
-    #[expect(dead_code, reason = "gate 3 unit A takes it")]
     pub trim_gate: Mutex<()>,
+    /// The `through` of the last `Trimmed` frame the writer wrote, as it clamped it (spec 10). Set by the writer
+    /// before its reply; a trim reads it once it has the reply. Trims are serialized, so it is that trim's value.
+    pub trim_written: AtomicU64,
     /// Set by the writer under the lifecycle lock when it commits to the close mark (`commit_to_close_mark`). From
     /// then on a failure of a thread that writes no main segment (a preparer, the reaper) is not a journal failure
     /// (spec 12): it is kept here, and used only if the close mark then cannot be written because of it.
@@ -423,6 +431,7 @@ impl Shared {
             last_checkpoint_at: AtomicU64::new(0),
             close_served: AtomicBool::new(false),
             trim_gate: Mutex::new(()),
+            trim_written: AtomicU64::new(0),
             closing_mark: AtomicBool::new(false),
             late_failure: Mutex::new(None),
             counters: Counters::default(),
