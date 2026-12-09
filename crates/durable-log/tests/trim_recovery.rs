@@ -164,7 +164,11 @@ impl Fx {
     }
 
     fn power_loss(&mut self, seed: u64, release: &[&str]) {
-        self.sim.power_loss(seed);
+        self.power_loss_with(seed, UnlinkLoss::Prefix, release);
+    }
+
+    fn power_loss_with(&mut self, seed: u64, unlinks: UnlinkLoss, release: &[&str]) {
+        self.sim.power_loss_with(seed, unlinks);
         for name in release {
             self.env.failpoints.release(name);
         }
@@ -741,7 +745,8 @@ fn trimmed_frame_behind_a_reapref_cut_counts_for_nothing() {
 }
 
 /// Each `trim.*` point, as a kill and as a power loss, then two opens: never `Corrupt`, and every barrier-confirmed
-/// record at or above the floor reads back.
+/// record at or above the floor reads back. A power loss keeps a prefix of the unlinks that were not fsynced
+/// (`UnlinkLoss::Prefix`, one seed) or any subset of them (`AnySubset`, four seeds), as the crash drivers' do.
 #[test]
 fn trim_cut_at_every_failure_point() {
     const POINTS: [&str; 7] = [
@@ -753,9 +758,13 @@ fn trim_cut_at_every_failure_point() {
         "trim.before_dir_sync",
         "trim.after_dir_sync",
     ];
+    let crashes = [(None, 0), (Some(UnlinkLoss::Prefix), 0)]
+        .into_iter()
+        .chain((0..4).map(|k| (Some(UnlinkLoss::AnySubset), k)));
+    let crashes: Vec<(Option<UnlinkLoss>, u64)> = crashes.collect();
     for (i, point) in POINTS.into_iter().enumerate() {
-        for power_loss in [false, true] {
-            let seed = 100 + i as u64;
+        for &(power_loss, k) in &crashes {
+            let seed = 100 + i as u64 + 10 * k;
             let (mut fx, acked) = six_segments(seed, true);
             let first5 = fx.first_pos(5);
             // At `trim.after_frame` the frame is written, not synced. The writer kicks the sync thread right after
@@ -776,14 +785,13 @@ fn trim_cut_at_every_failure_point() {
                 let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
                 assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "{point}: the frame is not synced");
             }
-            if power_loss {
-                fx.power_loss(seed, &held);
-            } else {
-                fx.kill(&held);
+            match power_loss {
+                Some(loss) => fx.power_loss_with(seed, loss, &held),
+                None => fx.kill(&held),
             }
             let _ = trim.join().unwrap();
             for open in 0..2 {
-                let what = format!("{point} power loss {power_loss} open {open}");
+                let what = format!("{point} seed {seed} power loss {power_loss:?} open {open}");
                 fx.reopen().unwrap_or_else(|e| panic!("{what}: {e}"));
                 let floor = fx.first_kept().map_or(0, seq_of);
                 let read = fx.read_all();
