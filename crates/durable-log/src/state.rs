@@ -354,6 +354,9 @@ pub(crate) struct Synced {
     /// `(kind, id, synced offset)`.
     files: Mutex<Vec<(SegmentKind, u64, u64)>>,
     changed: Condvar,
+    /// Unit tests only: threads asleep in `wait_covers`, so a test can wait until a waiter really sleeps.
+    #[cfg(test)]
+    pub parked: std::sync::atomic::AtomicUsize,
 }
 
 impl Synced {
@@ -395,7 +398,12 @@ impl Synced {
             {
                 return Err(Error::Closed);
             }
+            // Counted under the lock: once a test sees the count, `wake` cannot notify before this thread sleeps.
+            #[cfg(test)]
+            self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             known = self.changed.wait(known).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            self.parked.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }

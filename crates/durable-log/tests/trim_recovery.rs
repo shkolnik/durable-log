@@ -341,7 +341,8 @@ fn crash_between_marker_and_unlink_is_finished_at_open() {
     fx.env.failpoints.set("trim.after_sync", FailAction::Hold, 0);
     let trim = fx.trim_before_bg(first5);
     fx.held("trim.after_sync");
-    assert_eq!(fx.ids(), (1..=6).collect::<Vec<_>>(), "nothing unlinked before the kill");
+    // The preparer may hold a ready spare (segment 7) as well; it is not part of the trim.
+    assert!((1..=6).all(|id| fx.exists(id)), "nothing unlinked before the kill: {:?}", fx.ids());
     fx.kill(&["trim.after_sync"]);
     let _ = trim.join().unwrap();
     fx.reopen().unwrap();
@@ -374,10 +375,16 @@ fn power_loss_before_marker_sync_trims_nothing() {
     for seed in 0..12 {
         let (mut fx, _) = six_segments(seed, false);
         let first5 = fx.first_pos(5);
+        // The writer kicks the sync thread right after the frame (spec 5.4), so the frame is usually synced before
+        // the trim reaches `trim.after_frame`. Hold the sync thread after its capture to keep the frame unsynced.
+        fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
         fx.held("trim.after_frame");
-        fx.power_loss(seed, &["trim.after_frame"]);
+        fx.held("sync.after_capture");
+        let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
+        assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "seed {seed}: the frame is not synced");
+        fx.power_loss(seed, &["trim.after_frame", "sync.after_capture"]);
         let _ = trim.join().unwrap();
         let kept = fx.frames().iter().any(|f| f.kind == ScannedKind::Trimmed);
         fx.reopen().unwrap();
@@ -467,11 +474,17 @@ fn kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call() {
         fx.fill_to_segment(5, false);
         fx.append_durable(vec![1; 100]);
         let first5 = fx.first_pos(5);
+        // The writer kicks the sync thread right after the frame (spec 5.4). Hold that pass after its capture, so
+        // the frame and the records after it stay in the page cache only.
+        fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
         fx.held("trim.after_frame");
         fx.fill_to_segment(6, false);
-        fx.kill(&["trim.after_frame"]);
+        fx.held("sync.after_capture");
+        let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
+        assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "the frame is not synced");
+        fx.kill(&["trim.after_frame", "sync.after_capture"]);
         let _ = trim.join().unwrap();
         let t = fx.frames().into_iter().find(|f| f.kind == ScannedKind::Trimmed).expect("the Trimmed frame");
         assert_eq!(t.segment, 5);
@@ -701,13 +714,27 @@ fn trim_cut_at_every_failure_point() {
             let seed = 100 + i as u64;
             let (mut fx, acked) = six_segments(seed, true);
             let first5 = fx.first_pos(5);
-            fx.env.failpoints.set(point, FailAction::Hold, 0);
+            // At `trim.after_frame` the frame is written, not synced. The writer kicks the sync thread right after
+            // the frame (spec 5.4), so that pass is held after its capture to keep the frame in the page cache only.
+            let mut held = vec![point];
+            if point == "trim.after_frame" {
+                held.push("sync.after_capture");
+            }
+            for name in &held {
+                fx.env.failpoints.set(name, FailAction::Hold, 0);
+            }
             let trim = fx.trim_before_bg(first5);
-            fx.held(point);
+            for name in &held {
+                fx.held(name);
+            }
+            if point == "trim.after_frame" {
+                let on_disk = scan_main(&*fx.sim.disk_snapshot(), dir()).unwrap();
+                assert!(on_disk.iter().all(|f| f.kind != ScannedKind::Trimmed), "{point}: the frame is not synced");
+            }
             if power_loss {
-                fx.power_loss(seed, &[point]);
+                fx.power_loss(seed, &held);
             } else {
-                fx.kill(&[point]);
+                fx.kill(&held);
             }
             let _ = trim.join().unwrap();
             for open in 0..2 {
@@ -890,10 +917,11 @@ fn trim_older_than_after_reopen_uses_the_header_times() {
             fx.close();
         }
         fx.reopen().unwrap();
-        // 35 min: segments activated at or before 23 min are older than 12 min: 4 (20 min) is the first kept... no:
-        // segment k goes when k + 1 was activated at or before 23 min, so 1 to 3 go and 4 stays.
+        // 35 min: segment k goes when k + 1 was activated at or before 23 min, so 1 to 3 go and 4 stays. Segment 4's
+        // first position is read before the trim, so a trim that drops too much fails the assertion, not the helper.
+        let first4 = fx.first_pos(4);
         let report = fx.j().trim_older_than(12 * MINUTE).unwrap();
-        assert_eq!((report.first_kept, report.segments_removed), (Some(fx.first_pos(4)), 3), "kill {kill}");
+        assert_eq!((report.first_kept, report.segments_removed), (Some(first4), 3), "kill {kill}");
         fx.close();
     }
 }

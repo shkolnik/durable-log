@@ -894,14 +894,19 @@ mod tests {
     fn synced_waiter_is_released_when_the_sync_thread_exits() {
         let mut rig = Rig::start(Answer::Manual);
         rig.append(SegmentKind::Main, 40, Some(1));
-        let (started_tx, started) = channel();
         let shared = rig.shared.clone();
         let waiter = thread::spawn(move || {
             let never = FrameAt { segment_id: 1, end_offset: 1 << 20 };
-            started_tx.send(()).unwrap();
             shared.synced.wait_covers(SegmentKind::Main, &never, &shared)
         });
-        started.recv_timeout(HANG).unwrap();
+        // The waiter must be asleep before the exit guard runs: a waiter that looks later sees `sync_done` and returns
+        // without a wake, and the test would pass with the wake dropped.
+        let deadline = Instant::now() + HANG;
+        while rig.shared.synced.parked.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the waiter never parked");
+            assert!(!waiter.is_finished(), "the waiter returned before the sync thread exited");
+            thread::yield_now();
+        }
         // The final pass syncs what is written and asks for the close-marked `Checkpoint`; the reply lets it finish.
         rig.shared.drained.store(true, Ordering::SeqCst);
         rig.kick();
