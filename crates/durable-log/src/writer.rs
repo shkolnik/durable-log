@@ -758,7 +758,8 @@ impl Writer {
         let short = match self.preparer.request_short().recv() {
             Ok(Ok(short)) => short,
             Ok(Err(SpareError::DiskFull)) => return Some(InternalReply::NoRoom),
-            Ok(Err(SpareError::Stopped)) | Err(_) => {
+            // `Io` comes only from `make_short`, never from the preparer thread.
+            Ok(Err(SpareError::Stopped | SpareError::Io(..))) | Err(_) => {
                 // The preparer reported its failure before stopping, after the commit to the mark: that failure is
                 // the cause. The fallback only covers a stop with none.
                 self.shared.fail_after_commit(FailCause {
@@ -771,7 +772,10 @@ impl Writer {
         };
         // A full spare may have become ready during the wait, with a lower id than the short segment. The lower id
         // is activated: a spare left below an activated segment would end the next open's walk before it. The other
-        // file stays as a valid spare after the active segment.
+        // file stays as a valid spare after the active segment. A full spare taken here with a higher id is dropped
+        // from memory only: the close mark is the last frame of the run, so nothing could use it, and its file stays
+        // on disk for the next clean open, which keeps it (C6) when its id follows E's segment and unlinks it
+        // otherwise. Dropping it is what leaving it in the preparer's queue would do at close.
         let next = match self.preparer.try_take() {
             Some(full) if full.id < short.id => full,
             _ => short,

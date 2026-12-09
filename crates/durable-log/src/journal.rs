@@ -311,7 +311,7 @@ impl Inner {
                 dedicated = match reap.request_sized(size).await {
                     Ok(Ok(d)) => Some(d),
                     Ok(Err(SpareError::DiskFull)) => return Err(Error::NoSpace),
-                    Ok(Err(SpareError::Stopped)) | Err(_) => return Err(self.refusal()),
+                    Ok(Err(SpareError::Stopped | SpareError::Io(..))) | Err(_) => return Err(self.refusal()),
                 };
             }
         }
