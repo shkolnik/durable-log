@@ -1054,3 +1054,76 @@ fn main() -> ExitCode {
         }
     }
 }
+
+/// Self-tests of the checker's trim rule on a real journal in a temporary directory: a trim that completed passes;
+/// the same disk checked at a point before the trim's `TRIM` mark (segments gone, no witness of a trim call, as when
+/// a trim unlinks before its marker reaches the disk) fails.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RECORDS: u64 = 1_000;
+
+    /// A fresh directory under the system temporary directory; removed by `Drop`.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let path = std::env::temp_dir().join(format!("dlog-qualify-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create the test directory");
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs the first phase of `trim-clean` in this process: records `0..RECORDS`, a trim before record
+    /// `3 * RECORDS / 4`, a clean close. Returns the journal directory, the witness path and the `TRIM` mark.
+    fn trimmed_journal(tmp: &TempDir) -> (String, String, u64) {
+        let dir = tmp.0.join("j");
+        let witness = tmp.0.join("witness").to_str().expect("a UTF-8 path").to_string();
+        let seed = 7;
+        let mut out = Out::new(WitnessOut::open(&witness, false).unwrap(), None, 1);
+        out.witness.line(&format!("SEED {seed}")).unwrap();
+        out.witness.line("REAPABLE 0").unwrap();
+        let rt = rt();
+        let journal = open_marked(&dir, false, &mut out).unwrap();
+        opened(&mut out, &journal).unwrap();
+        let cadence = Cadence { barrier_every: 50, durable_every: 10 };
+        append_range(&rt, &journal, &mut out, seed, 0..RECORDS, &cadence).unwrap();
+        trim_step(&rt, &journal, &mut out, RECORDS * 3 / 4).unwrap();
+        close_marked(&rt, journal, &mut out).unwrap();
+        let ev = read_witness(&witness).unwrap();
+        let mark = ev.events.iter().find_map(|e| if let Ev::Trim(_, m) = e { Some(*m) } else { None });
+        (dir.to_str().expect("a UTF-8 path").to_string(), witness, mark.expect("a TRIM line"))
+    }
+
+    fn check_args(dir: &str, witness: &str, upto: Option<u64>) -> Result<(), String> {
+        let mut args = vec!["--dir".to_string(), dir.into(), "--witness".into(), witness.into()];
+        if let Some(m) = upto {
+            args.extend(["--upto-mark".into(), format!("m{m}")]);
+        }
+        check(&Flags::parse(&args))
+    }
+
+    #[test]
+    fn checker_accepts_a_completed_trim() {
+        let tmp = TempDir::new("trim-ok");
+        let (dir, witness, _) = trimmed_journal(&tmp);
+        check_args(&dir, &witness, None).unwrap();
+    }
+
+    #[test]
+    fn checker_rejects_segments_gone_before_the_trim_mark() {
+        let tmp = TempDir::new("trim-early");
+        let (dir, witness, trim_mark) = trimmed_journal(&tmp);
+        let r = check_args(&dir, &witness, Some(trim_mark - 1));
+        let e = r.expect_err("segments trimmed at a point before the TRIM mark were accepted");
+        assert!(e.contains("is missing but was certified durable"), "{e}");
+    }
+}
