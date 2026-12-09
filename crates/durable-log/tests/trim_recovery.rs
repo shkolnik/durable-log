@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use durable_log::testing::{
-    ScannedFrame, ScannedKind, TestFrame, overwrite_main_frame, scan_main, set_trimmed_through,
+    ScannedFrame, ScannedKind, TestFrame, all_synced, overwrite_main_frame, scan_main, set_trimmed_through,
 };
 use durable_log::{
     Class, Crash, Error, FailAction, Journal, Limits, OpenMode, Options, Position, SimStorage, Start, Storage,
@@ -284,6 +284,15 @@ impl Fx {
         thread::spawn(move || j.trim_before(p))
     }
 
+    /// Waits until no sync pass has work left: every byte written is synced. Call it before holding
+    /// `sync.after_capture` to keep a later frame unsynced. A pass that is past that point when the hold is set (the
+    /// writer kicks one after every internal frame, a barrier's `Checkpoint` included) would otherwise sync the
+    /// whole file, a frame written after its capture included.
+    fn sync_idle(&self) {
+        let journal = self.j().clone();
+        wait_for("no sync work left", move || all_synced(&journal));
+    }
+
     /// Waits until a thread is parked at the `Hold` point `name`.
     fn held(&self, name: &'static str) {
         let failpoints = self.env.failpoints.clone();
@@ -376,7 +385,9 @@ fn power_loss_before_marker_sync_trims_nothing() {
         let (mut fx, _) = six_segments(seed, false);
         let first5 = fx.first_pos(5);
         // The writer kicks the sync thread right after the frame (spec 5.4), so the frame is usually synced before
-        // the trim reaches `trim.after_frame`. Hold the sync thread after its capture to keep the frame unsynced.
+        // the trim reaches `trim.after_frame`. Hold the sync thread after its capture to keep the frame unsynced,
+        // once the pass the barrier's `Checkpoint` kicked is done.
+        fx.sync_idle();
         fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
@@ -475,7 +486,9 @@ fn kill_after_trimmed_frame_then_open_cut_by_power_loss_at_every_call() {
         fx.append_durable(vec![1; 100]);
         let first5 = fx.first_pos(5);
         // The writer kicks the sync thread right after the frame (spec 5.4). Hold that pass after its capture, so
-        // the frame and the records after it stay in the page cache only.
+        // the frame and the records after it stay in the page cache only. First wait for the pass that the
+        // barrier's `Checkpoint` kicked: one already past the hold point would sync the frame with its file.
+        fx.sync_idle();
         fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
         fx.env.failpoints.set("trim.after_frame", FailAction::Hold, 0);
         let trim = fx.trim_before_bg(first5);
@@ -718,6 +731,7 @@ fn trim_cut_at_every_failure_point() {
             // the frame (spec 5.4), so that pass is held after its capture to keep the frame in the page cache only.
             let mut held = vec![point];
             if point == "trim.after_frame" {
+                fx.sync_idle();
                 held.push("sync.after_capture");
             }
             for name in &held {
