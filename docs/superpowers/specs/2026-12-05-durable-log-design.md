@@ -768,7 +768,10 @@ section 23 lists the choice.
 
 6. Repair. Rewrite the whole `generations` table in place and `fdatasync` it (after a failed sync the table's
    pages may be clean in the cache but missing on disk; the table is small). Unlink every main segment after E's,
-   spares included, highest id first; delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
+   spares included, highest id first, with an fsync of `main/` after each unlink but the last (unlinks that were
+   not fsynced may persist in any order: a lower one kept and a higher one lost would leave a hole below an
+   activated segment, which step 5c reads as a lost segment; found by the gate 3 fix's crash driver, gate 3
+   decision, for the owner to confirm); delete temporary files; fsync `main/` and `reap/`. Trim leftovers stay
    until step 8. A spare's header says nothing about its body after a crash, so no spare survives a crash open.
    Then the tail of E's segment, `T = size - E`. Gates 1 to 4 build the first rule only; R7 (gate 5) replaces
    it with the second:
