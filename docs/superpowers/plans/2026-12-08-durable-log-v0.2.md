@@ -1293,19 +1293,21 @@ a handle on a main segment at or below `trimmed_through`. Floor comparisons use 
 | Compare the floor by `Position` order | `after_last_position_of_a_generation_just_below_the_floor_continues` |
 | Leave `trimmed_through` out of `Checkpoint` | `trim_floor_survives_rollovers_and_reopens` |
 | Trim the certified segment | `trim_keeps_active_and_uncertified_segments` |
-| Accept a missing segment above the floor | `missing_segment_above_the_floor_is_corrupt` |
+| Accept a missing segment above the floor (the whole step 5c loop off; the walk-start check alone does not catch it) | `missing_segment_above_the_floor_is_corrupt` |
 | Report a missing segment below the floor as `Corrupt` | `missing_segment_below_the_floor_is_fine` |
 | Cache a handle below the floor | `no_cached_handle_outlives_a_trim` |
 | Release `LOCK` before the trim gate | `close_waits_for_a_trim_in_progress` |
-| Set the close flag only when the mark was written | `trim_frame_after_a_markless_close_does_not_hang_close` |
-| Drop `synced.wake()` from the sync thread's exit (a guard on v1 code) | `synced_waiter_is_released_when_the_sync_thread_exits` |
+| The writer counts a close as served only when the mark was written (`close_served`; a `NoRoom` close stays unserved) | `trim_frame_after_a_markless_close_does_not_hang_close` |
+| Drop `synced.wake()` from the sync thread's exit (a guard on v1 code) | `synced_waiter_is_released_when_the_sync_thread_exits` (a `--lib` test; needs `fault-injection`) |
 | Leave `activated_at` at 0 in recovery | `trim_older_than_after_reopen_uses_the_header_times` |
 | Drop the `AtOrAfter` clamp to the first kept segment | `at_or_after_in_trimmed_range_starts_at_first_kept` |
+| The crash open unlinks trim leftovers before its recovery sync (step 7) | `trim_cut_after_its_frame_witness` (release; first failing seed 2) |
+| The clean open unlinks leftovers (C8) before its sync (C7) | `trim_cut_after_its_frame_witness` (release; first failing seed 3) |
 
 Long-run: the gate 2 commands (`crash_sim` with 20,000 seeds, with and without `DLOG_REAPABLE=1`; `crash_process`),
-now with trims in the workload.
+now with trims in the workload. `crash_process` is not long: its 50 tests finish in seconds.
 
-**Acceptance:** all gate checks; all 20 teeth rows fail as named; the long runs pass with trims; the review names
+**Acceptance:** all gate checks; all 23 teeth rows fail as named; the long runs pass with trims; the review names
 no blocker or major finding on the six points of its brief.
 
 ---
