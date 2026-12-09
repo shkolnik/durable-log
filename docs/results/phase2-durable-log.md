@@ -342,7 +342,7 @@ What this shows:
   1,397 ms. The first run of the same cell had none. A new journal starts in its 1 MiB short segment; at this
   rate it fills that in a few seconds, and under heavy fsync load the first 32 MiB spare can take longer than that
   (section 2.1: up to 1.7 s). So the wait is most likely the first rollover after open, as in the other cells that
-  waited (inferred; the JSON has the count, not the time of the wait).
+  waited (inferred: the JSON has the count and length of the wait, not when it happened).
 
 ### 5.2 Idle writes
 
