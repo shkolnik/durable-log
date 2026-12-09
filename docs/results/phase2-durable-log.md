@@ -579,10 +579,10 @@ Open:
    - The owner's current lean, not yet a decision: "My intuition is that we can probably deprioritize part 5, but we
      can defer that decision to be made later with all available data. If we decide to deprioritize it, we can always
      revisit that decision if a consuming application runs into an issue that the segment sealing after crash
-     functionality would help." The owner's earlier remark: "I think the time delay of zeroing the segment on recovery launch
-     after a crash is probably acceptable, even if not ideal. From a user perspective, I think a setup delay when
-     launching an app ... is much more tolerable than an arbitrary delay in the middle of execution." The numbers
-     above are that setup delay: under 0.1 s quiet, about 0.8-0.9 s under heavy fsync load.
+     functionality would help." The owner's earlier remark: "I think the time delay of zeroing the segment on
+     recovery launch after a crash is probably acceptable, even if not ideal. From a user perspective, I think a
+     setup delay when launching an app ... is much more tolerable than an arbitrary delay in the middle of
+     execution." The numbers above are that setup delay: under 0.1 s quiet, about 0.8-0.9 s under heavy fsync load.
 2. **D7: the load target reading.** Plain appends: p99 8.13 ms under load, 2.86x the no-sync control (3.39 ms),
    under 100 ms. All appends with 1 in 50 barriers: p99 131 ms, over 100 ms; barrier p99 324 ms. Options: read the
    target as plain appends (the control has no barriers, so only that is like for like); or count barriers in, which
