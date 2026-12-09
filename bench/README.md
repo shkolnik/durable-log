@@ -94,7 +94,7 @@ a short segment.
 
 `report` adds three tables to the first one. "Latency by append kind": plain, barrier and all appends as three rows,
 p50 / p99 / p99.9 / max, each p99 over the p99 of `durable-log-nosync` in the same cell, mode and rep, and whether the
-p99 is within 100 ms. The plain row is one reading of the 100 ms target and the all row the other. "Sync timing and
+p99 is under or over 100 ms (a reading, not a pass or fail). The plain row is one reading of the 100 ms target and the all row the other. "Sync timing and
 spare waits": from the `info` object, passes per second, mean and maximum pass time, mean and maximum exposure,
 spare waits. And the open and idle tables below.
 

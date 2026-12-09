@@ -231,9 +231,7 @@ fn print_latency_kinds(runs: &[Run]) {
         }
         if last.as_ref() != Some(&(c.clone(), mode.clone())) {
             println!("\n#### {}, {mode}\n", xs[0].r.cell);
-            println!(
-                "| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |"
-            );
+            println!("| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |");
             println!("|---|---|---|---|---|---|---|---|---|---|");
             last = Some((c.clone(), mode.clone()));
         }
@@ -263,11 +261,13 @@ fn print_latency_kinds(runs: &[Run]) {
                 col(|l| l.p999_us),
                 col(|l| l.max_us),
                 if ratios.is_empty() { "-".into() } else { format!("{:.2}", median(&ratios)) },
-                if p99 <= TARGET_US { "yes" } else { "no" },
+                if p99 <= TARGET_US { "under" } else { "over" },
             );
         }
     }
-    println!("\nLatencies in ms: median of the runs, with [min-max]. \"within 100 ms\" uses the median p99.");
+    println!(
+        "\nLatencies in ms: median of the runs, with [min-max]. \"p99 vs 100 ms\" compares the median p99 with 100 ms."
+    );
 }
 
 /// The crate's own sync timing from `Journal::info()` over the measured window, and its spare waits.

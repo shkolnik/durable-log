@@ -89,231 +89,231 @@ The p99 ratio is to the p99 of `durable-log-nosync` in the same cell, mode and r
 
 #### quiet, max
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-crate | 4 MiB, background, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.194 [0.192-0.197] | 0.319 [0.311-0.319] | 0.970 [0.554-5.71] | - | yes |
-| durable-log-crate | 4 MiB, background, 5 MiB/s | barrier | 3 | 3.15 [3.12-3.24] | 11.1 [9.43-11.7] | 17.3 [13.6-17.3] | 17.3 [13.8-17.9] | - | yes |
-| durable-log-crate | 4 MiB, background, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.12-3.24] | 4.61 [4.37-5.17] | 17.3 [13.8-17.9] | - | yes |
-| durable-log-crate | 4 MiB, background, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.183 [0.181-0.185] | 0.307 [0.299-0.308] | 1.75 [0.609-4.32] | - | yes |
-| durable-log-crate | 4 MiB, background, 10 MiB/s | barrier | 3 | 3.13 [3.06-3.21] | 11.0 [9.89-11.3] | 15.9 [15.0-16.1] | 16.6 [15.2-16.7] | - | yes |
-| durable-log-crate | 4 MiB, background, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.13 [3.06-3.21] | 4.68 [4.55-4.75] | 16.6 [15.2-16.7] | - | yes |
-| durable-log-crate | 4 MiB, background, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.152 [0.140-0.157] | 0.237 [0.236-0.253] | 5.32 [5.04-5.33] | - | yes |
-| durable-log-crate | 4 MiB, background, 20 MiB/s | barrier | 3 | 2.97 [2.96-3.01] | 9.78 [9.49-11.3] | 14.1 [13.6-16.2] | 16.7 [15.2-20.4] | - | yes |
-| durable-log-crate | 4 MiB, background, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 2.97 [2.96-3.01] | 5.29 [5.00-5.59] | 16.7 [15.2-20.4] | - | yes |
-| durable-log-crate | 4 MiB, background, 40 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.109 [0.077-0.131] | 0.206 [0.203-0.213] | 6.09 [5.73-7.51] | - | yes |
-| durable-log-crate | 4 MiB, background, 40 MiB/s | barrier | 3 | 3.17 [3.16-3.24] | 11.4 [10.3-12.6] | 16.0 [14.3-16.9] | 16.8 [16.5-19.3] | - | yes |
-| durable-log-crate | 4 MiB, background, 40 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.17 [3.16-3.24] | 5.63 [5.61-6.05] | 16.8 [16.5-19.3] | - | yes |
-| durable-log-crate | 4 MiB, background, 80 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.111 [0.104-0.127] | 0.207 [0.202-0.210] | 5.28 [4.80-6.17] | - | yes |
-| durable-log-crate | 4 MiB, background, 80 MiB/s | barrier | 3 | 3.17 [3.10-3.28] | 11.4 [10.3-13.8] | 16.6 [13.8-19.0] | 18.0 [15.7-26.8] | - | yes |
-| durable-log-crate | 4 MiB, background, 80 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.17 [3.11-3.28] | 6.05 [5.62-6.97] | 18.0 [15.7-26.8] | - | yes |
-| durable-log-crate | 4 MiB, background | plain | 3 | 0.011 [0.011-0.011] | 0.119 [0.105-0.122] | 0.214 [0.205-0.215] | 5.48 [5.20-5.68] | - | yes |
-| durable-log-crate | 4 MiB, background | barrier | 3 | 3.19 [3.12-3.21] | 11.5 [11.2-12.7] | 15.0 [14.8-18.0] | 46.0 [16.2-49.8] | - | yes |
-| durable-log-crate | 4 MiB, background | all | 3 | 0.011 [0.011-0.011] | 3.19 [3.12-3.21] | 6.46 [5.78-6.52] | 46.0 [16.2-49.8] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.195 [0.182-0.198] | 0.336 [0.325-0.345] | 22.0 [21.6-22.6] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 5 MiB/s | barrier | 3 | 3.23 [3.06-3.38] | 5.12 [4.87-5.17] | 6.92 [6.07-7.71] | 7.24 [6.65-26.1] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.29 [3.13-3.42] | 4.64 [4.56-4.77] | 22.6 [22.0-26.1] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.184 [0.181-0.187] | 0.335 [0.327-0.337] | 28.0 [25.4-30.2] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 10 MiB/s | barrier | 3 | 2.95 [2.94-3.33] | 4.78 [4.73-5.39] | 6.15 [5.95-7.43] | 21.4 [19.3-21.9] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.00 [2.99-3.38] | 4.51 [4.39-4.96] | 28.0 [25.4-30.2] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.150 [0.149-0.151] | 0.260 [0.250-0.264] | 25.5 [24.4-29.5] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 20 MiB/s | barrier | 3 | 3.03 [3.02-3.20] | 4.77 [4.56-4.89] | 5.57 [5.36-6.12] | 21.9 [20.0-22.4] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.06 [3.05-3.25] | 4.48 [4.29-4.62] | 25.5 [24.4-29.5] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.123 [0.112-0.126] | 0.233 [0.221-0.235] | 28.8 [26.7-31.1] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 40 MiB/s | barrier | 3 | 3.15 [3.10-3.15] | 4.60 [4.53-4.72] | 5.59 [5.47-5.76] | 21.6 [21.3-21.7] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.17 [3.12-3.18] | 4.35 [4.28-4.44] | 28.8 [26.7-31.1] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 80 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.133 [0.125-0.136] | 0.234 [0.224-0.236] | 26.4 [25.4-31.9] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 80 MiB/s | barrier | 3 | 3.09 [3.06-3.31] | 5.26 [4.51-5.50] | 7.46 [6.28-8.45] | 21.6 [20.9-27.4] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 80 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.11 [3.09-3.34] | 4.73 [4.25-5.05] | 26.4 [25.4-31.9] | - | yes |
-| durable-log-crate | 4 MiB, explicit | plain | 3 | 0.011 [0.011-0.011] | 0.129 [0.114-0.133] | 0.229 [0.228-0.232] | 25.4 [23.9-27.7] | - | yes |
-| durable-log-crate | 4 MiB, explicit | barrier | 3 | 3.16 [3.14-3.34] | 4.73 [4.66-5.44] | 6.54 [5.73-6.63] | 24.0 [21.2-29.5] | - | yes |
-| durable-log-crate | 4 MiB, explicit | all | 3 | 0.011 [0.011-0.011] | 3.19 [3.17-3.38] | 4.43 [4.39-4.99] | 25.4 [23.9-29.5] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.011 [0.011-0.012] | 0.200 [0.194-0.201] | 0.310 [0.306-0.315] | 0.420 [0.416-0.468] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 3.07 [2.99-3.47] | 5.63 [5.51-6.78] | 11.7 [10.8-12.4] | 12.2 [11.2-12.8] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.011 [0.011-0.012] | 3.07 [2.99-3.47] | 4.42 [4.28-4.71] | 12.2 [11.2-12.8] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.182 [0.174-0.185] | 0.295 [0.291-0.307] | 2.06 [1.61-3.75] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 3.10 [3.04-3.18] | 7.36 [6.79-8.10] | 12.3 [11.6-12.5] | 14.5 [13.3-37.6] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.10 [3.04-3.18] | 4.59 [4.47-4.86] | 14.5 [13.3-37.6] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.153 [0.152-0.157] | 0.246 [0.239-0.251] | 5.81 [5.67-6.13] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 3.06 [2.94-3.14] | 9.28 [9.25-11.8] | 11.7 [11.6-15.9] | 14.7 [13.6-22.2] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.06 [2.94-3.15] | 5.64 [5.46-6.17] | 14.7 [13.6-22.2] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.117 [0.114-0.142] | 0.210 [0.210-0.219] | 5.70 [5.65-5.75] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 3.26 [3.17-3.29] | 11.4 [11.2-12.4] | 16.8 [13.8-17.3] | 28.9 [21.6-48.6] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.26 [3.17-3.29] | 6.63 [5.79-6.94] | 28.9 [21.6-48.6] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.123 [0.119-0.126] | 0.208 [0.203-0.215] | 5.64 [5.33-5.89] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 3.14 [3.12-3.20] | 11.5 [11.2-12.0] | 14.1 [14.1-14.4] | 27.6 [17.2-30.0] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.14 [3.12-3.20] | 5.71 [5.51-5.96] | 27.6 [17.2-30.0] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared | plain | 3 | 0.011 [0.011-0.011] | 0.118 [0.109-0.130] | 0.209 [0.201-0.216] | 5.29 [5.28-5.44] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared | barrier | 3 | 3.17 [3.07-3.32] | 9.94 [9.46-11.5] | 13.2 [11.7-13.8] | 15.1 [14.4-17.0] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared | all | 3 | 0.011 [0.011-0.011] | 3.17 [3.07-3.32] | 5.62 [5.62-5.88] | 15.1 [14.4-17.0] | - | yes |
-| durable-log-crate | 32 MiB, background, 5 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.195 [0.183-0.202] | 0.316 [0.315-0.317] | 1.54 [0.662-4.34] | - | yes |
-| durable-log-crate | 32 MiB, background, 5 MiB/s | barrier | 3 | 3.23 [2.93-3.27] | 6.45 [5.39-28.4] | 17.2 [11.5-43.0] | 17.5 [11.6-45.8] | - | yes |
-| durable-log-crate | 32 MiB, background, 5 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.23 [2.93-3.27] | 4.54 [4.18-18.3] | 17.5 [11.6-45.8] | - | yes |
-| durable-log-crate | 32 MiB, background, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.183 [0.182-0.184] | 0.306 [0.299-0.307] | 3.16 [2.06-4.44] | - | yes |
-| durable-log-crate | 32 MiB, background, 10 MiB/s | barrier | 3 | 3.19 [3.15-3.29] | 9.21 [8.78-9.39] | 16.8 [13.2-18.8] | 20.2 [15.5-27.5] | - | yes |
-| durable-log-crate | 32 MiB, background, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.19 [3.15-3.29] | 4.69 [4.54-5.18] | 20.2 [15.5-27.5] | - | yes |
-| durable-log-crate | 32 MiB, background, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.148 [0.141-0.162] | 0.228 [0.224-0.254] | 5.23 [0.773-5.62] | - | yes |
-| durable-log-crate | 32 MiB, background, 20 MiB/s | barrier | 3 | 3.04 [2.97-3.17] | 11.6 [11.0-11.6] | 17.9 [17.0-18.1] | 20.4 [18.8-21.6] | - | yes |
-| durable-log-crate | 32 MiB, background, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.04 [2.97-3.17] | 4.51 [4.42-4.59] | 20.4 [18.8-21.6] | - | yes |
-| durable-log-crate | 32 MiB, background, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.111 [0.077-0.120] | 0.204 [0.190-0.210] | 4.81 [4.57-5.10] | - | yes |
-| durable-log-crate | 32 MiB, background, 40 MiB/s | barrier | 3 | 3.15 [3.06-3.19] | 11.1 [10.9-11.1] | 15.6 [15.4-16.3] | 18.7 [18.1-48.7] | - | yes |
-| durable-log-crate | 32 MiB, background, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.06-3.19] | 4.55 [4.33-4.55] | 18.7 [18.1-48.7] | - | yes |
-| durable-log-crate | 32 MiB, background, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.106 [0.075-0.130] | 0.205 [0.191-0.209] | 5.32 [0.402-5.67] | - | yes |
-| durable-log-crate | 32 MiB, background, 80 MiB/s | barrier | 3 | 3.15 [3.13-3.27] | 12.9 [11.6-14.1] | 18.4 [17.3-24.0] | 25.3 [22.5-35.5] | - | yes |
-| durable-log-crate | 32 MiB, background, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.13-3.27] | 5.11 [5.01-6.41] | 25.3 [22.5-35.5] | - | yes |
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.011 [0.010-0.011] | 0.117 [0.078-0.129] | 0.204 [0.195-0.210] | 5.06 [0.674-5.21] | - | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 3.19 [3.10-3.25] | 13.2 [12.6-13.5] | 17.5 [17.0-18.6] | 21.4 [21.0-55.7] | - | yes |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.011 [0.010-0.011] | 3.19 [3.10-3.25] | 4.46 [4.32-4.86] | 21.4 [21.0-55.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.194 [0.190-0.195] | 0.320 [0.316-0.323] | 89.2 [85.8-92.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 5 MiB/s | barrier | 3 | 3.19 [3.14-3.36] | 4.92 [4.70-5.36] | 5.29 [5.28-6.33] | 5.63 [5.32-9.26] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.20 [3.15-3.36] | 4.48 [4.28-4.61] | 89.2 [85.8-92.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.187 [0.181-0.187] | 0.303 [0.301-0.310] | 87.3 [78.8-97.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 10 MiB/s | barrier | 3 | 3.02 [3.00-3.07] | 4.69 [4.49-4.72] | 5.49 [5.40-5.69] | 6.94 [6.17-7.03] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.02 [3.02-3.08] | 4.13 [4.08-4.24] | 87.3 [78.8-97.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.150 [0.145-0.158] | 0.245 [0.234-0.262] | 90.6 [81.5-116] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 20 MiB/s | barrier | 3 | 2.94 [2.92-3.30] | 4.62 [4.46-6.45] | 5.23 [5.13-8.02] | 9.19 [6.17-10.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 2.95 [2.92-3.31] | 4.14 [4.07-4.73] | 90.6 [81.5-116] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 40 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.119 [0.084-0.123] | 0.207 [0.203-0.209] | 96.4 [80.9-102] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 40 MiB/s | barrier | 3 | 3.14 [3.11-3.30] | 4.53 [4.35-5.46] | 5.24 [5.20-7.08] | 7.57 [6.79-10.6] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.14 [3.12-3.30] | 4.17 [4.01-4.70] | 96.4 [80.9-102] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.118 [0.079-0.118] | 0.202 [0.201-0.207] | 88.9 [77.6-98.0] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 80 MiB/s | barrier | 3 | 3.14 [3.06-3.14] | 4.36 [4.20-4.50] | 5.28 [5.00-5.29] | 27.1 [7.21-31.0] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.06-3.15] | 4.01 [3.79-4.09] | 88.9 [77.6-98.0] | - | yes |
-| durable-log-crate | 32 MiB, explicit | plain | 3 | 0.011 [0.010-0.011] | 0.112 [0.109-0.122] | 0.205 [0.199-0.206] | 88.3 [88.0-96.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit | barrier | 3 | 3.12 [3.10-3.23] | 4.49 [4.28-4.51] | 5.18 [5.00-5.25] | 8.70 [5.27-9.31] | - | yes |
-| durable-log-crate | 32 MiB, explicit | all | 3 | 0.011 [0.011-0.011] | 3.12 [3.10-3.23] | 4.16 [3.88-4.17] | 88.3 [88.0-96.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.198 [0.186-0.200] | 0.311 [0.297-0.314] | 0.672 [0.499-0.930] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 3.33 [2.93-3.64] | 6.96 [5.81-8.70] | 14.4 [11.8-24.2] | 16.8 [16.5-25.1] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.33 [2.93-3.64] | 4.82 [4.16-6.04] | 16.8 [16.5-25.1] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.180 [0.177-0.182] | 0.299 [0.294-0.299] | 0.581 [0.445-0.739] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 3.07 [2.98-3.13] | 11.2 [7.30-12.1] | 15.9 [15.4-16.4] | 22.1 [19.4-24.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.07 [2.98-3.13] | 4.44 [4.26-4.64] | 22.1 [19.4-24.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.157 [0.154-0.158] | 0.247 [0.230-0.256] | 5.46 [5.05-5.69] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 3.06 [2.96-3.25] | 12.3 [11.2-14.1] | 21.1 [16.8-23.3] | 23.7 [18.6-29.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.06 [2.96-3.25] | 4.56 [4.54-6.21] | 23.7 [18.6-29.7] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.122 [0.114-0.127] | 0.212 [0.201-0.221] | 5.49 [5.22-6.03] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 3.15 [3.03-3.29] | 11.1 [11.0-13.1] | 16.7 [15.7-20.0] | 22.3 [18.7-23.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.03-3.29] | 4.55 [4.43-4.74] | 22.3 [18.7-23.2] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.101 [0.084-0.118] | 0.207 [0.205-0.208] | 4.79 [0.709-5.79] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 3.10 [3.08-3.26] | 11.3 [11.1-12.2] | 16.7 [16.2-18.2] | 20.9 [20.3-24.6] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.10 [3.08-3.26] | 4.46 [4.39-5.38] | 20.9 [20.3-24.6] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared | plain | 3 | 0.011 [0.011-0.011] | 0.107 [0.083-0.128] | 0.205 [0.197-0.212] | 5.61 [4.49-6.60] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared | barrier | 3 | 3.12 [3.04-3.20] | 13.4 [10.7-13.8] | 19.2 [16.5-22.3] | 22.7 [18.4-28.0] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared | all | 3 | 0.011 [0.011-0.011] | 3.12 [3.04-3.20] | 4.71 [4.08-6.04] | 22.7 [18.4-28.0] | - | yes |
+| durable-log-crate | 4 MiB, background, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.194 [0.192-0.197] | 0.319 [0.311-0.319] | 0.970 [0.554-5.71] | - | under |
+| durable-log-crate | 4 MiB, background, 5 MiB/s | barrier | 3 | 3.15 [3.12-3.24] | 11.1 [9.43-11.7] | 17.3 [13.6-17.3] | 17.3 [13.8-17.9] | - | under |
+| durable-log-crate | 4 MiB, background, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.12-3.24] | 4.61 [4.37-5.17] | 17.3 [13.8-17.9] | - | under |
+| durable-log-crate | 4 MiB, background, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.183 [0.181-0.185] | 0.307 [0.299-0.308] | 1.75 [0.609-4.32] | - | under |
+| durable-log-crate | 4 MiB, background, 10 MiB/s | barrier | 3 | 3.13 [3.06-3.21] | 11.0 [9.89-11.3] | 15.9 [15.0-16.1] | 16.6 [15.2-16.7] | - | under |
+| durable-log-crate | 4 MiB, background, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.13 [3.06-3.21] | 4.68 [4.55-4.75] | 16.6 [15.2-16.7] | - | under |
+| durable-log-crate | 4 MiB, background, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.152 [0.140-0.157] | 0.237 [0.236-0.253] | 5.32 [5.04-5.33] | - | under |
+| durable-log-crate | 4 MiB, background, 20 MiB/s | barrier | 3 | 2.97 [2.96-3.01] | 9.78 [9.49-11.3] | 14.1 [13.6-16.2] | 16.7 [15.2-20.4] | - | under |
+| durable-log-crate | 4 MiB, background, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 2.97 [2.96-3.01] | 5.29 [5.00-5.59] | 16.7 [15.2-20.4] | - | under |
+| durable-log-crate | 4 MiB, background, 40 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.109 [0.077-0.131] | 0.206 [0.203-0.213] | 6.09 [5.73-7.51] | - | under |
+| durable-log-crate | 4 MiB, background, 40 MiB/s | barrier | 3 | 3.17 [3.16-3.24] | 11.4 [10.3-12.6] | 16.0 [14.3-16.9] | 16.8 [16.5-19.3] | - | under |
+| durable-log-crate | 4 MiB, background, 40 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.17 [3.16-3.24] | 5.63 [5.61-6.05] | 16.8 [16.5-19.3] | - | under |
+| durable-log-crate | 4 MiB, background, 80 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.111 [0.104-0.127] | 0.207 [0.202-0.210] | 5.28 [4.80-6.17] | - | under |
+| durable-log-crate | 4 MiB, background, 80 MiB/s | barrier | 3 | 3.17 [3.10-3.28] | 11.4 [10.3-13.8] | 16.6 [13.8-19.0] | 18.0 [15.7-26.8] | - | under |
+| durable-log-crate | 4 MiB, background, 80 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.17 [3.11-3.28] | 6.05 [5.62-6.97] | 18.0 [15.7-26.8] | - | under |
+| durable-log-crate | 4 MiB, background | plain | 3 | 0.011 [0.011-0.011] | 0.119 [0.105-0.122] | 0.214 [0.205-0.215] | 5.48 [5.20-5.68] | - | under |
+| durable-log-crate | 4 MiB, background | barrier | 3 | 3.19 [3.12-3.21] | 11.5 [11.2-12.7] | 15.0 [14.8-18.0] | 46.0 [16.2-49.8] | - | under |
+| durable-log-crate | 4 MiB, background | all | 3 | 0.011 [0.011-0.011] | 3.19 [3.12-3.21] | 6.46 [5.78-6.52] | 46.0 [16.2-49.8] | - | under |
+| durable-log-crate | 4 MiB, explicit, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.195 [0.182-0.198] | 0.336 [0.325-0.345] | 22.0 [21.6-22.6] | - | under |
+| durable-log-crate | 4 MiB, explicit, 5 MiB/s | barrier | 3 | 3.23 [3.06-3.38] | 5.12 [4.87-5.17] | 6.92 [6.07-7.71] | 7.24 [6.65-26.1] | - | under |
+| durable-log-crate | 4 MiB, explicit, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.29 [3.13-3.42] | 4.64 [4.56-4.77] | 22.6 [22.0-26.1] | - | under |
+| durable-log-crate | 4 MiB, explicit, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.184 [0.181-0.187] | 0.335 [0.327-0.337] | 28.0 [25.4-30.2] | - | under |
+| durable-log-crate | 4 MiB, explicit, 10 MiB/s | barrier | 3 | 2.95 [2.94-3.33] | 4.78 [4.73-5.39] | 6.15 [5.95-7.43] | 21.4 [19.3-21.9] | - | under |
+| durable-log-crate | 4 MiB, explicit, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.00 [2.99-3.38] | 4.51 [4.39-4.96] | 28.0 [25.4-30.2] | - | under |
+| durable-log-crate | 4 MiB, explicit, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.150 [0.149-0.151] | 0.260 [0.250-0.264] | 25.5 [24.4-29.5] | - | under |
+| durable-log-crate | 4 MiB, explicit, 20 MiB/s | barrier | 3 | 3.03 [3.02-3.20] | 4.77 [4.56-4.89] | 5.57 [5.36-6.12] | 21.9 [20.0-22.4] | - | under |
+| durable-log-crate | 4 MiB, explicit, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.06 [3.05-3.25] | 4.48 [4.29-4.62] | 25.5 [24.4-29.5] | - | under |
+| durable-log-crate | 4 MiB, explicit, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.123 [0.112-0.126] | 0.233 [0.221-0.235] | 28.8 [26.7-31.1] | - | under |
+| durable-log-crate | 4 MiB, explicit, 40 MiB/s | barrier | 3 | 3.15 [3.10-3.15] | 4.60 [4.53-4.72] | 5.59 [5.47-5.76] | 21.6 [21.3-21.7] | - | under |
+| durable-log-crate | 4 MiB, explicit, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.17 [3.12-3.18] | 4.35 [4.28-4.44] | 28.8 [26.7-31.1] | - | under |
+| durable-log-crate | 4 MiB, explicit, 80 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.133 [0.125-0.136] | 0.234 [0.224-0.236] | 26.4 [25.4-31.9] | - | under |
+| durable-log-crate | 4 MiB, explicit, 80 MiB/s | barrier | 3 | 3.09 [3.06-3.31] | 5.26 [4.51-5.50] | 7.46 [6.28-8.45] | 21.6 [20.9-27.4] | - | under |
+| durable-log-crate | 4 MiB, explicit, 80 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.11 [3.09-3.34] | 4.73 [4.25-5.05] | 26.4 [25.4-31.9] | - | under |
+| durable-log-crate | 4 MiB, explicit | plain | 3 | 0.011 [0.011-0.011] | 0.129 [0.114-0.133] | 0.229 [0.228-0.232] | 25.4 [23.9-27.7] | - | under |
+| durable-log-crate | 4 MiB, explicit | barrier | 3 | 3.16 [3.14-3.34] | 4.73 [4.66-5.44] | 6.54 [5.73-6.63] | 24.0 [21.2-29.5] | - | under |
+| durable-log-crate | 4 MiB, explicit | all | 3 | 0.011 [0.011-0.011] | 3.19 [3.17-3.38] | 4.43 [4.39-4.99] | 25.4 [23.9-29.5] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.011 [0.011-0.012] | 0.200 [0.194-0.201] | 0.310 [0.306-0.315] | 0.420 [0.416-0.468] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 3.07 [2.99-3.47] | 5.63 [5.51-6.78] | 11.7 [10.8-12.4] | 12.2 [11.2-12.8] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.011 [0.011-0.012] | 3.07 [2.99-3.47] | 4.42 [4.28-4.71] | 12.2 [11.2-12.8] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.182 [0.174-0.185] | 0.295 [0.291-0.307] | 2.06 [1.61-3.75] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 3.10 [3.04-3.18] | 7.36 [6.79-8.10] | 12.3 [11.6-12.5] | 14.5 [13.3-37.6] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.10 [3.04-3.18] | 4.59 [4.47-4.86] | 14.5 [13.3-37.6] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.153 [0.152-0.157] | 0.246 [0.239-0.251] | 5.81 [5.67-6.13] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 3.06 [2.94-3.14] | 9.28 [9.25-11.8] | 11.7 [11.6-15.9] | 14.7 [13.6-22.2] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.06 [2.94-3.15] | 5.64 [5.46-6.17] | 14.7 [13.6-22.2] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.117 [0.114-0.142] | 0.210 [0.210-0.219] | 5.70 [5.65-5.75] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 3.26 [3.17-3.29] | 11.4 [11.2-12.4] | 16.8 [13.8-17.3] | 28.9 [21.6-48.6] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.26 [3.17-3.29] | 6.63 [5.79-6.94] | 28.9 [21.6-48.6] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.123 [0.119-0.126] | 0.208 [0.203-0.215] | 5.64 [5.33-5.89] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 3.14 [3.12-3.20] | 11.5 [11.2-12.0] | 14.1 [14.1-14.4] | 27.6 [17.2-30.0] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.14 [3.12-3.20] | 5.71 [5.51-5.96] | 27.6 [17.2-30.0] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared | plain | 3 | 0.011 [0.011-0.011] | 0.118 [0.109-0.130] | 0.209 [0.201-0.216] | 5.29 [5.28-5.44] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared | barrier | 3 | 3.17 [3.07-3.32] | 9.94 [9.46-11.5] | 13.2 [11.7-13.8] | 15.1 [14.4-17.0] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared | all | 3 | 0.011 [0.011-0.011] | 3.17 [3.07-3.32] | 5.62 [5.62-5.88] | 15.1 [14.4-17.0] | - | under |
+| durable-log-crate | 32 MiB, background, 5 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.195 [0.183-0.202] | 0.316 [0.315-0.317] | 1.54 [0.662-4.34] | - | under |
+| durable-log-crate | 32 MiB, background, 5 MiB/s | barrier | 3 | 3.23 [2.93-3.27] | 6.45 [5.39-28.4] | 17.2 [11.5-43.0] | 17.5 [11.6-45.8] | - | under |
+| durable-log-crate | 32 MiB, background, 5 MiB/s | all | 3 | 0.011 [0.010-0.011] | 3.23 [2.93-3.27] | 4.54 [4.18-18.3] | 17.5 [11.6-45.8] | - | under |
+| durable-log-crate | 32 MiB, background, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.183 [0.182-0.184] | 0.306 [0.299-0.307] | 3.16 [2.06-4.44] | - | under |
+| durable-log-crate | 32 MiB, background, 10 MiB/s | barrier | 3 | 3.19 [3.15-3.29] | 9.21 [8.78-9.39] | 16.8 [13.2-18.8] | 20.2 [15.5-27.5] | - | under |
+| durable-log-crate | 32 MiB, background, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.19 [3.15-3.29] | 4.69 [4.54-5.18] | 20.2 [15.5-27.5] | - | under |
+| durable-log-crate | 32 MiB, background, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.148 [0.141-0.162] | 0.228 [0.224-0.254] | 5.23 [0.773-5.62] | - | under |
+| durable-log-crate | 32 MiB, background, 20 MiB/s | barrier | 3 | 3.04 [2.97-3.17] | 11.6 [11.0-11.6] | 17.9 [17.0-18.1] | 20.4 [18.8-21.6] | - | under |
+| durable-log-crate | 32 MiB, background, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.04 [2.97-3.17] | 4.51 [4.42-4.59] | 20.4 [18.8-21.6] | - | under |
+| durable-log-crate | 32 MiB, background, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.111 [0.077-0.120] | 0.204 [0.190-0.210] | 4.81 [4.57-5.10] | - | under |
+| durable-log-crate | 32 MiB, background, 40 MiB/s | barrier | 3 | 3.15 [3.06-3.19] | 11.1 [10.9-11.1] | 15.6 [15.4-16.3] | 18.7 [18.1-48.7] | - | under |
+| durable-log-crate | 32 MiB, background, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.06-3.19] | 4.55 [4.33-4.55] | 18.7 [18.1-48.7] | - | under |
+| durable-log-crate | 32 MiB, background, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.106 [0.075-0.130] | 0.205 [0.191-0.209] | 5.32 [0.402-5.67] | - | under |
+| durable-log-crate | 32 MiB, background, 80 MiB/s | barrier | 3 | 3.15 [3.13-3.27] | 12.9 [11.6-14.1] | 18.4 [17.3-24.0] | 25.3 [22.5-35.5] | - | under |
+| durable-log-crate | 32 MiB, background, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.13-3.27] | 5.11 [5.01-6.41] | 25.3 [22.5-35.5] | - | under |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.011 [0.010-0.011] | 0.117 [0.078-0.129] | 0.204 [0.195-0.210] | 5.06 [0.674-5.21] | - | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 3.19 [3.10-3.25] | 13.2 [12.6-13.5] | 17.5 [17.0-18.6] | 21.4 [21.0-55.7] | - | under |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.011 [0.010-0.011] | 3.19 [3.10-3.25] | 4.46 [4.32-4.86] | 21.4 [21.0-55.7] | - | under |
+| durable-log-crate | 32 MiB, explicit, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.194 [0.190-0.195] | 0.320 [0.316-0.323] | 89.2 [85.8-92.7] | - | under |
+| durable-log-crate | 32 MiB, explicit, 5 MiB/s | barrier | 3 | 3.19 [3.14-3.36] | 4.92 [4.70-5.36] | 5.29 [5.28-6.33] | 5.63 [5.32-9.26] | - | under |
+| durable-log-crate | 32 MiB, explicit, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.20 [3.15-3.36] | 4.48 [4.28-4.61] | 89.2 [85.8-92.7] | - | under |
+| durable-log-crate | 32 MiB, explicit, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.187 [0.181-0.187] | 0.303 [0.301-0.310] | 87.3 [78.8-97.2] | - | under |
+| durable-log-crate | 32 MiB, explicit, 10 MiB/s | barrier | 3 | 3.02 [3.00-3.07] | 4.69 [4.49-4.72] | 5.49 [5.40-5.69] | 6.94 [6.17-7.03] | - | under |
+| durable-log-crate | 32 MiB, explicit, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.02 [3.02-3.08] | 4.13 [4.08-4.24] | 87.3 [78.8-97.2] | - | under |
+| durable-log-crate | 32 MiB, explicit, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.150 [0.145-0.158] | 0.245 [0.234-0.262] | 90.6 [81.5-116] | - | under |
+| durable-log-crate | 32 MiB, explicit, 20 MiB/s | barrier | 3 | 2.94 [2.92-3.30] | 4.62 [4.46-6.45] | 5.23 [5.13-8.02] | 9.19 [6.17-10.2] | - | under |
+| durable-log-crate | 32 MiB, explicit, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 2.95 [2.92-3.31] | 4.14 [4.07-4.73] | 90.6 [81.5-116] | - | under |
+| durable-log-crate | 32 MiB, explicit, 40 MiB/s | plain | 3 | 0.011 [0.010-0.011] | 0.119 [0.084-0.123] | 0.207 [0.203-0.209] | 96.4 [80.9-102] | - | under |
+| durable-log-crate | 32 MiB, explicit, 40 MiB/s | barrier | 3 | 3.14 [3.11-3.30] | 4.53 [4.35-5.46] | 5.24 [5.20-7.08] | 7.57 [6.79-10.6] | - | under |
+| durable-log-crate | 32 MiB, explicit, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.14 [3.12-3.30] | 4.17 [4.01-4.70] | 96.4 [80.9-102] | - | under |
+| durable-log-crate | 32 MiB, explicit, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.118 [0.079-0.118] | 0.202 [0.201-0.207] | 88.9 [77.6-98.0] | - | under |
+| durable-log-crate | 32 MiB, explicit, 80 MiB/s | barrier | 3 | 3.14 [3.06-3.14] | 4.36 [4.20-4.50] | 5.28 [5.00-5.29] | 27.1 [7.21-31.0] | - | under |
+| durable-log-crate | 32 MiB, explicit, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.06-3.15] | 4.01 [3.79-4.09] | 88.9 [77.6-98.0] | - | under |
+| durable-log-crate | 32 MiB, explicit | plain | 3 | 0.011 [0.010-0.011] | 0.112 [0.109-0.122] | 0.205 [0.199-0.206] | 88.3 [88.0-96.7] | - | under |
+| durable-log-crate | 32 MiB, explicit | barrier | 3 | 3.12 [3.10-3.23] | 4.49 [4.28-4.51] | 5.18 [5.00-5.25] | 8.70 [5.27-9.31] | - | under |
+| durable-log-crate | 32 MiB, explicit | all | 3 | 0.011 [0.011-0.011] | 3.12 [3.10-3.23] | 4.16 [3.88-4.17] | 88.3 [88.0-96.7] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.198 [0.186-0.200] | 0.311 [0.297-0.314] | 0.672 [0.499-0.930] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 3.33 [2.93-3.64] | 6.96 [5.81-8.70] | 14.4 [11.8-24.2] | 16.8 [16.5-25.1] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.33 [2.93-3.64] | 4.82 [4.16-6.04] | 16.8 [16.5-25.1] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.180 [0.177-0.182] | 0.299 [0.294-0.299] | 0.581 [0.445-0.739] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 3.07 [2.98-3.13] | 11.2 [7.30-12.1] | 15.9 [15.4-16.4] | 22.1 [19.4-24.2] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.07 [2.98-3.13] | 4.44 [4.26-4.64] | 22.1 [19.4-24.2] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.157 [0.154-0.158] | 0.247 [0.230-0.256] | 5.46 [5.05-5.69] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 3.06 [2.96-3.25] | 12.3 [11.2-14.1] | 21.1 [16.8-23.3] | 23.7 [18.6-29.7] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.06 [2.96-3.25] | 4.56 [4.54-6.21] | 23.7 [18.6-29.7] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.122 [0.114-0.127] | 0.212 [0.201-0.221] | 5.49 [5.22-6.03] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 3.15 [3.03-3.29] | 11.1 [11.0-13.1] | 16.7 [15.7-20.0] | 22.3 [18.7-23.2] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.15 [3.03-3.29] | 4.55 [4.43-4.74] | 22.3 [18.7-23.2] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.011 [0.011-0.011] | 0.101 [0.084-0.118] | 0.207 [0.205-0.208] | 4.79 [0.709-5.79] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 3.10 [3.08-3.26] | 11.3 [11.1-12.2] | 16.7 [16.2-18.2] | 20.9 [20.3-24.6] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.011 [0.011-0.011] | 3.10 [3.08-3.26] | 4.46 [4.39-5.38] | 20.9 [20.3-24.6] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared | plain | 3 | 0.011 [0.011-0.011] | 0.107 [0.083-0.128] | 0.205 [0.197-0.212] | 5.61 [4.49-6.60] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared | barrier | 3 | 3.12 [3.04-3.20] | 13.4 [10.7-13.8] | 19.2 [16.5-22.3] | 22.7 [18.4-28.0] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared | all | 3 | 0.011 [0.011-0.011] | 3.12 [3.04-3.20] | 4.71 [4.08-6.04] | 22.7 [18.4-28.0] | - | under |
 
 #### cpu-fsync, max
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-crate | 4 MiB, background, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.785 [0.780-0.803] | 1.99 [1.41-2.07] | 85.1 [3.87-113] | - | yes |
-| durable-log-crate | 4 MiB, background, 5 MiB/s | barrier | 3 | 275 [175-403] | 527 [395-1023] | 542 [520-1023] | 542 [520-1023] | - | no |
-| durable-log-crate | 4 MiB, background, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 275 [175-403] | 500 [348-810] | 542 [520-1023] | - | no |
-| durable-log-crate | 4 MiB, background, 10 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.792 [0.784-0.804] | 1.55 [1.45-2.44] | 78.8 [4.33-113] | - | yes |
-| durable-log-crate | 4 MiB, background, 10 MiB/s | barrier | 3 | 277 [204-279] | 561 [538-572] | 572 [538-589] | 572 [538-589] | - | no |
-| durable-log-crate | 4 MiB, background, 10 MiB/s | all | 3 | 0.007 [0.006-0.007] | 277 [204-279] | 493 [420-497] | 572 [538-589] | - | no |
-| durable-log-crate | 4 MiB, background, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.789 [0.787-0.796] | 1.57 [1.51-1.66] | 3.28 [2.94-3.41] | - | yes |
-| durable-log-crate | 4 MiB, background, 20 MiB/s | barrier | 3 | 259 [195-280] | 488 [416-549] | 497 [428-549] | 497 [428-549] | - | no |
-| durable-log-crate | 4 MiB, background, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 259 [195-280] | 474 [359-508] | 497 [428-549] | - | no |
-| durable-log-crate | 4 MiB, background, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.790-0.816] | 2.24 [1.80-2.52] | 3.87 [3.60-120] | - | yes |
-| durable-log-crate | 4 MiB, background, 40 MiB/s | barrier | 3 | 249 [170-269] | 480 [378-572] | 495 [413-696] | 495 [413-696] | - | no |
-| durable-log-crate | 4 MiB, background, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 249 [170-269] | 467 [320-494] | 495 [413-696] | - | no |
-| durable-log-crate | 4 MiB, background, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.812 [0.809-0.813] | 1.73 [1.62-1.99] | 67.6 [2.60-78.0] | - | yes |
-| durable-log-crate | 4 MiB, background, 80 MiB/s | barrier | 3 | 263 [162-274] | 497 [361-509] | 502 [372-584] | 502 [372-584] | - | no |
-| durable-log-crate | 4 MiB, background, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 263 [162-274] | 459 [295-482] | 502 [372-584] | - | no |
-| durable-log-crate | 4 MiB, background | plain | 3 | 0.007 [0.007-0.007] | 0.791 [0.693-0.814] | 1.72 [1.59-2.00] | 99.6 [5.44-112] | - | yes |
-| durable-log-crate | 4 MiB, background | barrier | 3 | 242 [162-273] | 463 [424-557] | 491 [440-575] | 491 [440-575] | - | no |
-| durable-log-crate | 4 MiB, background | all | 3 | 0.007 [0.007-0.007] | 242 [162-273] | 378 [326-522] | 491 [440-575] | - | no |
-| durable-log-crate | 4 MiB, explicit, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.801 [0.791-0.830] | 2.03 [1.97-2.09] | 441 [316-568] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 5 MiB/s | barrier | 3 | 274 [181-276] | 539 [329-668] | 539 [333-668] | 539 [333-668] | - | no |
-| durable-log-crate | 4 MiB, explicit, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 279 [184-280] | 509 [289-546] | 539 [333-668] | - | no |
-| durable-log-crate | 4 MiB, explicit, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.766 [0.738-0.816] | 2.54 [2.21-2.65] | 502 [430-604] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 10 MiB/s | barrier | 3 | 276 [230-300] | 525 [447-589] | 525 [510-589] | 525 [510-589] | - | no |
-| durable-log-crate | 4 MiB, explicit, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 284 [233-302] | 486 [383-560] | 589 [525-604] | - | no |
-| durable-log-crate | 4 MiB, explicit, 20 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.789 [0.775-0.819] | 1.68 [1.24-2.42] | 475 [350-640] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 20 MiB/s | barrier | 3 | 283 [194-289] | 559 [353-672] | 559 [367-672] | 559 [367-672] | - | no |
-| durable-log-crate | 4 MiB, explicit, 20 MiB/s | all | 3 | 0.007 [0.006-0.007] | 288 [195-299] | 522 [312-549] | 559 [367-672] | - | no |
-| durable-log-crate | 4 MiB, explicit, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.769-0.813] | 2.67 [2.03-2.72] | 518 [425-699] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 40 MiB/s | barrier | 3 | 264 [230-280] | 519 [461-534] | 534 [465-564] | 534 [465-564] | - | no |
-| durable-log-crate | 4 MiB, explicit, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 267 [250-285] | 507 [379-522] | 534 [518-699] | - | no |
-| durable-log-crate | 4 MiB, explicit, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.806 [0.682-0.820] | 2.25 [1.75-2.71] | 482 [413-537] | - | yes |
-| durable-log-crate | 4 MiB, explicit, 80 MiB/s | barrier | 3 | 261 [234-279] | 519 [464-534] | 532 [524-534] | 532 [524-534] | - | no |
-| durable-log-crate | 4 MiB, explicit, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 264 [237-280] | 477 [432-497] | 534 [532-537] | - | no |
-| durable-log-crate | 4 MiB, explicit | plain | 3 | 0.007 [0.007-0.007] | 0.787 [0.780-0.792] | 2.20 [2.11-3.90] | 532 [430-564] | - | yes |
-| durable-log-crate | 4 MiB, explicit | barrier | 3 | 270 [238-287] | 500 [472-539] | 500 [481-539] | 500 [481-539] | - | no |
-| durable-log-crate | 4 MiB, explicit | all | 3 | 0.007 [0.007-0.007] | 278 [239-293] | 466 [447-470] | 539 [532-564] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.787 [0.770-0.801] | 1.63 [1.28-1.65] | 5.01 [4.11-5.04] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 266 [220-274] | 525 [431-541] | 529 [441-541] | 529 [441-541] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 266 [220-274] | 470 [402-501] | 529 [441-541] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.785-0.798] | 1.25 [1.17-1.42] | 1.73 [1.64-3.46] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 259 [205-270] | 522 [413-532] | 532 [487-537] | 532 [487-537] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 259 [205-270] | 485 [394-491] | 532 [487-537] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.791 [0.781-0.824] | 1.62 [1.28-1.69] | 2.74 [2.67-110] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 281 [211-284] | 531 [409-589] | 531 [466-589] | 531 [466-589] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 281 [211-284] | 515 [350-516] | 531 [466-589] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.798 [0.613-0.817] | 1.71 [1.59-2.29] | 99.1 [2.90-115] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 272 [226-354] | 546 [450-1232] | 548 [541-1232] | 548 [541-1232] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 272 [226-354] | 509 [362-800] | 548 [541-1232] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.804 [0.775-0.808] | 1.67 [1.60-1.74] | 4.33 [3.90-134] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 264 [224-269] | 525 [456-528] | 531 [485-543] | 531 [485-543] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 264 [224-269] | 502 [429-505] | 531 [485-543] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared | plain | 3 | 0.007 [0.007-0.007] | 0.807 [0.799-0.812] | 1.74 [1.69-2.14] | 5.75 [3.00-121] | - | yes |
-| durable-log-crate | 4 MiB, explicit-prepared | barrier | 3 | 268 [222-288] | 507 [429-669] | 510 [435-669] | 510 [435-669] | - | no |
-| durable-log-crate | 4 MiB, explicit-prepared | all | 3 | 0.007 [0.007-0.007] | 268 [222-288] | 424 [362-538] | 510 [435-669] | - | no |
-| durable-log-crate | 32 MiB, background, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.771 [0.704-0.787] | 1.55 [1.33-1.60] | 4.23 [1.88-105] | - | yes |
-| durable-log-crate | 32 MiB, background, 5 MiB/s | barrier | 3 | 282 [177-317] | 564 [323-642] | 564 [338-642] | 564 [338-642] | - | no |
-| durable-log-crate | 32 MiB, background, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 282 [177-317] | 505 [291-581] | 564 [338-642] | - | no |
-| durable-log-crate | 32 MiB, background, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.736 [0.658-0.797] | 1.67 [1.62-2.55] | 6.24 [4.07-6.27] | - | yes |
-| durable-log-crate | 32 MiB, background, 10 MiB/s | barrier | 3 | 290 [177-322] | 572 [378-647] | 572 [386-647] | 572 [386-647] | - | no |
-| durable-log-crate | 32 MiB, background, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 290 [177-322] | 502 [325-592] | 572 [386-647] | - | no |
-| durable-log-crate | 32 MiB, background, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.800 [0.779-0.808] | 1.45 [1.28-1.81] | 2.64 [1.96-69.4] | - | yes |
-| durable-log-crate | 32 MiB, background, 20 MiB/s | barrier | 3 | 283 [161-321] | 673 [360-700] | 673 [383-700] | 673 [383-700] | - | no |
-| durable-log-crate | 32 MiB, background, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 283 [161-321] | 517 [289-585] | 673 [383-700] | - | no |
-| durable-log-crate | 32 MiB, background, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.799 [0.797-0.799] | 1.55 [1.30-2.13] | 4.15 [1.83-73.1] | - | yes |
-| durable-log-crate | 32 MiB, background, 40 MiB/s | barrier | 3 | 281 [156-305] | 537 [346-573] | 537 [398-573] | 537 [398-573] | - | no |
-| durable-log-crate | 32 MiB, background, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 281 [156-305] | 527 [272-543] | 537 [398-573] | - | no |
-| durable-log-crate | 32 MiB, background, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.810 [0.806-0.816] | 1.58 [1.57-1.68] | 4.14 [2.76-131] | - | yes |
-| durable-log-crate | 32 MiB, background, 80 MiB/s | barrier | 3 | 294 [173-402] | 615 [340-1130] | 615 [387-1130] | 615 [387-1130] | - | no |
-| durable-log-crate | 32 MiB, background, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 294 [173-402] | 541 [315-833] | 615 [387-1130] | - | no |
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.007 [0.007-0.007] | 0.796 [0.792-0.806] | 1.62 [1.39-1.68] | 4.37 [4.20-6.59] | - | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 235 [159-297] | 444 [375-578] | 447 [412-578] | 447 [412-578] | - | no |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.007 [0.007-0.007] | 235 [159-297] | 425 [312-556] | 447 [412-578] | - | no |
-| durable-log-crate | 32 MiB, explicit, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.794 [0.771-0.812] | 1.72 [1.15-1.93] | 1005 [3.15-1145] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 5 MiB/s | barrier | 3 | 231 [163-254] | 444 [385-487] | 464 [446-520] | 464 [446-520] | - | no |
-| durable-log-crate | 32 MiB, explicit, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 231 [163-256] | 423 [275-463] | 1005 [464-1145] | - | no |
-| durable-log-crate | 32 MiB, explicit, 10 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.798 [0.797-0.801] | 1.63 [1.56-1.97] | 1318 [929-1405] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 10 MiB/s | barrier | 3 | 234 [169-263] | 464 [367-551] | 472 [464-551] | 472 [464-551] | - | no |
-| durable-log-crate | 32 MiB, explicit, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 234 [169-264] | 404 [299-489] | 1318 [929-1405] | - | no |
-| durable-log-crate | 32 MiB, explicit, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.805 [0.786-0.812] | 1.91 [1.56-2.84] | 1243 [3.89-1364] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 20 MiB/s | barrier | 3 | 237 [170-253] | 495 [362-499] | 512 [368-514] | 512 [368-514] | - | no |
-| durable-log-crate | 32 MiB, explicit, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 237 [170-253] | 389 [300-461] | 1243 [368-1364] | - | no |
-| durable-log-crate | 32 MiB, explicit, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.800 [0.799-0.812] | 1.74 [1.62-1.85] | 1200 [1177-1715] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 40 MiB/s | barrier | 3 | 246 [190-279] | 716 [405-1029] | 716 [428-1029] | 716 [428-1029] | - | no |
-| durable-log-crate | 32 MiB, explicit, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 247 [191-279] | 648 [367-708] | 1200 [1177-1715] | - | no |
-| durable-log-crate | 32 MiB, explicit, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.811 [0.734-0.825] | 1.68 [1.23-2.42] | 1445 [78.2-1515] | - | yes |
-| durable-log-crate | 32 MiB, explicit, 80 MiB/s | barrier | 3 | 266 [166-347] | 549 [374-793] | 567 [403-793] | 567 [403-793] | - | no |
-| durable-log-crate | 32 MiB, explicit, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 267 [166-347] | 482 [300-743] | 1445 [403-1515] | - | no |
-| durable-log-crate | 32 MiB, explicit | plain | 3 | 0.007 [0.006-0.007] | 0.814 [0.724-0.814] | 1.65 [1.65-2.42] | 1276 [1197-1440] | - | yes |
-| durable-log-crate | 32 MiB, explicit | barrier | 3 | 248 [174-249] | 483 [355-485] | 494 [384-504] | 494 [384-504] | - | no |
-| durable-log-crate | 32 MiB, explicit | all | 3 | 0.007 [0.007-0.007] | 248 [174-249] | 443 [314-467] | 1276 [1197-1440] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.783 [0.639-0.803] | 1.60 [1.59-1.64] | 2.50 [2.26-98.5] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 247 [185-277] | 490 [433-521] | 502 [446-528] | 502 [446-528] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 247 [185-277] | 461 [369-493] | 502 [446-528] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.802 [0.788-0.814] | 1.63 [1.61-1.66] | 3.69 [2.19-67.3] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 255 [187-271] | 495 [375-530] | 505 [384-608] | 505 [384-608] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 255 [187-271] | 454 [322-501] | 505 [384-608] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.796 [0.728-0.804] | 1.58 [1.39-1.75] | 4.14 [4.11-8.65] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 261 [181-275] | 478 [371-540] | 479 [394-548] | 479 [394-548] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 261 [181-275] | 426 [321-522] | 479 [394-548] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.808 [0.767-0.817] | 1.62 [1.20-1.64] | 2.71 [1.84-5.46] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 255 [199-325] | 527 [455-1014] | 605 [535-1014] | 605 [535-1014] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 255 [199-325] | 472 [366-650] | 605 [535-1014] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.769-0.798] | 1.73 [1.34-1.97] | 7.77 [3.48-117] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 271 [189-282] | 502 [392-541] | 536 [425-541] | 536 [425-541] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 271 [189-282] | 411 [335-514] | 536 [425-541] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared | plain | 3 | 0.007 [0.007-0.007] | 0.800 [0.787-0.811] | 1.46 [1.14-1.53] | 2.64 [2.25-5.39] | - | yes |
-| durable-log-crate | 32 MiB, explicit-prepared | barrier | 3 | 284 [163-410] | 579 [326-973] | 579 [340-973] | 579 [340-973] | - | no |
-| durable-log-crate | 32 MiB, explicit-prepared | all | 3 | 0.007 [0.007-0.007] | 284 [163-410] | 524 [298-742] | 579 [340-973] | - | no |
+| durable-log-crate | 4 MiB, background, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.785 [0.780-0.803] | 1.99 [1.41-2.07] | 85.1 [3.87-113] | - | under |
+| durable-log-crate | 4 MiB, background, 5 MiB/s | barrier | 3 | 275 [175-403] | 527 [395-1023] | 542 [520-1023] | 542 [520-1023] | - | over |
+| durable-log-crate | 4 MiB, background, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 275 [175-403] | 500 [348-810] | 542 [520-1023] | - | over |
+| durable-log-crate | 4 MiB, background, 10 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.792 [0.784-0.804] | 1.55 [1.45-2.44] | 78.8 [4.33-113] | - | under |
+| durable-log-crate | 4 MiB, background, 10 MiB/s | barrier | 3 | 277 [204-279] | 561 [538-572] | 572 [538-589] | 572 [538-589] | - | over |
+| durable-log-crate | 4 MiB, background, 10 MiB/s | all | 3 | 0.007 [0.006-0.007] | 277 [204-279] | 493 [420-497] | 572 [538-589] | - | over |
+| durable-log-crate | 4 MiB, background, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.789 [0.787-0.796] | 1.57 [1.51-1.66] | 3.28 [2.94-3.41] | - | under |
+| durable-log-crate | 4 MiB, background, 20 MiB/s | barrier | 3 | 259 [195-280] | 488 [416-549] | 497 [428-549] | 497 [428-549] | - | over |
+| durable-log-crate | 4 MiB, background, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 259 [195-280] | 474 [359-508] | 497 [428-549] | - | over |
+| durable-log-crate | 4 MiB, background, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.790-0.816] | 2.24 [1.80-2.52] | 3.87 [3.60-120] | - | under |
+| durable-log-crate | 4 MiB, background, 40 MiB/s | barrier | 3 | 249 [170-269] | 480 [378-572] | 495 [413-696] | 495 [413-696] | - | over |
+| durable-log-crate | 4 MiB, background, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 249 [170-269] | 467 [320-494] | 495 [413-696] | - | over |
+| durable-log-crate | 4 MiB, background, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.812 [0.809-0.813] | 1.73 [1.62-1.99] | 67.6 [2.60-78.0] | - | under |
+| durable-log-crate | 4 MiB, background, 80 MiB/s | barrier | 3 | 263 [162-274] | 497 [361-509] | 502 [372-584] | 502 [372-584] | - | over |
+| durable-log-crate | 4 MiB, background, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 263 [162-274] | 459 [295-482] | 502 [372-584] | - | over |
+| durable-log-crate | 4 MiB, background | plain | 3 | 0.007 [0.007-0.007] | 0.791 [0.693-0.814] | 1.72 [1.59-2.00] | 99.6 [5.44-112] | - | under |
+| durable-log-crate | 4 MiB, background | barrier | 3 | 242 [162-273] | 463 [424-557] | 491 [440-575] | 491 [440-575] | - | over |
+| durable-log-crate | 4 MiB, background | all | 3 | 0.007 [0.007-0.007] | 242 [162-273] | 378 [326-522] | 491 [440-575] | - | over |
+| durable-log-crate | 4 MiB, explicit, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.801 [0.791-0.830] | 2.03 [1.97-2.09] | 441 [316-568] | - | under |
+| durable-log-crate | 4 MiB, explicit, 5 MiB/s | barrier | 3 | 274 [181-276] | 539 [329-668] | 539 [333-668] | 539 [333-668] | - | over |
+| durable-log-crate | 4 MiB, explicit, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 279 [184-280] | 509 [289-546] | 539 [333-668] | - | over |
+| durable-log-crate | 4 MiB, explicit, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.766 [0.738-0.816] | 2.54 [2.21-2.65] | 502 [430-604] | - | under |
+| durable-log-crate | 4 MiB, explicit, 10 MiB/s | barrier | 3 | 276 [230-300] | 525 [447-589] | 525 [510-589] | 525 [510-589] | - | over |
+| durable-log-crate | 4 MiB, explicit, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 284 [233-302] | 486 [383-560] | 589 [525-604] | - | over |
+| durable-log-crate | 4 MiB, explicit, 20 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.789 [0.775-0.819] | 1.68 [1.24-2.42] | 475 [350-640] | - | under |
+| durable-log-crate | 4 MiB, explicit, 20 MiB/s | barrier | 3 | 283 [194-289] | 559 [353-672] | 559 [367-672] | 559 [367-672] | - | over |
+| durable-log-crate | 4 MiB, explicit, 20 MiB/s | all | 3 | 0.007 [0.006-0.007] | 288 [195-299] | 522 [312-549] | 559 [367-672] | - | over |
+| durable-log-crate | 4 MiB, explicit, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.769-0.813] | 2.67 [2.03-2.72] | 518 [425-699] | - | under |
+| durable-log-crate | 4 MiB, explicit, 40 MiB/s | barrier | 3 | 264 [230-280] | 519 [461-534] | 534 [465-564] | 534 [465-564] | - | over |
+| durable-log-crate | 4 MiB, explicit, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 267 [250-285] | 507 [379-522] | 534 [518-699] | - | over |
+| durable-log-crate | 4 MiB, explicit, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.806 [0.682-0.820] | 2.25 [1.75-2.71] | 482 [413-537] | - | under |
+| durable-log-crate | 4 MiB, explicit, 80 MiB/s | barrier | 3 | 261 [234-279] | 519 [464-534] | 532 [524-534] | 532 [524-534] | - | over |
+| durable-log-crate | 4 MiB, explicit, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 264 [237-280] | 477 [432-497] | 534 [532-537] | - | over |
+| durable-log-crate | 4 MiB, explicit | plain | 3 | 0.007 [0.007-0.007] | 0.787 [0.780-0.792] | 2.20 [2.11-3.90] | 532 [430-564] | - | under |
+| durable-log-crate | 4 MiB, explicit | barrier | 3 | 270 [238-287] | 500 [472-539] | 500 [481-539] | 500 [481-539] | - | over |
+| durable-log-crate | 4 MiB, explicit | all | 3 | 0.007 [0.007-0.007] | 278 [239-293] | 466 [447-470] | 539 [532-564] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.787 [0.770-0.801] | 1.63 [1.28-1.65] | 5.01 [4.11-5.04] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 266 [220-274] | 525 [431-541] | 529 [441-541] | 529 [441-541] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 266 [220-274] | 470 [402-501] | 529 [441-541] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.785-0.798] | 1.25 [1.17-1.42] | 1.73 [1.64-3.46] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 259 [205-270] | 522 [413-532] | 532 [487-537] | 532 [487-537] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 259 [205-270] | 485 [394-491] | 532 [487-537] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.791 [0.781-0.824] | 1.62 [1.28-1.69] | 2.74 [2.67-110] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 281 [211-284] | 531 [409-589] | 531 [466-589] | 531 [466-589] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 281 [211-284] | 515 [350-516] | 531 [466-589] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.798 [0.613-0.817] | 1.71 [1.59-2.29] | 99.1 [2.90-115] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 272 [226-354] | 546 [450-1232] | 548 [541-1232] | 548 [541-1232] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 272 [226-354] | 509 [362-800] | 548 [541-1232] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.804 [0.775-0.808] | 1.67 [1.60-1.74] | 4.33 [3.90-134] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 264 [224-269] | 525 [456-528] | 531 [485-543] | 531 [485-543] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 264 [224-269] | 502 [429-505] | 531 [485-543] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared | plain | 3 | 0.007 [0.007-0.007] | 0.807 [0.799-0.812] | 1.74 [1.69-2.14] | 5.75 [3.00-121] | - | under |
+| durable-log-crate | 4 MiB, explicit-prepared | barrier | 3 | 268 [222-288] | 507 [429-669] | 510 [435-669] | 510 [435-669] | - | over |
+| durable-log-crate | 4 MiB, explicit-prepared | all | 3 | 0.007 [0.007-0.007] | 268 [222-288] | 424 [362-538] | 510 [435-669] | - | over |
+| durable-log-crate | 32 MiB, background, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.771 [0.704-0.787] | 1.55 [1.33-1.60] | 4.23 [1.88-105] | - | under |
+| durable-log-crate | 32 MiB, background, 5 MiB/s | barrier | 3 | 282 [177-317] | 564 [323-642] | 564 [338-642] | 564 [338-642] | - | over |
+| durable-log-crate | 32 MiB, background, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 282 [177-317] | 505 [291-581] | 564 [338-642] | - | over |
+| durable-log-crate | 32 MiB, background, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.736 [0.658-0.797] | 1.67 [1.62-2.55] | 6.24 [4.07-6.27] | - | under |
+| durable-log-crate | 32 MiB, background, 10 MiB/s | barrier | 3 | 290 [177-322] | 572 [378-647] | 572 [386-647] | 572 [386-647] | - | over |
+| durable-log-crate | 32 MiB, background, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 290 [177-322] | 502 [325-592] | 572 [386-647] | - | over |
+| durable-log-crate | 32 MiB, background, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.800 [0.779-0.808] | 1.45 [1.28-1.81] | 2.64 [1.96-69.4] | - | under |
+| durable-log-crate | 32 MiB, background, 20 MiB/s | barrier | 3 | 283 [161-321] | 673 [360-700] | 673 [383-700] | 673 [383-700] | - | over |
+| durable-log-crate | 32 MiB, background, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 283 [161-321] | 517 [289-585] | 673 [383-700] | - | over |
+| durable-log-crate | 32 MiB, background, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.799 [0.797-0.799] | 1.55 [1.30-2.13] | 4.15 [1.83-73.1] | - | under |
+| durable-log-crate | 32 MiB, background, 40 MiB/s | barrier | 3 | 281 [156-305] | 537 [346-573] | 537 [398-573] | 537 [398-573] | - | over |
+| durable-log-crate | 32 MiB, background, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 281 [156-305] | 527 [272-543] | 537 [398-573] | - | over |
+| durable-log-crate | 32 MiB, background, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.810 [0.806-0.816] | 1.58 [1.57-1.68] | 4.14 [2.76-131] | - | under |
+| durable-log-crate | 32 MiB, background, 80 MiB/s | barrier | 3 | 294 [173-402] | 615 [340-1130] | 615 [387-1130] | 615 [387-1130] | - | over |
+| durable-log-crate | 32 MiB, background, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 294 [173-402] | 541 [315-833] | 615 [387-1130] | - | over |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.007 [0.007-0.007] | 0.796 [0.792-0.806] | 1.62 [1.39-1.68] | 4.37 [4.20-6.59] | - | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 235 [159-297] | 444 [375-578] | 447 [412-578] | 447 [412-578] | - | over |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.007 [0.007-0.007] | 235 [159-297] | 425 [312-556] | 447 [412-578] | - | over |
+| durable-log-crate | 32 MiB, explicit, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.794 [0.771-0.812] | 1.72 [1.15-1.93] | 1005 [3.15-1145] | - | under |
+| durable-log-crate | 32 MiB, explicit, 5 MiB/s | barrier | 3 | 231 [163-254] | 444 [385-487] | 464 [446-520] | 464 [446-520] | - | over |
+| durable-log-crate | 32 MiB, explicit, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 231 [163-256] | 423 [275-463] | 1005 [464-1145] | - | over |
+| durable-log-crate | 32 MiB, explicit, 10 MiB/s | plain | 3 | 0.007 [0.006-0.007] | 0.798 [0.797-0.801] | 1.63 [1.56-1.97] | 1318 [929-1405] | - | under |
+| durable-log-crate | 32 MiB, explicit, 10 MiB/s | barrier | 3 | 234 [169-263] | 464 [367-551] | 472 [464-551] | 472 [464-551] | - | over |
+| durable-log-crate | 32 MiB, explicit, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 234 [169-264] | 404 [299-489] | 1318 [929-1405] | - | over |
+| durable-log-crate | 32 MiB, explicit, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.805 [0.786-0.812] | 1.91 [1.56-2.84] | 1243 [3.89-1364] | - | under |
+| durable-log-crate | 32 MiB, explicit, 20 MiB/s | barrier | 3 | 237 [170-253] | 495 [362-499] | 512 [368-514] | 512 [368-514] | - | over |
+| durable-log-crate | 32 MiB, explicit, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 237 [170-253] | 389 [300-461] | 1243 [368-1364] | - | over |
+| durable-log-crate | 32 MiB, explicit, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.800 [0.799-0.812] | 1.74 [1.62-1.85] | 1200 [1177-1715] | - | under |
+| durable-log-crate | 32 MiB, explicit, 40 MiB/s | barrier | 3 | 246 [190-279] | 716 [405-1029] | 716 [428-1029] | 716 [428-1029] | - | over |
+| durable-log-crate | 32 MiB, explicit, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 247 [191-279] | 648 [367-708] | 1200 [1177-1715] | - | over |
+| durable-log-crate | 32 MiB, explicit, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.811 [0.734-0.825] | 1.68 [1.23-2.42] | 1445 [78.2-1515] | - | under |
+| durable-log-crate | 32 MiB, explicit, 80 MiB/s | barrier | 3 | 266 [166-347] | 549 [374-793] | 567 [403-793] | 567 [403-793] | - | over |
+| durable-log-crate | 32 MiB, explicit, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 267 [166-347] | 482 [300-743] | 1445 [403-1515] | - | over |
+| durable-log-crate | 32 MiB, explicit | plain | 3 | 0.007 [0.006-0.007] | 0.814 [0.724-0.814] | 1.65 [1.65-2.42] | 1276 [1197-1440] | - | under |
+| durable-log-crate | 32 MiB, explicit | barrier | 3 | 248 [174-249] | 483 [355-485] | 494 [384-504] | 494 [384-504] | - | over |
+| durable-log-crate | 32 MiB, explicit | all | 3 | 0.007 [0.007-0.007] | 248 [174-249] | 443 [314-467] | 1276 [1197-1440] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.783 [0.639-0.803] | 1.60 [1.59-1.64] | 2.50 [2.26-98.5] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | barrier | 3 | 247 [185-277] | 490 [433-521] | 502 [446-528] | 502 [446-528] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 5 MiB/s | all | 3 | 0.007 [0.007-0.007] | 247 [185-277] | 461 [369-493] | 502 [446-528] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.802 [0.788-0.814] | 1.63 [1.61-1.66] | 3.69 [2.19-67.3] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | barrier | 3 | 255 [187-271] | 495 [375-530] | 505 [384-608] | 505 [384-608] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 10 MiB/s | all | 3 | 0.007 [0.007-0.007] | 255 [187-271] | 454 [322-501] | 505 [384-608] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.796 [0.728-0.804] | 1.58 [1.39-1.75] | 4.14 [4.11-8.65] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | barrier | 3 | 261 [181-275] | 478 [371-540] | 479 [394-548] | 479 [394-548] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 20 MiB/s | all | 3 | 0.007 [0.007-0.007] | 261 [181-275] | 426 [321-522] | 479 [394-548] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.808 [0.767-0.817] | 1.62 [1.20-1.64] | 2.71 [1.84-5.46] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | barrier | 3 | 255 [199-325] | 527 [455-1014] | 605 [535-1014] | 605 [535-1014] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 40 MiB/s | all | 3 | 0.007 [0.007-0.007] | 255 [199-325] | 472 [366-650] | 605 [535-1014] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | plain | 3 | 0.007 [0.007-0.007] | 0.792 [0.769-0.798] | 1.73 [1.34-1.97] | 7.77 [3.48-117] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | barrier | 3 | 271 [189-282] | 502 [392-541] | 536 [425-541] | 536 [425-541] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared, 80 MiB/s | all | 3 | 0.007 [0.007-0.007] | 271 [189-282] | 411 [335-514] | 536 [425-541] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared | plain | 3 | 0.007 [0.007-0.007] | 0.800 [0.787-0.811] | 1.46 [1.14-1.53] | 2.64 [2.25-5.39] | - | under |
+| durable-log-crate | 32 MiB, explicit-prepared | barrier | 3 | 284 [163-410] | 579 [326-973] | 579 [340-973] | 579 [340-973] | - | over |
+| durable-log-crate | 32 MiB, explicit-prepared | all | 3 | 0.007 [0.007-0.007] | 284 [163-410] | 524 [298-742] | 579 [340-973] | - | over |
 
-Latencies in ms: median of the runs, with [min-max]. "within 100 ms" uses the median p99.
+Latencies in ms: median of the runs, with [min-max]. "p99 vs 100 ms" compares the median p99 with 100 ms.
 
 ### Sync timing and spare waits (durable-log-crate, from `Journal::info()`)
 

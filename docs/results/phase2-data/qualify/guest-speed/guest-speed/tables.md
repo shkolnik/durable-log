@@ -45,51 +45,51 @@ The p99 ratio is to the p99 of `durable-log-nosync` in the same cell, mode and r
 
 #### guest-btrfs, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-bare | - | all | 3 | 0.068 [0.061-0.073] | 0.387 [0.380-0.393] | 1.21 [0.613-1.22] | 2.07 [1.03-2.26] | - | yes |
-| durable-log-prewritten | - | all | 3 | 0.059 [0.059-0.064] | 0.385 [0.380-0.389] | 1.19 [1.09-1.55] | 2.91 [2.01-2.92] | - | yes |
+| durable-log-bare | - | all | 3 | 0.068 [0.061-0.073] | 0.387 [0.380-0.393] | 1.21 [0.613-1.22] | 2.07 [1.03-2.26] | - | under |
+| durable-log-prewritten | - | all | 3 | 0.059 [0.059-0.064] | 0.385 [0.380-0.389] | 1.19 [1.09-1.55] | 2.91 [2.01-2.92] | - | under |
 
 #### guest-btrfs-nocow, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-bare | - | all | 3 | 0.072 [0.058-0.074] | 0.392 [0.389-0.395] | 1.11 [0.930-1.36] | 2.50 [2.44-2.75] | - | yes |
-| durable-log-prewritten | - | all | 3 | 0.064 [0.056-0.067] | 0.388 [0.374-0.394] | 0.817 [0.694-0.967] | 1.83 [1.57-2.07] | - | yes |
+| durable-log-bare | - | all | 3 | 0.072 [0.058-0.074] | 0.392 [0.389-0.395] | 1.11 [0.930-1.36] | 2.50 [2.44-2.75] | - | under |
+| durable-log-prewritten | - | all | 3 | 0.064 [0.056-0.067] | 0.388 [0.374-0.394] | 0.817 [0.694-0.967] | 1.83 [1.57-2.07] | - | under |
 
 #### guest-ext4, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.060 [0.059-0.060] | 0.357 [0.307-0.394] | 0.569 [0.522-0.601] | 0.809 [0.696-4.25] | - | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 2.52 [2.48-2.69] | 4.42 [4.32-4.43] | 5.13 [4.89-5.94] | 5.13 [4.89-5.94] | - | yes |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.060 [0.059-0.060] | 2.52 [2.48-2.69] | 3.51 [3.32-3.51] | 5.13 [4.89-5.94] | - | yes |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.060 [0.059-0.060] | 0.357 [0.307-0.394] | 0.569 [0.522-0.601] | 0.809 [0.696-4.25] | - | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 2.52 [2.48-2.69] | 4.42 [4.32-4.43] | 5.13 [4.89-5.94] | 5.13 [4.89-5.94] | - | under |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.060 [0.059-0.060] | 2.52 [2.48-2.69] | 3.51 [3.32-3.51] | 5.13 [4.89-5.94] | - | under |
 
 #### guest-ext4-fsync, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.035 [0.034-0.035] | 58.6 [57.3-59.7] | 147 [144-164] | 231 [194-277] | - | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 213 [180-249] | 515 [449-599] | 630 [492-692] | 630 [492-692] | - | no |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.037 [0.036-0.037] | 216 [184-249] | 437 [356-487] | 630 [492-692] | - | no |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.035 [0.034-0.035] | 58.6 [57.3-59.7] | 147 [144-164] | 231 [194-277] | - | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 213 [180-249] | 515 [449-599] | 630 [492-692] | 630 [492-692] | - | over |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.037 [0.036-0.037] | 216 [184-249] | 437 [356-487] | 630 [492-692] | - | over |
 
 #### guest-overlay, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.060 [0.059-0.060] | 0.359 [0.357-0.379] | 0.559 [0.544-0.570] | 1.04 [0.734-1.05] | - | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 2.59 [2.54-2.61] | 3.86 [3.74-4.02] | 5.15 [4.85-5.80] | 5.15 [4.85-5.80] | - | yes |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.060 [0.059-0.060] | 2.59 [2.54-2.61] | 3.35 [3.30-3.38] | 5.15 [4.85-5.80] | - | yes |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.060 [0.059-0.060] | 0.359 [0.357-0.379] | 0.559 [0.544-0.570] | 1.04 [0.734-1.05] | - | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 2.59 [2.54-2.61] | 3.86 [3.74-4.02] | 5.15 [4.85-5.80] | 5.15 [4.85-5.80] | - | under |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.060 [0.059-0.060] | 2.59 [2.54-2.61] | 3.35 [3.30-3.38] | 5.15 [4.85-5.80] | - | under |
 
 #### guest-overlay-fsync, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.036 [0.034-0.039] | 65.8 [60.5-81.5] | 159 [144-166] | 218 [165-247] | - | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 230 [205-247] | 564 [509-616] | 664 [605-710] | 664 [605-710] | - | no |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.038 [0.035-0.040] | 231 [211-248] | 460 [453-544] | 664 [605-710] | - | no |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.036 [0.034-0.039] | 65.8 [60.5-81.5] | 159 [144-166] | 218 [165-247] | - | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 230 [205-247] | 564 [509-616] | 664 [605-710] | 664 [605-710] | - | over |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.038 [0.035-0.040] | 231 [211-248] | 460 [453-544] | 664 [605-710] | - | over |
 
-Latencies in ms: median of the runs, with [min-max]. "within 100 ms" uses the median p99.
+Latencies in ms: median of the runs, with [min-max]. "p99 vs 100 ms" compares the median p99 with 100 ms.
 
 ### Sync timing and spare waits (durable-log-crate, from `Journal::info()`)
 

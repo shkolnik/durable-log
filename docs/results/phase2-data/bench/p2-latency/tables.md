@@ -23,23 +23,23 @@ The p99 ratio is to the p99 of `durable-log-nosync` in the same cell, mode and r
 
 #### quiet, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-prewritten | - | all | 3 | 0.012 [0.011-0.012] | 0.300 [0.288-0.335] | 0.387 [0.376-0.429] | 0.544 [0.482-0.833] | 1.03 | yes |
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.014 [0.014-0.014] | 0.303 [0.290-0.304] | 0.394 [0.364-0.399] | 0.697 [0.549-1.11] | 0.98 | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 2.92 [2.79-2.99] | 5.03 [4.95-5.39] | 8.80 [6.24-9.54] | 8.80 [6.24-9.54] | 16.96 | yes |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.014 [0.014-0.015] | 2.92 [2.79-2.99] | 3.50 [3.45-3.97] | 8.80 [6.24-9.54] | 9.45 | yes |
+| durable-log-prewritten | - | all | 3 | 0.012 [0.011-0.012] | 0.300 [0.288-0.335] | 0.387 [0.376-0.429] | 0.544 [0.482-0.833] | 1.03 | under |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.014 [0.014-0.014] | 0.303 [0.290-0.304] | 0.394 [0.364-0.399] | 0.697 [0.549-1.11] | 0.98 | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 2.92 [2.79-2.99] | 5.03 [4.95-5.39] | 8.80 [6.24-9.54] | 8.80 [6.24-9.54] | 16.96 | under |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.014 [0.014-0.015] | 2.92 [2.79-2.99] | 3.50 [3.45-3.97] | 8.80 [6.24-9.54] | 9.45 | under |
 
 #### cpu-fsync, bursty
 
-| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 within 100 ms |
+| store | settings | appends | runs | p50 | p99 | p99.9 | max | p99 / control | p99 vs 100 ms |
 |---|---|---|---|---|---|---|---|---|---|
-| durable-log-prewritten | - | all | 3 | 0.012 [0.011-0.012] | 3.29 [3.08-4.50] | 54.5 [47.0-62.8] | 82.8 [67.7-104] | 0.91 | yes |
-| durable-log-crate | 32 MiB, background | plain | 3 | 0.009 [0.008-0.009] | 8.13 [7.61-9.71] | 51.3 [46.0-57.3] | 93.8 [92.7-99.9] | 2.86 | yes |
-| durable-log-crate | 32 MiB, background | barrier | 3 | 131 [113-136] | 324 [308-380] | 398 [363-511] | 398 [363-511] | 95.44 | no |
-| durable-log-crate | 32 MiB, background | all | 3 | 0.009 [0.009-0.010] | 131 [113-136] | 259 [243-260] | 398 [363-511] | 40.06 | no |
+| durable-log-prewritten | - | all | 3 | 0.012 [0.011-0.012] | 3.29 [3.08-4.50] | 54.5 [47.0-62.8] | 82.8 [67.7-104] | 0.91 | under |
+| durable-log-crate | 32 MiB, background | plain | 3 | 0.009 [0.008-0.009] | 8.13 [7.61-9.71] | 51.3 [46.0-57.3] | 93.8 [92.7-99.9] | 2.86 | under |
+| durable-log-crate | 32 MiB, background | barrier | 3 | 131 [113-136] | 324 [308-380] | 398 [363-511] | 398 [363-511] | 95.44 | over |
+| durable-log-crate | 32 MiB, background | all | 3 | 0.009 [0.009-0.010] | 131 [113-136] | 259 [243-260] | 398 [363-511] | 40.06 | over |
 
-Latencies in ms: median of the runs, with [min-max]. "within 100 ms" uses the median p99.
+Latencies in ms: median of the runs, with [min-max]. "p99 vs 100 ms" compares the median p99 with 100 ms.
 
 ### Sync timing and spare waits (durable-log-crate, from `Journal::info()`)
 
