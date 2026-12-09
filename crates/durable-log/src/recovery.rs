@@ -473,6 +473,17 @@ pub(crate) fn recover(env: &Env, dir: &Path, mode: Mode) -> Result<Recovered> {
         match s.head {
             // Intentionally deleted: whatever the file holds, it goes.
             _ if id <= cert.reaped_through => reap_delete.push(id),
+            // Activated after everything certified and named by no accepted `ReapRef`: it holds only orphan bodies,
+            // and its activation may exist in the page cache alone, written by a process that died before any sync
+            // of it. Kept, a later power loss could turn it back into a spare with a stale body in it, which a clean
+            // open would keep (C6). So it goes. A segment activated at or below the certified position has its
+            // header on disk: the sync that certified a seq at or above its first seq synced the header as well.
+            ReapHead::Active(a)
+                if (a.generation, a.first_seq) > (cert.certified_generation, cert.certified_seq)
+                    && !walk.refs.iter().any(|r| r.r.reap_id == id) =>
+            {
+                reap_delete.push(id);
+            }
             ReapHead::Active(a) => {
                 reap_activated.insert(id, a.expires_at);
                 reap_clock = reap_clock.max(a.activated_at);
