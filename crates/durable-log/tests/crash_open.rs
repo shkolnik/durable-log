@@ -664,3 +664,54 @@ fn interrupted_create_is_made_durable_by_the_crash_open() {
     assert!(bad.is_empty(), "{} failing cases:\n{}", bad.len(), bad.join("\n"));
     assert!(cut_inside > 24, "too few cuts landed inside the create: {cut_inside}");
 }
+
+/// The parent's sync is skipped only when its open is refused (gate 2 decision, spec 5.6, 8.9). An injected
+/// `PermissionDenied` on the open of the parent is skipped at a create and at a crash open. Another error on that
+/// open, or any error from the parent's sync, fails the open and names the parent.
+#[test]
+fn parent_sync_skips_only_a_refused_open() {
+    use std::io::ErrorKind::{Other, PermissionDenied};
+    const REFUSED: &str = "open_dir / -> injected fault";
+    let parent = Path::new("/");
+    let expect_parent_error = |r: durable_log::Result<Journal>, kind: std::io::ErrorKind| match r {
+        Err(Error::Io { path, source }) => {
+            assert_eq!(path, parent);
+            assert_eq!(source.kind(), kind);
+        }
+        Err(e) => panic!("expected Io on the parent, got {e:?}"),
+        Ok(_) => panic!("the open succeeded"),
+    };
+
+    // At a create: another error on the open, then an error from the sync, both fail.
+    for op in [SimOp::Open, SimOp::SyncDir] {
+        let (env, sim, _clock) = TestEnv::sim(11);
+        sim.fail_next_at(op, parent, Other);
+        expect_parent_error(Journal::open_with(DIR, options(MIB), &env), Other);
+    }
+    // A refused open is skipped, and the journal directory is still synced after it.
+    let (env, sim, _clock) = TestEnv::sim(11);
+    sim.fail_next_at(SimOp::Open, parent, PermissionDenied);
+    let journal = Journal::open_with(DIR, options(MIB), &env).expect("a create with the parent's open refused");
+    let trace = sim.trace();
+    let at = trace.iter().position(|l| l == REFUSED).expect("the parent's open was not tried");
+    assert!(trace[at + 1..].iter().any(|l| l == "sync_dir /j"), "the journal directory was not synced");
+    let mut fx = Fx { env, sim, rt: rt(), journal: Some(journal) };
+    let a = fx.append(vec![1; 100]);
+
+    // At a crash open: the same.
+    fx.kill(&[]);
+    for op in [SimOp::Open, SimOp::SyncDir] {
+        fx.sim.fail_next_at(op, parent, Other);
+        let r = fx.reopen(options(MIB)).map(|()| fx.journal.take().unwrap());
+        expect_parent_error(r, Other);
+        fx.wait_threads();
+    }
+    fx.sim.fail_next_at(SimOp::Open, parent, PermissionDenied);
+    fx.reopen(options(MIB)).expect("a crash open with the parent's open refused");
+    let trace = fx.sim.trace();
+    let at = trace.iter().rposition(|l| l == REFUSED).expect("the parent's open was not tried");
+    assert!(trace[at + 1..].iter().any(|l| l == "sync_dir /j"), "the journal directory was not synced");
+    assert!(!fx.j().info().opened_clean, "the open was not a crash open");
+    assert!(fx.records().contains_key(&a));
+    fx.close();
+}

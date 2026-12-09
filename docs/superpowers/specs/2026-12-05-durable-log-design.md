@@ -337,8 +337,11 @@ Proposal (owner may correct), R6: a generation ends only when a run ends unclean
 
 `header: magic "DLOGGEN\0" | version u16 | salt u64 | crc` then entries. Created, with `main/` and `reap/`, the first
 time a journal is opened in an empty directory: files written, fsynced, then the parent directory and the journal
-directory fsynced (the parent also when the directory existed before the open). An existing `main/` with
-activated segments and no `generations` file is `Corrupt`.
+directory fsynced (the parent also when the directory existed before the open). If the parent cannot be opened for
+its fsync because permission is denied (write and search, no read), that one fsync is skipped: the caller owns the
+parent's entry, as with any directory it made; any other error, and any error from the fsync itself, fails the
+open (gate 2 decision, for the owner to confirm). An existing `main/` with activated segments and no `generations`
+file is `Corrupt`.
 
 ### 5.7 Room for later
 
@@ -805,8 +808,9 @@ section 23 lists the choice.
 9. Start the new generation. First fsync the journal directory's parent and the journal directory, whatever
    earlier opens did: a create cut by a kill or a failed directory sync may have left the entries of the journal
    directory, `generations`, `main/` and `reap/` in the page cache only, and a power loss after this open certified
-   records would then lose the journal (generation 1 issued again, or `Corrupt`). v1 had this gap too. Then
-   append the table entry and fsync it (section 5.5). Then place the
+   records would then lose the journal (generation 1 issued again, or `Corrupt`). v1 had this gap too. The parent's
+   fsync is skipped as in section 5.6 when its open is refused with a permission error (gate 2 decision, for the
+   owner to confirm). Then append the table entry and fsync it (section 5.5). Then place the
    `GenerationStart`, which certifies everything up to E, and `fdatasync` it:
    - a. The tail was zeroed and the frame fits the data area of E's segment (the reserve does not count, as in
      v1): write it at E, flags 0. The writer continues in E's segment.

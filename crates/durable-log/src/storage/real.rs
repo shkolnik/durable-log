@@ -49,6 +49,9 @@ impl Storage for RealStorage {
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         File::open(dir)?.sync_all()
     }
+    fn open_and_sync_dir(&self, dir: &Path) -> io::Result<io::Result<()>> {
+        Ok(File::open(dir)?.sync_all())
+    }
     fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         match file.try_lock() {

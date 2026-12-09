@@ -186,12 +186,20 @@ fn clear_unfinished_create(env: &Env, dir: &Path, names: &[String]) -> Result<()
 /// Fsyncs the parent of `dir`, which holds the journal directory's entry, then `dir`, which holds the entries of
 /// `generations`, `main/` and `reap/`. A create does this; so does every crash open, before it certifies anything:
 /// a create cut by a kill or a failed sync may have left these entries in the page cache only.
+///
+/// The parent's sync is best effort in one case (gate 2 decision, spec 5.6): if the parent cannot be opened for it
+/// with `PermissionDenied` (a parent with write and search but no read permission), it is skipped. The caller owns
+/// the parent's entry, as with any directory it made. Any other error, and any error from the sync itself, fails.
 fn sync_journal_dirs(storage: &dyn Storage, dir: &Path) -> Result<()> {
     let parent = match dir.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    storage.sync_dir(parent).map_err(io_err(parent))?;
+    match storage.open_and_sync_dir(parent) {
+        Ok(synced) => synced.map_err(io_err(parent))?,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(io_err(parent)(e)),
+    }
     storage.sync_dir(dir).map_err(io_err(dir))
 }
 
