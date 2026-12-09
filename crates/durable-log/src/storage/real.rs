@@ -120,7 +120,8 @@ fn unescape(s: &str) -> String {
 }
 
 /// The type of the mount with the longest mount point that holds `path`. A later line wins a tie (it is mounted on
-/// top).
+/// top). A shorter mount made later over a longer one hides it, and this still picks the hidden one: rare, and
+/// accepted.
 fn fs_type_in(mountinfo: &str, path: &Path) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for line in mountinfo.lines() {

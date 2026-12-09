@@ -70,7 +70,9 @@ cd "$copy"
 unset RUSTUP_TOOLCHAIN
 export CARGO_TARGET_DIR="$copy/target"
 echo "tokio-floor: $mode, committed requirement $req, toolchain $(rustc --version)"
-cargo generate-lockfile --quiet
+# Start from the workspace lock, so only tokio moves and a new release of another dependency cannot change the
+# result. Cargo drops the entries the copy does not use.
+cp "$root/Cargo.lock" "$copy/Cargo.lock"
 
 # In find mode a step's output goes to a log and only its tail is shown on failure; check mode shows everything.
 log="$work/step.log"
