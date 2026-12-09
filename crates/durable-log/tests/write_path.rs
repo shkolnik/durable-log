@@ -74,9 +74,9 @@ fn open(seed: u64, options: Options) -> Fx {
 }
 
 /// Opens a new journal; `arm` runs on the test env first (failure points, faults).
-fn open_armed(seed: u64, options: Options, arm: impl FnOnce(&TestEnv)) -> Fx {
-    let (env, sim, clock) = TestEnv::sim(seed);
-    arm(&env);
+fn open_armed(seed: u64, options: Options, arm: impl FnOnce(&mut TestEnv)) -> Fx {
+    let (mut env, sim, clock) = TestEnv::sim(seed);
+    arm(&mut env);
     let journal = Journal::open_with(DIR, options, &env).expect("open");
     Fx { env, sim, clock, rt: rt(), journal }
 }
@@ -137,6 +137,12 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     rx.recv_timeout(HANG).expect("hung")
 }
 
+/// Waits until a thread is parked at the `Hold` point `name`; the deadline only turns a hang into a failure.
+fn held(env: &TestEnv, name: &'static str) {
+    let failpoints = env.failpoints.clone();
+    bounded(move || failpoints.wait_until_held(name));
+}
+
 fn records(frames: &[ScannedFrame]) -> Vec<&ScannedFrame> {
     frames.iter().filter(|f| f.kind == ScannedKind::Record).collect()
 }
@@ -182,10 +188,14 @@ fn positions_are_dense_and_ordered() {
                 let mut got = Vec::new();
                 for i in 0..200u64 {
                     if t == 1 && i == 50 {
-                        // Refused before acceptance and at the writer: neither may take or reuse a seq.
+                        // Refused before acceptance: no seq. An observer that panics burns its seq (R9): the
+                        // position is withdrawn, never reused.
                         assert!(matches!(j.append(vec![0; 1025], Class::Durable).await, Err(Error::TooLarge { .. })));
                         let refused = j.append_observed(vec![1], Class::Durable, |_| panic!("observer refuses"));
-                        assert!(matches!(refused.await, Err(Error::ObserverPanicked)));
+                        match refused.await {
+                            Err(Error::ObserverPanicked { position }) => got.push(position),
+                            other => panic!("{other:?}"),
+                        }
                     }
                     got.push(j.append(record(t, i), Class::Durable).await.unwrap());
                 }
@@ -203,10 +213,13 @@ fn positions_are_dense_and_ordered() {
     }
     let mut all: Vec<u64> = results.iter().flatten().map(|p| seq(*p)).collect();
     all.sort_unstable();
-    assert_eq!(all, (1..=800).collect::<Vec<_>>());
+    assert_eq!(all, (1..=801).collect::<Vec<_>>());
     assert!(results.iter().flatten().all(|p| p.generation().get() == 1));
-    let seqs: Vec<u64> = records(&fx.cache_frames()).iter().map(|f| f.seq).collect();
-    assert_eq!(seqs, (1..=800).collect::<Vec<_>>());
+    let frames = fx.cache_frames();
+    let withdrawn: Vec<u64> = frames.iter().filter(|f| f.kind == ScannedKind::Withdrawn).map(|f| f.seq).collect();
+    assert_eq!(withdrawn, vec![seq(results[1][50])]);
+    let seqs: Vec<u64> = records(&frames).iter().map(|f| f.seq).collect();
+    assert_eq!(seqs, (1..=801).filter(|s| *s != withdrawn[0]).collect::<Vec<_>>());
     fx.close().unwrap();
 }
 
@@ -214,13 +227,14 @@ fn positions_are_dense_and_ordered() {
 fn barrier_waits_for_sync() {
     let fx = open_armed(3, Options::default(), |env| env.failpoints.set("sync.after_capture", FailAction::Hold, 0));
     let p = fx.append(record(3, 0)).unwrap();
-    let j = fx.journal.clone();
-    let barrier = fx.rt.spawn(async move { j.wait_durable(p).await });
-    fx.env.failpoints.wait_until_held("sync.after_capture");
-    assert!(!barrier.is_finished(), "the barrier completed while the sync was held");
+    // Polled once: the barrier asks for a sync and waits. Polled again while that sync is held: it still waits.
+    let mut barrier = Box::pin(fx.journal.wait_durable(p));
+    assert!(poll_once(barrier.as_mut()).is_pending(), "the barrier completed before any sync");
+    held(&fx.env, "sync.after_capture");
+    assert!(poll_once(barrier.as_mut()).is_pending(), "the barrier completed while the sync was held");
     assert_eq!(fx.journal.durable(), None);
     fx.env.failpoints.release("sync.after_capture");
-    fx.block(barrier).unwrap().unwrap();
+    fx.block(barrier).unwrap();
     assert!(fx.journal.durable() >= Some(p));
     fx.close().unwrap();
 }
@@ -255,15 +269,28 @@ fn observer_runs_in_order_before_reply() {
     fx.close().unwrap();
 }
 
+/// R9 (spec 6.2 step 3): an observer that panics burns its seq. A `Withdrawn` frame takes it in place of the record.
 #[test]
-fn observer_panic_refuses_without_consuming_seq() {
+fn observer_panic_writes_a_withdrawn_frame() {
     let fx = open(5, Options::default());
     assert_eq!(fx.append(record(5, 0)).unwrap(), g1(1));
     let refused = fx.block(fx.journal.append_observed(b"refused".to_vec(), Class::Durable, |_| panic!("no")));
-    assert!(matches!(refused, Err(Error::ObserverPanicked)), "{refused:?}");
-    assert_eq!(fx.append(record(5, 1)).unwrap(), g1(2));
-    let recs: Vec<(u64, Vec<u8>)> = records(&fx.cache_frames()).iter().map(|f| (f.seq, f.payload.clone())).collect();
-    assert_eq!(recs, vec![(1, record(5, 0)), (2, record(5, 1))]);
+    assert!(matches!(refused, Err(Error::ObserverPanicked { position }) if position == g1(2)), "{refused:?}");
+    assert_eq!(fx.append(record(5, 1)).unwrap(), g1(3));
+    let frames: Vec<(ScannedKind, u64, Vec<u8>)> = fx
+        .cache_frames()
+        .iter()
+        .filter(|f| matches!(f.kind, ScannedKind::Record | ScannedKind::Withdrawn))
+        .map(|f| (f.kind, f.seq, f.payload.clone()))
+        .collect();
+    assert_eq!(
+        frames,
+        vec![
+            (ScannedKind::Record, 1, record(5, 0)),
+            (ScannedKind::Withdrawn, 2, Vec::new()),
+            (ScannedKind::Record, 3, record(5, 1))
+        ]
+    );
     fx.close().unwrap();
 }
 
@@ -350,7 +377,7 @@ fn exposure_runs_from_first_uncaptured_write_to_publish() {
     fx.env.failpoints.set("sync.before_publish", FailAction::Hold, 0);
     let j = fx.journal.clone();
     let barrier = fx.rt.spawn(async move { j.wait_durable(second).await });
-    fx.env.failpoints.wait_until_held("sync.before_publish");
+    held(&fx.env, "sync.before_publish");
     let clock = fx.clock.clone();
     bounded(move || clock.advance(Duration::from_millis(170)));
     fx.env.failpoints.release("sync.before_publish");
@@ -366,22 +393,23 @@ fn exposure_runs_from_first_uncaptured_write_to_publish() {
 
 #[test]
 fn barrier_not_held_by_spare_fill() {
-    // The second fill (spare 2) holds; spare 1 is taken at open.
-    let fx = open_armed(8, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
-    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    // The first fill, spare 2, holds (R8: the open makes a short segment and takes no spare).
+    let fx = open_armed(8, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
+    held(&fx.env, "preparer.after_fill");
     let first = fx.append(record(8, 0)).unwrap();
     // Three 300 KiB records fill segment 1; the fourth needs spare 2.
     for i in 0..3u8 {
         fx.append(vec![i; 300 * KIB]).unwrap();
     }
-    let j = fx.journal.clone();
-    let blocked = fx.rt.spawn(async move { j.append(vec![9; 300 * KIB], Class::Durable).await });
+    // Polled once: the append is admitted and queued for the writer, and it waits for its reply.
+    let mut blocked = Box::pin(fx.journal.append(vec![9; 300 * KIB], Class::Durable));
+    assert!(poll_once(blocked.as_mut()).is_pending(), "the append returned before the writer had a spare");
     wait_for("the writer to wait for a spare", || fx.journal.info().spare_waits == 1);
     // The writer is waiting for spare 2; it must still serve the sync's Checkpoint request.
     fx.block(fx.journal.wait_durable(first)).unwrap();
-    assert!(!blocked.is_finished());
+    assert!(poll_once(blocked.as_mut()).is_pending(), "the append returned before the writer had a spare");
     fx.env.failpoints.release("preparer.after_fill");
-    assert_eq!(fx.block(blocked).unwrap().unwrap(), g1(5));
+    assert_eq!(fx.block(blocked).unwrap(), g1(5));
     fx.close().unwrap();
 }
 
@@ -553,7 +581,7 @@ fn concurrent_close(seed: u64, cancel_first: bool) {
         first = None;
     }
     // Nothing synced before close, so the final pass is the first to reach this point.
-    env.failpoints.wait_until_held("sync.after_capture");
+    held(&env, "sync.after_capture");
     let mut second = Box::pin(second_handle.close());
     assert!(poll_once(second.as_mut()).is_pending(), "a second close returned while the final sync runs");
     let reopen = Journal::open_with(DIR, Options::default(), &env);
@@ -754,7 +782,7 @@ fn admission_bounds_the_queue_and_returns_permits() {
     let j = fx.journal.clone();
     let first = fx.rt.spawn(async move { j.append(rec(1), Class::Durable).await });
     // Written, but held before its reply: its bytes stay admitted.
-    fx.env.failpoints.wait_until_held("writer.before_reply");
+    held(&fx.env, "writer.before_reply");
     let mut second = Box::pin(fx.journal.append(rec(2), Class::Durable));
     assert!(poll_once(second.as_mut()).is_pending());
     assert_eq!(durable_log::testing::queue_free_bytes(&fx.journal), 0, "the second append was not admitted");
@@ -917,8 +945,9 @@ fn wait_durable_accepts_a_position_its_observer_holds() {
     fx.close().unwrap();
 }
 
-/// Gate 2 re-review minor 1: an observer that panics does not consume its seq, so the position it was offered is not
-/// issued. A barrier on it is refused at once, not left to wait for a later record that takes the same seq.
+/// R9 replaces gate 2 re-review minor 1 of v1: the position an observer that panicked was offered is issued, and a
+/// `Withdrawn` frame holds it. A barrier on it completes once that frame is durable; it is never left to a later
+/// record, since no record takes that seq.
 #[test]
 fn observer_panic_withdraws_the_offered_position() {
     let fx = open(30, Options::default());
@@ -929,15 +958,76 @@ fn observer_panic_withdraws_the_offered_position() {
         panic!("observer");
     };
     let refused = fx.block(fx.journal.append_observed(record(30, 1), Class::Durable, observer));
-    assert!(matches!(refused, Err(Error::ObserverPanicked)), "{refused:?}");
+    assert!(matches!(refused, Err(Error::ObserverPanicked { .. })), "{refused:?}");
     let p = pos_rx.recv_timeout(HANG).expect("the observer never ran");
     assert_eq!(p, g1(2));
-    let mut barrier = Box::pin(fx.journal.wait_durable(p));
-    match poll_once(barrier.as_mut()) {
-        Poll::Ready(Err(Error::UnknownPosition(q))) => assert_eq!(q, p),
-        other => panic!("a barrier on a withdrawn position returned {other:?}"),
+    fx.block(fx.journal.wait_durable(p)).expect("a barrier on a withdrawn position");
+    assert!(fx.journal.durable() >= Some(p));
+    assert_eq!(fx.append(record(30, 2)).unwrap(), g1(3));
+    fx.close().unwrap();
+}
+
+/// R16 with R9: a `Withdrawn` frame starts the exposure note like a record. The only write is a panicking observer's
+/// append; the pass is held before its publish until 200 ms of test clock after it.
+#[test]
+fn withdrawn_frame_starts_exposure() {
+    let fx = open(31, Options::default());
+    fx.wait_parked();
+    let refused = fx.block(fx.journal.append_observed(record(31, 0), Class::Durable, |_| panic!("observer")));
+    let Err(Error::ObserverPanicked { position: p }) = refused else { panic!("{refused:?}") };
+    fx.env.failpoints.set("sync.before_publish", FailAction::Hold, 0);
+    let j = fx.journal.clone();
+    let barrier = fx.rt.spawn(async move { j.wait_durable(p).await });
+    bounded({
+        let fp = fx.env.failpoints.clone();
+        move || fp.wait_until_held("sync.before_publish")
+    });
+    let clock = fx.clock.clone();
+    bounded(move || clock.advance(Duration::from_millis(200)));
+    fx.env.failpoints.release("sync.before_publish");
+    fx.block(barrier).unwrap().unwrap();
+    fx.wait_parked();
+    let info = fx.journal.info();
+    assert_eq!(info.certifies, 1);
+    assert_eq!(info.exposure_max, Duration::from_millis(200));
+    assert_eq!(info.appends, 0);
+    fx.close().unwrap();
+}
+
+/// A record larger than the data area of a short segment moves on at once; the next segment has the full size
+/// (spec 5.2). A new journal starts in a short segment (unit E).
+#[test]
+fn record_larger_than_short_segment_rolls_at_once() {
+    let fx = open_armed(32, small_segments(), |env| env.short_segment = Some(64 * KIB as u64));
+    let p = fx.append(vec![7; 100 * KIB]).unwrap();
+    assert_eq!(p, g1(1));
+    assert_eq!(fx.sim.read_cache(&seg_path(1)).unwrap().len(), 64 * KIB, "the first segment is not short");
+    let frames = fx.cache_frames();
+    let rec = records(&frames)[0];
+    assert_eq!((rec.segment, rec.offset), (2, 64 + 96), "the record is not the first frame after the rollover");
+    assert_eq!(fx.sim.read_cache(&seg_path(2)).unwrap().len(), MIB);
+    assert!(frames.iter().filter(|f| f.segment == 1).all(|f| f.kind == ScannedKind::GenerationStart));
+    fx.close().unwrap();
+}
+
+/// The writer leaves a short segment at the first frame that does not fit, for a full-size spare (spec 6.3).
+#[test]
+fn writer_leaves_a_short_segment_for_a_full_one() {
+    let fx = open_armed(33, small_segments(), |env| env.short_segment = Some(64 * KIB as u64));
+    assert_eq!(fx.sim.read_cache(&seg_path(1)).unwrap().len(), 64 * KIB, "the first segment is not short");
+    let mut last = None;
+    for i in 0..40u64 {
+        last = Some(fx.append(vec![i as u8; 4 * KIB]).unwrap());
     }
-    drop(barrier);
+    let frames = fx.cache_frames();
+    let seg1: Vec<&ScannedFrame> = frames.iter().filter(|f| f.segment == 1).collect();
+    let end1 = seg1.last().map(|f| f.offset + frame_bytes(f.payload.len())).unwrap();
+    assert!(end1 + frame_bytes(4 * KIB) > (64 * KIB) as u64 - 192, "segment 1 was left with room for a record");
+    let last1 = seg1.iter().rfind(|f| f.kind == ScannedKind::Record).expect("no record in segment 1").seq;
+    let first2 = records(&frames).into_iter().find(|f| f.segment == 2).expect("no record in segment 2");
+    assert_eq!(first2.seq, last1 + 1);
+    assert_eq!(fx.sim.read_cache(&seg_path(2)).unwrap().len(), MIB, "the next segment is not full size");
+    assert_eq!(records(&frames).last().unwrap().seq, seq(last.unwrap()));
     fx.close().unwrap();
 }
 
@@ -951,11 +1041,11 @@ fn frame_bytes(payload: usize) -> u64 {
 #[test]
 fn full_segment_keeps_its_tail_for_a_checkpoint() {
     // Room for one `Checkpoint` and one `Reaped` frame (spec 5.2).
-    const RESERVED_TAIL: u64 = 136;
+    const RESERVED_TAIL: u64 = 192;
     let size = MIB as u64;
-    // Spare 2's fill holds, so the writer has no spare to roll to.
-    let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 1));
-    fx.env.failpoints.wait_until_held("preparer.after_fill");
+    // Spare 2's fill (the first one: R8, the open takes no spare) holds, so the writer has no spare to roll to.
+    let fx = open_armed(30, small_segments(), |env| env.failpoints.set("preparer.after_fill", FailAction::Hold, 0));
+    held(&fx.env, "preparer.after_fill");
     let opening = fx.cache_frames();
     let gen_start = opening.last().unwrap();
     let mut rem = size - RESERVED_TAIL - (gen_start.offset + frame_bytes(gen_start.payload.len()));

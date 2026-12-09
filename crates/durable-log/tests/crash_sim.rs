@@ -1,10 +1,14 @@
 #![cfg(feature = "fault-injection")]
-//! Crash tests on simulated storage, checked by the witness (spec 16; plan gate 3, unit B).
+//! Crash tests on simulated storage, checked by the witness (spec 16; plan gate 3, unit B; v0.2 gate 2, unit F).
 //!
 //! Each seed runs seeded bursts of appends and barriers on 1 MiB segments (so it rolls over), crashes at a seeded
-//! storage call (process kill or power loss), reopens and checks the witness. `DLOG_SEEDS` sets the number of seeds
-//! (default 300; 100 for the crash-during-reopen test, which reopens several times per seed); `DLOG_SEED` runs one
-//! seed. On a failure the test prints the seed, the crash call numbers it drew and the tails of the storage trace.
+//! storage call (process kill or power loss), reopens and checks the witness. Between crashes the drivers also close
+//! cleanly and reopen at seeded points, and about one append in 40 has an observer that panics, so its position is
+//! withdrawn. After every successful open the drivers check the generation rule (a crash open raises it, a clean open
+//! keeps it) and the tail invariant on the disk model (`support::tail_is_zero`). `DLOG_SEEDS` sets the number of
+//! seeds (default 300; 100 for the tests that open many times per seed); `DLOG_SEED` runs one seed. On a failure the
+//! test prints the seed, the crash call numbers it drew and the tails of the storage trace. `failed_sync_witness`
+//! also fails seeded syncs, directory syncs included, in the create, in runs and in reopens.
 //!
 //! Replay: `DLOG_SEED=<seed> DLOG_CRASH_AT=<n1>,<n2>,...` reruns the same workload and crashes at the same call
 //! numbers (the drawn numbers depend on a calibration run, so the override pins them). The writer, sync and
@@ -13,23 +17,24 @@
 //!
 //! `DLOG_REAPABLE=1` (plan gate 5, unit B): about one record in three is reapable, with a 30 s TTL, and the workload
 //! moves the test clock a few seconds after about one burst in four, so reap segments expire, are reaped and are
-//! cut by crashes too. The witness then allows gaps only for expired or reaped records.
+//! cut by crashes too. The witness then allows gaps only for expired or reaped records and withdrawn positions.
 
 mod support;
 
 use std::cell::Cell;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::thread;
 use std::time::Duration;
 
-use durable_log::testing::ScannedKind;
+use durable_log::testing::{ScannedKind, failure_check};
 use durable_log::{
-    Clock, Crash, FailAction, Journal, Options, Position, SimOp, SimStorage, TestClock, TestEnv, inspect_with,
+    Clock, Crash, Error, FailAction, Journal, OpenMode, Options, Position, Prefill, SimOp, SimStorage, Storage,
+    TestClock, TestEnv, inspect_with,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use support::{HUGE, KIB, MIB, Scan, Witness, class_of, read_back, reapable_mode, record, ref_fields};
+use support::{HUGE, KIB, MIB, Scan, Witness, class_of, read_back, reapable_mode, record, ref_fields, tail_is_zero};
 
 /// Hang guard only: turns a hang into a failure. Never a timing assertion.
 const HANG: Duration = Duration::from_secs(60);
@@ -38,6 +43,8 @@ const DIR: &str = "/j";
 const RECORDS: u64 = 250;
 /// Trace lines printed on a failure, from the crash and from the reopen.
 const TRACE_TAIL: usize = 60;
+/// The panic message of a seeded observer panic; the panic hook keeps it off stderr.
+const OBSERVER_PANIC: &str = "seeded observer panic";
 
 fn dir() -> &'static Path {
     Path::new(DIR)
@@ -82,6 +89,28 @@ fn bounded<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     rx.recv_timeout(HANG).expect("hung")
 }
 
+/// Keeps the seeded observer panics off stderr; every other panic is reported as before.
+fn quiet_observer_panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let msg =
+                payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(|s| &**s));
+            if msg != Some(OBSERVER_PANIC) {
+                previous(info);
+            }
+        }));
+    });
+}
+
+/// Whether record `i` of `seed` is appended with an observer that panics: about one in 40. Drawn from its own rng,
+/// so the workload's draws do not depend on it.
+fn observer_panics(seed: u64, i: u64) -> bool {
+    StdRng::seed_from_u64(seed ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6f62_7372).random_ratio(1, 40)
+}
+
 const OPS: [SimOp; 8] = [
     SimOp::Write,
     SimOp::SyncData,
@@ -97,10 +126,19 @@ fn ops(sim: &SimStorage) -> u64 {
     OPS.iter().map(|op| sim.op_count(*op)).sum()
 }
 
-/// Seeded bursts of 1 to 4 concurrent appends of `record(seed, i)` for `i` in `first..first + RECORDS`, with a
-/// barrier after about one burst in six. With `DLOG_REAPABLE=1`, records are appended in `class_of(seed, i)` and the
-/// clock moves 1 to 4 s after about one burst in four (no extra draws otherwise). Stops at the first error: the
-/// journal has failed or its storage died. Returns the next record index.
+/// What a workload phase did.
+struct Phase {
+    /// The next record index.
+    next: u64,
+    /// An append or a barrier failed: the journal has failed or its storage died.
+    failed: bool,
+}
+
+/// Seeded bursts of 1 to 4 concurrent appends of `record(seed, i)` for `i` in `first..first + count`, with a
+/// barrier after about one burst in six. Records that `observer_panics` picks are appended with an observer that
+/// panics; their position is withdrawn. With `DLOG_REAPABLE=1`, records are appended in `class_of(seed, i)` and the
+/// clock moves 1 to 4 s after about one burst in four (no extra draws otherwise). Stops at the first error.
+#[allow(clippy::too_many_arguments)]
 fn workload(
     rt: &tokio::runtime::Runtime,
     journal: &Journal,
@@ -109,9 +147,12 @@ fn workload(
     seed: u64,
     rng: &mut StdRng,
     first: u64,
-) -> u64 {
-    let end = first + RECORDS;
+    count: u64,
+) -> Phase {
+    quiet_observer_panics();
+    let end = first + count;
     let mut i = first;
+    let mut failed = false;
     rt.block_on(async {
         tokio::time::timeout(HANG, async {
             while i < end {
@@ -119,17 +160,30 @@ fn workload(
                 let tasks: Vec<_> = (i..i + burst)
                     .map(|k| {
                         let j = journal.clone();
-                        (k, tokio::spawn(async move { j.append(record(seed, k), class_of(seed, k)).await }))
+                        let panics = observer_panics(seed, k);
+                        let task = tokio::spawn(async move {
+                            let (bytes, class) = (record(seed, k), class_of(seed, k));
+                            if panics {
+                                j.append_observed(bytes, class, |_| std::panic::panic_any(OBSERVER_PANIC)).await
+                            } else {
+                                j.append(bytes, class).await
+                            }
+                        });
+                        (k, panics, task)
                     })
                     .collect();
                 i += burst;
-                let mut failed = false;
                 let mut top: Option<Position> = None;
-                for (k, task) in tasks {
+                for (k, panics, task) in tasks {
                     match task.await.expect("append task") {
                         Ok(p) => {
                             w.acked(p, k);
                             top = top.max(Some(p));
+                        }
+                        Err(Error::ObserverPanicked { position, .. }) if panics => w.withdrawn(position, k),
+                        Err(_) if panics => {
+                            w.inflight_observed(k);
+                            failed = true;
                         }
                         Err(_) => {
                             w.inflight(k);
@@ -145,7 +199,10 @@ fn workload(
                 {
                     match journal.wait_durable(p).await {
                         Ok(()) => w.barrier(p),
-                        Err(_) => return,
+                        Err(_) => {
+                            failed = true;
+                            return;
+                        }
                     }
                 }
                 // Nothing is in flight here. `advance` returns once every thread it woke (sync, reaper, preparers)
@@ -158,7 +215,7 @@ fn workload(
         .await
         .expect("the workload hung");
     });
-    i
+    Phase { next: i, failed }
 }
 
 /// Drops the journal and waits for its threads, so they do not pile up across seeds.
@@ -166,6 +223,15 @@ fn stop(journal: Journal, env: &TestEnv) {
     drop(journal);
     let threads = env.threads.clone();
     bounded(move || threads.wait_all_exited());
+}
+
+/// Closes the journal and waits for its threads. Returns `close`'s result and the durable position after it.
+fn close(rt: &tokio::runtime::Runtime, journal: Journal, env: &TestEnv) -> (durable_log::Result<()>, Option<Position>) {
+    let handle = journal.clone();
+    let closed = rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") });
+    let durable = handle.durable();
+    stop(handle, env);
+    (closed, durable)
 }
 
 /// Storage calls measured once on seed 0: crash points are drawn up to them.
@@ -185,7 +251,7 @@ fn calibrate() -> Calls {
     let before = ops(&sim);
     let rt = rt();
     let mut w = Witness::new();
-    workload(&rt, &journal, &clock, &mut w, 0, &mut StdRng::seed_from_u64(0), 0);
+    workload(&rt, &journal, &clock, &mut w, 0, &mut StdRng::seed_from_u64(0), 0, RECORDS);
     let workload_calls = ops(&sim) - before;
     sim.kill();
     stop(journal, &env);
@@ -235,11 +301,14 @@ fn draw_crash(rng: &mut StdRng, draws: &mut Draws, calls: u64, seed: u64, power_
 }
 
 /// How many phases crashed at their drawn call (inside the workload) and how many ran out of calls first and were
-/// crashed at the end. Printed per test (`--nocapture`), so a run shows the crash points still land mid-workload.
+/// crashed at the end; and how many opens were clean and crash opens. Printed per test (`--nocapture`), so a run
+/// shows the crash points still land mid-workload and both kinds of open run.
 #[derive(Default)]
 struct Tally {
     fired: u64,
     at_end: u64,
+    clean_opens: u64,
+    crash_opens: u64,
 }
 
 impl Tally {
@@ -249,8 +318,9 @@ impl Tally {
 
     fn print(&self, test: &str, calls: Calls) {
         println!(
-            "{test}: {} phases crashed mid-workload, {} crashed after it (calibrated calls: workload {}, reopen {})",
-            self.fired, self.at_end, calls.workload, calls.reopen
+            "{test}: {} phases crashed mid-workload, {} crashed after it (calibrated calls: workload {}, reopen {}); \
+             checked opens: {} clean, {} crash",
+            self.fired, self.at_end, calls.workload, calls.reopen, self.clean_opens, self.crash_opens
         );
     }
 }
@@ -365,43 +435,156 @@ impl Case {
             tail(&self.sim.trace())
         );
     }
+
+    /// The tail invariant, on the disk model right after an open returned.
+    fn check_tail(&self, what: &str, crash_trace: &[String]) {
+        if let Err(msg) = tail_is_zero(&*self.sim.disk_snapshot(), dir()) {
+            self.fail(what, crash_trace, &format!("after open, on disk: {msg}"));
+        }
+    }
 }
 
-/// Reopens after a crash and checks the witness against the disk. Everything recovery accepted, and the new
-/// `GenerationStart`, is synced before `open` returns, so the check reads the disk, not the cache. Returns the open
-/// journal and the scan. The clock does not move here, so journal time is the test clock's (no reading is ever
-/// ahead of it) and `read_back` knows exactly which records are expired.
+/// The kind of open a reopen must be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    /// After an unclean stop: a crash open with a higher generation.
+    Crash,
+    /// After a close that returned `Ok`: a clean open with the same generation.
+    Clean,
+    /// After a crash that may have cut a close after its mark, or an open: either, and the witness checks the
+    /// generation against the kind the open reports.
+    Either,
+}
+
+/// The first open of a new journal: a crash open of generation 1 (spec 5.5), with the tail invariant.
+fn first_open(case: &Case, env: &TestEnv, w: &mut Witness, options: Options) -> Journal {
+    let journal = Journal::open_with(DIR, options, env).expect("open");
+    let info = journal.info();
+    if info.generation.get() != 1 || info.opened_clean {
+        let msg =
+            format!("a new journal opened as generation {} (clean: {})", info.generation.get(), info.opened_clean);
+        case.fail("first open", &[], &msg);
+    }
+    case.check_tail("first open", &[]);
+    w.opened(info.generation);
+    journal
+}
+
+/// Reopens after a stop and checks the open's kind against `expect`, the witness against the disk (generation rule
+/// included), the tail invariant and a full read back. Everything recovery accepted, and its `GenerationStart` or
+/// open mark, is synced before `open` returns, so the check reads the disk, not the cache. Then settles the witness
+/// and tells it the open's generation. The clock does not move here, so journal time is the test clock's (no reading
+/// is ever ahead of it) and `read_back` knows exactly which records are expired.
+#[allow(clippy::too_many_arguments)]
 fn reopen_and_check(
     case: &Case,
     what: &str,
     env: &TestEnv,
-    w: &Witness,
+    w: &mut Witness,
     durable_before: Option<Position>,
     crash_trace: &[String],
-) -> (Journal, TestEnv, Scan) {
+    expect: Expect,
+    tally: &mut Tally,
+    options: Options,
+) -> (Journal, TestEnv) {
     let env = env.after_crash(&case.sim);
-    let journal = match Journal::open_with(DIR, options(), &env) {
+    let journal = match Journal::open_with(DIR, options, &env) {
         Ok(j) => j,
         Err(e) => case.fail(what, crash_trace, &format!("reopen failed: {e}")),
     };
+    let info = journal.info();
+    match (expect, info.opened_clean) {
+        (Expect::Crash, true) => case.fail(what, crash_trace, "the stop was unclean, but the open was a clean open"),
+        (Expect::Clean, false) => case.fail(what, crash_trace, "close returned Ok, but the open was a crash open"),
+        _ => {}
+    }
+    if info.opened_clean {
+        tally.clean_opens += 1
+    } else {
+        tally.crash_opens += 1
+    }
+    case.check_tail(what, crash_trace);
     let after = disk_scan(&case.sim);
     ReapTally::note(&after, case.clock.wall_nanos());
-    if let Err(msg) = w.check(case.seed, &after, durable_before, journal.info().generation) {
+    if let Err(msg) = w.check_open(case.seed, &after, durable_before, info.generation, info.opened_clean) {
         case.fail(what, crash_trace, &msg);
     }
     if let Err(msg) = read_back(&journal, &after, case.clock.wall_nanos()) {
         case.fail(what, crash_trace, &msg);
     }
-    (journal, env, after)
+    w.settle(case.seed, &after);
+    w.opened(info.generation);
+    (journal, env)
 }
 
 /// A process kill keeps the page cache, so before any reopen a plain scan of the cache must hold every acknowledged
-/// record. This checks the drivers and the write path without recovery.
+/// record and every withdrawn position. This checks the drivers and the write path without recovery.
 fn check_cache_after_kill(case: &Case, what: &str, w: &Witness, crash_trace: &[String]) {
     let cache = Scan::of(&*case.sim, dir()).expect("scan the cache");
-    if let Err(msg) = w.check_survivors(case.seed, &cache, w.max_acked()) {
+    if let Err(msg) = w.check_survivors(case.seed, &cache, w.max_issued()) {
         case.fail(what, crash_trace, &format!("before reopen: {msg}"));
     }
+}
+
+/// 0 to 2 seeded clean restarts between crashes: a short workload, `close` (which must return `Ok` and certify every
+/// acknowledged record), sometimes a power loss after it, and a reopen that must be a clean open in the same
+/// generation. Returns the open journal and the next record index.
+#[allow(clippy::too_many_arguments)]
+fn clean_restarts(
+    case: &Case,
+    rt: &tokio::runtime::Runtime,
+    journal: Journal,
+    env: TestEnv,
+    w: &mut Witness,
+    rng: &mut StdRng,
+    first: u64,
+    tally: &mut Tally,
+) -> (Journal, TestEnv, u64) {
+    let (mut journal, mut env, mut next) = (journal, env, first);
+    for _ in 0..rng.random_range(0..=2u32) {
+        let count = rng.random_range(0..=RECORDS / 4);
+        let phase = workload(rt, &journal, &case.clock, w, case.seed, rng, next, count);
+        next = phase.next;
+        if phase.failed {
+            case.fail("clean restart", &case.sim.trace(), "an append or barrier failed with no fault armed");
+        }
+        let (closed, durable) = close(rt, journal, &env);
+        if let Err(e) = closed {
+            case.fail("clean restart", &case.sim.trace(), &format!("close failed with no fault armed: {e}"));
+        }
+        if durable < w.max_acked() {
+            let msg = format!("close returned Ok but durable {durable:?} is below {:?}", w.max_acked());
+            case.fail("clean restart", &case.sim.trace(), &msg);
+        }
+        let what = if rng.random_ratio(1, 3) {
+            case.sim.power_loss(case.seed ^ next);
+            "clean close, power loss, reopen"
+        } else {
+            "clean close, reopen"
+        };
+        let trace = case.sim.trace();
+        (journal, env) = reopen_and_check(case, what, &env, w, durable, &trace, Expect::Clean, tally, options());
+    }
+    (journal, env, next)
+}
+
+/// The end of a crash phase's workload: about one time in four, `close` while the crash point is armed. A close
+/// that returns `Ok` wrote and synced its mark before any crash, so the next open must be clean; one that fails may
+/// have been cut after its mark (a kill keeps the cache), so either kind is right. Without a close, or after a failed
+/// append, the next open must be a crash open.
+fn maybe_close_armed(
+    rt: &tokio::runtime::Runtime,
+    journal: Journal,
+    phase: &Phase,
+    rng: &mut StdRng,
+) -> (Journal, Expect) {
+    if phase.failed || !rng.random_ratio(1, 4) {
+        return (journal, Expect::Crash);
+    }
+    let handle = journal.clone();
+    let closed = rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") });
+    // The threads have exited, or exit on a dead session; `end_phase` waits for them.
+    (handle, if closed.is_ok() { Expect::Clean } else { Expect::Either })
 }
 
 #[test]
@@ -415,16 +598,19 @@ fn power_loss_witness() {
         let what = if power_loss { "power loss" } else { "kill" };
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
-        let journal = Journal::open_with(DIR, options(), &env).expect("open");
+        let mut w = Witness::new();
+        let journal = first_open(&case, &env, &mut w, options());
+        let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
         sim.crash_at_op(n, then);
-        let mut w = Witness::new();
-        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
+        let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, RECORDS);
+        let (journal, expect) = maybe_close_armed(&rt, journal, &phase, &mut rng);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         if !power_loss {
             check_cache_after_kill(&case, what, &w, &trace);
         }
-        let (journal, env, _) = reopen_and_check(&case, what, &env, &w, durable, &trace);
+        let (journal, env) =
+            reopen_and_check(&case, what, &env, &mut w, durable, &trace, expect, &mut tally, options());
         stop(journal, &env);
     }
     tally.print("power_loss_witness", calls);
@@ -440,24 +626,30 @@ fn kill_then_power_loss_witness() {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6b69_6c6c);
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
-        let journal = Journal::open_with(DIR, options(), &env).expect("open");
+        let mut w = Witness::new();
+        let journal = first_open(&case, &env, &mut w, options());
+        let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
 
         // Phase 1: a kill, usually with a dirty tail.
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, false);
         sim.crash_at_op(n, then);
-        let mut w = Witness::new();
-        let next = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
+        let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, RECORDS);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         check_cache_after_kill(&case, "kill", &w, &trace);
-        let (journal, env, after) = reopen_and_check(&case, "kill", &env, &w, durable, &trace);
-        w.settle(seed, &after);
+        let (journal, env) =
+            reopen_and_check(&case, "kill", &env, &mut w, durable, &trace, Expect::Crash, &mut tally, options());
+        let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, phase.next, &mut tally);
 
         // Phase 2: append and barrier on the recovered journal, then a power loss.
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, true);
         sim.crash_at_op(n, then);
-        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next);
+        let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, RECORDS);
+        let (journal, expect) = maybe_close_armed(&rt, journal, &phase, &mut rng);
         let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
-        let (journal, env, _) = reopen_and_check(&case, "kill, then power loss", &env, &w, durable, &trace);
+        let what = "kill, then power loss";
+        let (journal, env) =
+            reopen_and_check(&case, what, &env, &mut w, durable, &trace, expect, &mut tally, options());
+        let (journal, env, _) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, phase.next, &mut tally);
         stop(journal, &env);
     }
     tally.print("kill_then_power_loss_witness", calls);
@@ -467,10 +659,12 @@ fn kill_then_power_loss_witness() {
 /// Opens that each reopen of `crash_during_reopen_witness` makes before the final, checked one.
 const REOPENS: u64 = 3;
 
-/// A crash at a seeded storage call inside reopen (gate 3 review), several times per seed: a workload phase ends in
-/// a kill or a power loss; then each of `REOPENS` reopens crashes at a seeded call (kill or power loss), or, when it
-/// finishes first, is crashed right after; then the inspector reads the crash state without writing, a last reopen
-/// is checked against the witness, and the inspector finds no problem in the healthy journal.
+/// A crash at a seeded storage call inside reopen (gate 3 review), several times per seed: after 0 to 2 clean
+/// restarts, a workload phase ends in a kill or a power loss, sometimes inside a `close`, so the reopens that follow
+/// are crash opens or clean opens; then each of `REOPENS` reopens crashes at a seeded call (kill or power loss), or,
+/// when it finishes first, is checked and crashed right after; then the inspector reads the state without writing,
+/// a last reopen is checked against the witness, a clean restart may follow, and the inspector finds no problem in
+/// the healthy journal.
 #[test]
 fn crash_during_reopen_witness() {
     let calls = calibrate();
@@ -483,12 +677,14 @@ fn crash_during_reopen_witness() {
         let power_loss = rng.random_bool(0.5);
         let (env, sim, clock) = TestEnv::sim(seed);
         let mut case = Case::new(seed, &sim, &clock);
-        let journal = Journal::open_with(DIR, options(), &env).expect("open");
+        let mut w = Witness::new();
+        let journal = first_open(&case, &env, &mut w, options());
+        let (journal, env, next) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, 0, &mut tally);
         let (n, then) = draw_crash(&mut rng, &mut case.draws, calls.workload, seed, power_loss);
         sim.crash_at_op(n, then);
-        let mut w = Witness::new();
-        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
-        let (durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
+        let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, RECORDS);
+        let (journal, mut expect) = maybe_close_armed(&rt, journal, &phase, &mut rng);
+        let (mut durable, trace) = end_phase(&sim, &env, journal, then, &mut tally);
         let mut env = env;
         for round in 0..REOPENS {
             let what = format!("crash during reopen {round}");
@@ -503,6 +699,22 @@ fn crash_during_reopen_witness() {
             match opened {
                 Ok(journal) => {
                     finished_opens += 1;
+                    // The open returned: what it synced holds, whatever crashes next. A clean state stays clean
+                    // until an open writes its open mark, so after a finished open the next one is a crash open.
+                    let info = journal.info();
+                    if expect == Expect::Crash && info.opened_clean {
+                        case.fail(&what, &trace, "the stop was unclean, but the open was a clean open");
+                    }
+                    case.check_tail(&what, &trace);
+                    let after = disk_scan(&sim);
+                    let checked = w.check_open(seed, &after, durable, info.generation, info.opened_clean);
+                    if let Err(msg) = checked {
+                        case.fail(&what, &trace, &msg);
+                    }
+                    w.settle(seed, &after);
+                    w.opened(info.generation);
+                    durable = durable.max(w.max_issued());
+                    expect = Expect::Crash;
                     if alive {
                         crash_now(&sim, then);
                     }
@@ -511,12 +723,16 @@ fn crash_during_reopen_witness() {
                 Err(e) if alive => case.fail(&what, &trace, &format!("reopen failed without a crash: {e}")),
                 Err(_) => {
                     crashed_opens += 1;
+                    // A clean open cut after its open mark may leave a crash state; one cut before it, a clean one.
+                    if expect == Expect::Clean {
+                        expect = Expect::Either;
+                    }
                     let threads = env.threads.clone();
                     bounded(move || threads.wait_all_exited());
                 }
             }
         }
-        // The inspector reads a crash state and changes nothing.
+        // The inspector reads the state and changes nothing.
         let writes = [SimOp::Write, SimOp::Create, SimOp::Rename, SimOp::Remove, SimOp::SyncData, SimOp::SyncDir];
         let before: Vec<u64> = writes.iter().map(|&op| sim.op_count(op)).collect();
         if let Err(e) = inspect_with(DIR, &env.after_crash(&sim)) {
@@ -526,7 +742,10 @@ fn crash_during_reopen_witness() {
         if before != after {
             case.fail("inspect after crashed reopens", &trace, "inspect wrote");
         }
-        let (journal, env, _) = reopen_and_check(&case, "reopen after crashed reopens", &env, &w, durable, &trace);
+        let what = "reopen after crashed reopens";
+        let (journal, env) =
+            reopen_and_check(&case, what, &env, &mut w, durable, &trace, expect, &mut tally, options());
+        let (journal, env, _) = clean_restarts(&case, &rt, journal, env, &mut w, &mut rng, phase.next, &mut tally);
         stop(journal, &env);
         match inspect_with(DIR, &env.after_crash(&sim)) {
             Ok(report) if report.problems.is_empty() => {}
@@ -566,6 +785,7 @@ fn failpoints() -> Vec<&'static str> {
 #[test]
 fn failpoint_witness() {
     let rt = rt();
+    let mut tally = Tally::default();
     for seed in seeds(300) {
         let mut rng = StdRng::seed_from_u64(seed ^ 0x6670);
         let points = failpoints();
@@ -573,26 +793,384 @@ fn failpoint_witness() {
         let what = format!("failure point {point}");
         let (env, sim, clock) = TestEnv::sim(seed);
         let case = Case::new(seed, &sim, &clock);
-        let journal = Journal::open_with(DIR, options(), &env).expect("open");
+        let mut w = Witness::new();
+        let journal = first_open(&case, &env, &mut w, options());
         // Armed after open: the first spare's preparation is part of open.
         let after_hits = rng.random_range(0..4);
         env.failpoints.set(point, FailAction::Error(std::io::ErrorKind::Other), after_hits);
-        let mut w = Witness::new();
-        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0);
+        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0, RECORDS);
         // Close: success certifies everything acknowledged; a failure returns the cause. Either way the threads
-        // stop; then a power loss.
-        let handle = journal.clone();
-        let closed = rt.block_on(async { tokio::time::timeout(HANG, journal.close()).await.expect("close hung") });
-        let durable = handle.durable();
-        stop(handle, &env);
+        // stop; then a power loss. A failed journal writes no close mark, so its next open is a crash open; a close
+        // that returned `Ok` synced its mark, so the next open is clean.
+        let failed = failure_check(&journal);
+        let (closed, durable) = close(&rt, journal, &env);
         if closed.is_ok() && durable < w.max_acked() {
             let msg = format!("close succeeded but durable {durable:?} is below {:?}", w.max_acked());
             case.fail(&what, &sim.trace(), &msg);
         }
+        let expect = match (failed().is_some(), closed.is_ok()) {
+            (true, true) => case.fail(&what, &sim.trace(), "close returned Ok on a failed journal"),
+            (true, false) => Expect::Crash,
+            (false, true) => Expect::Clean,
+            (false, false) => Expect::Either,
+        };
         sim.power_loss(seed);
         let trace = sim.trace();
-        let (journal, env, _) = reopen_and_check(&case, &what, &env, &w, durable, &trace);
+        let (journal, env) =
+            reopen_and_check(&case, &what, &env, &mut w, durable, &trace, expect, &mut tally, options());
         stop(journal, &env);
     }
+    println!("failpoint_witness: checked opens: {} clean, {} crash", tally.clean_opens, tally.crash_opens);
     ReapTally::print("failpoint_witness");
+}
+
+/// How a run of `generation_changes_exactly_at_unclean_stops` ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stop {
+    /// `close` returns `Ok`: clean.
+    Close,
+    /// `close` returns `Ok`, then a power loss: still clean, the mark was synced.
+    CloseThenPowerLoss,
+    /// A process kill: unclean, also with nothing appended since the open.
+    Kill,
+    /// A power loss: unclean.
+    PowerLoss,
+    /// The last handle dropped without `close`, cut by a kill while the writer is held before the close mark:
+    /// unclean.
+    DropCutShort,
+    /// A write fails (`writer.before_reply`), the journal fails, `close` returns the failure: unclean.
+    Failure,
+}
+
+const STOPS: [Stop; 6] =
+    [Stop::Close, Stop::CloseThenPowerLoss, Stop::Kill, Stop::PowerLoss, Stop::DropCutShort, Stop::Failure];
+
+impl Stop {
+    fn clean(self) -> bool {
+        matches!(self, Stop::Close | Stop::CloseThenPowerLoss)
+    }
+}
+
+/// Stops per seed in `generation_changes_exactly_at_unclean_stops`.
+const STOPS_PER_SEED: u64 = 10;
+
+/// R6 (spec 5.5): a seeded sequence of clean closes, kills, drops without close, failures and power losses, with
+/// 64 KiB short segments so that marks, `Withdrawn` frames and other internal frames cross rollovers. Each run
+/// appends 0 to 40 records (none about one time in four, so a kill right after an open is common). The generation
+/// rises at each unclean stop and only there, `opened_clean` says which, and the witness and the tail invariant hold
+/// after every open.
+#[test]
+fn generation_changes_exactly_at_unclean_stops() {
+    let rt = rt();
+    let mut counts = [0u64; STOPS.len()];
+    for seed in seeds(100) {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x6765_6e73);
+        let (mut env, sim, clock) = TestEnv::sim(seed);
+        env.short_segment = Some(64 * KIB as u64);
+        let case = Case::new(seed, &sim, &clock);
+        let mut w = Witness::new();
+        let mut tally = Tally::default();
+        let mut journal = first_open(&case, &env, &mut w, options());
+        let mut generation = journal.info().generation;
+        let mut next = 0u64;
+        for step in 0..STOPS_PER_SEED {
+            let count = if rng.random_ratio(1, 4) { 0 } else { rng.random_range(1..=40) };
+            let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, count);
+            next = phase.next;
+            let stop_kind = STOPS[rng.random_range(0..STOPS.len())];
+            counts[STOPS.iter().position(|s| *s == stop_kind).unwrap()] += 1;
+            let what = format!("step {step}: {stop_kind:?} after {count} appends");
+            if phase.failed {
+                case.fail(&what, &sim.trace(), "an append or barrier failed with no fault armed");
+            }
+            let durable = match stop_kind {
+                Stop::Close | Stop::CloseThenPowerLoss => {
+                    let (closed, durable) = close(&rt, journal, &env);
+                    if let Err(e) = closed {
+                        case.fail(&what, &sim.trace(), &format!("close failed with no fault armed: {e}"));
+                    }
+                    if stop_kind == Stop::CloseThenPowerLoss {
+                        sim.power_loss(seed * 31 + step);
+                    }
+                    durable
+                }
+                Stop::Kill | Stop::PowerLoss => {
+                    let durable = journal.durable();
+                    crash_now(
+                        &sim,
+                        if stop_kind == Stop::Kill { Crash::Kill } else { Crash::PowerLoss(seed * 31 + step) },
+                    );
+                    stop(journal, &env);
+                    durable
+                }
+                Stop::DropCutShort => {
+                    env.failpoints.set("close.before_mark", FailAction::Hold, 0);
+                    let durable = journal.durable();
+                    drop(journal);
+                    let fp = env.failpoints.clone();
+                    bounded(move || fp.wait_until_held("close.before_mark"));
+                    sim.kill();
+                    env.failpoints.release("close.before_mark");
+                    let threads = env.threads.clone();
+                    bounded(move || threads.wait_all_exited());
+                    durable
+                }
+                Stop::Failure => {
+                    env.failpoints.set("writer.before_reply", FailAction::Error(std::io::ErrorKind::Other), 0);
+                    let appended = rt.block_on(async {
+                        tokio::time::timeout(HANG, journal.append(record(seed, next), class_of(seed, next)))
+                            .await
+                            .expect("append hung")
+                    });
+                    w.inflight(next);
+                    next += 1;
+                    if appended.is_ok() {
+                        case.fail(&what, &sim.trace(), "the append succeeded through an armed writer.before_reply");
+                    }
+                    let failed = failure_check(&journal);
+                    let (closed, durable) = close(&rt, journal, &env);
+                    if failed().is_none() || closed.is_ok() {
+                        let msg = format!("the journal did not fail (close: {closed:?})");
+                        case.fail(&what, &sim.trace(), &msg);
+                    }
+                    durable
+                }
+            };
+            let expect = if stop_kind.clean() { Expect::Clean } else { Expect::Crash };
+            let trace = sim.trace();
+            (journal, env) =
+                reopen_and_check(&case, &what, &env, &mut w, durable, &trace, expect, &mut tally, options());
+            let now = journal.info().generation;
+            let ok = if stop_kind.clean() { now == generation } else { now > generation };
+            if !ok {
+                let msg = format!("generation {} became {} at a {stop_kind:?}", generation.get(), now.get());
+                case.fail(&what, &trace, &msg);
+            }
+            generation = now;
+        }
+        let (closed, _) = close(&rt, journal, &env);
+        if let Err(e) = closed {
+            case.fail("final close", &sim.trace(), &format!("close failed: {e}"));
+        }
+    }
+    let by_kind: Vec<String> = STOPS.iter().zip(counts).map(|(s, n)| format!("{s:?} {n}")).collect();
+    println!("generation_changes_exactly_at_unclean_stops: stops: {}", by_kind.join(", "));
+}
+
+/// The syncs `failed_sync_witness` fails: the next call of the op whose path contains the text. `"/"` is the first
+/// directory sync of any kind (at a create, the parent's).
+const SYNC_FAULTS: [(SimOp, &str); 6] = [
+    (SimOp::SyncDir, "/"),
+    (SimOp::SyncDir, "/j"),
+    (SimOp::SyncDir, "/j/main"),
+    (SimOp::SyncDir, "/j/reap"),
+    (SimOp::SyncData, "/j/main/"),
+    (SimOp::SyncData, "/j/generations"),
+];
+
+/// Arms one seeded failed sync (spec 7: the pages stay clean in the cache and are not on disk) and names it.
+fn arm_failed_sync(sim: &SimStorage, rng: &mut StdRng) -> String {
+    let (op, path) = SYNC_FAULTS[rng.random_range(0..SYNC_FAULTS.len())];
+    sim.fail_next(op, path, std::io::ErrorKind::Other);
+    format!("failed {op:?} {path}")
+}
+
+/// Stops per seed in `failed_sync_witness`.
+const SYNC_STEPS: u64 = 6;
+
+/// Failed syncs, directory syncs included, mixed with kills, power losses and clean closes across many opens (gate 2
+/// review). About half the seeds cut the create of the journal with a kill or a failed sync, sometimes followed by a
+/// power loss. Then each step may arm a failed sync, runs 0 to 60 appends, and stops with a close, a close and a
+/// power loss, a kill or a power loss. About one reopen in three first runs with another failed sync armed: if it
+/// fails, it is retried; if it finishes, it is checked and killed. Every checked open holds the witness and the tail
+/// invariant; a failed journal's next open is a crash open, a close that returned `Ok` gives a clean one.
+#[test]
+fn failed_sync_witness() {
+    let rt = rt();
+    let mut tally = Tally::default();
+    let (mut cut_creates, mut failed_reopens) = (0u64, 0u64);
+    for seed in seeds(100) {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x6673_796e);
+        let (mut env, sim, clock) = TestEnv::sim(seed);
+        env.short_segment = Some(64 * KIB as u64);
+        let case = Case::new(seed, &sim, &clock);
+        let mut w = Witness::new();
+        if rng.random_bool(0.5) {
+            if rng.random_bool(0.5) {
+                sim.crash_at_op(rng.random_range(1..=40), Crash::Kill);
+            } else {
+                arm_failed_sync(&sim, &mut rng);
+            }
+            let opened = Journal::open_with(DIR, options(), &env);
+            sim.crash_at_op(u64::MAX, Crash::Kill);
+            sim.clear_faults();
+            match opened {
+                // The open finished first: nothing was appended, and a kill ends it.
+                Ok(journal) => {
+                    crash_now(&sim, Crash::Kill);
+                    stop(journal, &env);
+                }
+                Err(_) => {
+                    cut_creates += 1;
+                    let threads = env.threads.clone();
+                    bounded(move || threads.wait_all_exited());
+                }
+            }
+            if rng.random_ratio(1, 3) {
+                sim.power_loss(seed);
+            }
+            env = env.after_crash(&sim);
+        }
+        let trace = sim.trace();
+        let what = "the first checked open";
+        let (mut journal, mut env) =
+            reopen_and_check(&case, what, &env, &mut w, None, &trace, Expect::Crash, &mut tally, options());
+        let mut next = 0u64;
+        for step in 0..SYNC_STEPS {
+            let fault = rng.random_bool(0.5).then(|| arm_failed_sync(&sim, &mut rng));
+            let count = rng.random_range(0..=60);
+            let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, next, count);
+            next = phase.next;
+            let failed = failure_check(&journal);
+            let stop_kind = rng.random_range(0..4u32);
+            let what = format!("step {step}: {fault:?}, {count} appends, stop {stop_kind}");
+            let (mut expect, mut durable) = match stop_kind {
+                0 | 1 => {
+                    // Read before the close: a journal that has already failed writes no close mark (spec 12).
+                    let failed_before = failed().is_some();
+                    let (closed, durable) = close(&rt, journal, &env);
+                    if closed.is_ok() && durable < w.max_acked() {
+                        let msg = format!("close succeeded but durable {durable:?} is below {:?}", w.max_acked());
+                        case.fail(&what, &sim.trace(), &msg);
+                    }
+                    // A journal that failed before the close writes no mark: a crash open. Otherwise a failed close:
+                    // the failed sync may be the close mark's own, after the mark was written. The mark then reads
+                    // back from the cache (or a power loss keeps its sector), and the next open is clean and rewrites
+                    // it (spec 8, C7). So either kind is right.
+                    let expect = match (failed().is_some(), closed.is_ok()) {
+                        (true, true) => case.fail(&what, &sim.trace(), "close returned Ok on a failed journal"),
+                        (false, true) => Expect::Clean,
+                        (_, false) if failed_before => Expect::Crash,
+                        (_, false) => Expect::Either,
+                    };
+                    if stop_kind == 1 {
+                        sim.power_loss(seed * 31 + step);
+                    }
+                    (expect, durable)
+                }
+                _ => {
+                    let durable = journal.durable();
+                    crash_now(&sim, if stop_kind == 2 { Crash::Kill } else { Crash::PowerLoss(seed * 31 + step) });
+                    stop(journal, &env);
+                    (Expect::Crash, durable)
+                }
+            };
+            sim.clear_faults();
+            let trace = sim.trace();
+            if rng.random_ratio(1, 3) {
+                let fault = arm_failed_sync(&sim, &mut rng);
+                env = env.after_crash(&sim);
+                let opened = Journal::open_with(DIR, options(), &env);
+                sim.clear_faults();
+                let what = format!("{what}; reopen with a {fault}");
+                match opened {
+                    Ok(j) => {
+                        // It finished: what it synced holds. Checked, then killed, so the next open is a crash open.
+                        let info = j.info();
+                        if expect == Expect::Crash && info.opened_clean {
+                            case.fail(&what, &trace, "the stop was unclean, but the open was a clean open");
+                        }
+                        case.check_tail(&what, &trace);
+                        let after = disk_scan(&sim);
+                        if let Err(msg) = w.check_open(seed, &after, durable, info.generation, info.opened_clean) {
+                            case.fail(&what, &trace, &msg);
+                        }
+                        w.settle(seed, &after);
+                        w.opened(info.generation);
+                        durable = durable.max(w.max_issued());
+                        crash_now(&sim, Crash::Kill);
+                        stop(j, &env);
+                        expect = Expect::Crash;
+                    }
+                    Err(_) => {
+                        failed_reopens += 1;
+                        // A clean open cut after its open mark leaves a crash state.
+                        if expect == Expect::Clean {
+                            expect = Expect::Either;
+                        }
+                        let threads = env.threads.clone();
+                        bounded(move || threads.wait_all_exited());
+                    }
+                }
+            }
+            (journal, env) =
+                reopen_and_check(&case, &what, &env, &mut w, durable, &trace, expect, &mut tally, options());
+        }
+        stop(journal, &env);
+    }
+    println!(
+        "failed_sync_witness: {cut_creates} creates cut, {failed_reopens} reopens failed; checked opens: {} clean, {} \
+         crash",
+        tally.clean_opens, tally.crash_opens
+    );
+    ReapTally::print("failed_sync_witness");
+}
+
+/// The tail invariant (spec 16.1). The crash drivers check it after every successful open; this test shows the
+/// check itself has teeth: on a disk snapshot taken after a new, a crash and a clean open (spares made at open with
+/// `Prefill::OnOpen`), a nonzero byte above the active segment's frontier or after a spare's header is rejected.
+#[test]
+fn tail_is_zero_on_disk_whenever_open_returns() {
+    let rt = rt();
+    let mut tally = Tally::default();
+    let mut opts = options();
+    opts.prefill = Prefill::OnOpen;
+    for seed in seeds(300).take(30) {
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7461_696c);
+        let (env, sim, clock) = TestEnv::sim(seed);
+        let case = Case::new(seed, &sim, &clock);
+        let mut w = Witness::new();
+        let journal = first_open(&case, &env, &mut w, opts.clone());
+        let count = rng.random_range(1..=RECORDS);
+        let phase = workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, 0, count);
+        let durable = journal.durable();
+        sim.kill();
+        stop(journal, &env);
+        let trace = sim.trace();
+        let (journal, env) =
+            reopen_and_check(&case, "kill", &env, &mut w, durable, &trace, Expect::Crash, &mut tally, opts.clone());
+        let more = rng.random_range(0..=20);
+        workload(&rt, &journal, &case.clock, &mut w, seed, &mut rng, phase.next, more);
+        let (closed, durable) = close(&rt, journal, &env);
+        closed.expect("close");
+        let (journal, env) =
+            reopen_and_check(&case, "clean", &env, &mut w, durable, &trace, Expect::Clean, &mut tally, opts.clone());
+
+        // A byte above the frontier of the active segment, and one in a spare, each on a copy of the disk.
+        let snapshot = sim.disk_snapshot();
+        tail_is_zero(&*snapshot, dir()).expect("the disk after a clean open");
+        let main = dir().join("main");
+        let names = snapshot.list(&main).expect("list main");
+        let segs: Vec<&String> = names.iter().filter(|n| n.ends_with(".seg")).collect();
+        let header = |name: &str| {
+            let mut b = [0u8; 64];
+            snapshot.open(&main.join(name), OpenMode::Read).unwrap().read_exact_at(&mut b, 0).unwrap();
+            b
+        };
+        let spare = segs.iter().find(|n| header(n)[32..].iter().all(|&b| b == 0));
+        let active = segs.iter().rev().find(|n| header(n)[32..].iter().any(|&b| b != 0));
+        let (Some(spare), Some(active)) = (spare, active) else {
+            panic!("seed {seed}: want a spare and an active segment on disk after OnOpen, have {names:?}");
+        };
+        for (name, from_end) in [(active, 1u64), (spare, 1)] {
+            let copy = sim.disk_snapshot();
+            let file = copy.open(&main.join(name), OpenMode::ReadWrite).unwrap();
+            let len = file.len().unwrap();
+            file.write_all_at(&[0x5a], len - from_end).unwrap();
+            file.sync_data().unwrap();
+            let err = tail_is_zero(&*copy.disk_snapshot(), dir()).expect_err("a nonzero byte in the tail");
+            assert!(err.contains(&format!("offset {}", len - from_end)), "seed {seed}: {err}");
+        }
+        stop(journal, &env);
+    }
 }

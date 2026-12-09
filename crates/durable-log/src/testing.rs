@@ -14,6 +14,8 @@ pub enum ScannedKind {
     Checkpoint,
     Reaped,
     GenerationStart,
+    Withdrawn,
+    Trimmed,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -40,6 +42,8 @@ pub fn scan_main(storage: &dyn Storage, dir: &Path) -> std::io::Result<Vec<Scann
                 k if k == FrameKind::Checkpoint as u8 => ScannedKind::Checkpoint,
                 k if k == FrameKind::Reaped as u8 => ScannedKind::Reaped,
                 k if k == FrameKind::GenerationStart as u8 => ScannedKind::GenerationStart,
+                k if k == FrameKind::Withdrawn as u8 => ScannedKind::Withdrawn,
+                k if k == FrameKind::Trimmed as u8 => ScannedKind::Trimmed,
                 // An unknown kind ends the segment, like an invalid head.
                 _ => break,
             };
@@ -139,6 +143,12 @@ pub fn failure_check(journal: &crate::Journal) -> impl Fn() -> Option<String> + 
     move || shared.failed().map(|cause| cause.what.clone())
 }
 
+/// A check, callable from any thread and at any time (also while `close` runs), whether a `Reaped` request waits in
+/// the writer's slot.
+pub fn reaped_request_check(journal: &crate::Journal) -> impl Fn() -> bool + Send + Sync + 'static {
+    journal.inner.writer.reaped_pending_check()
+}
+
 /// The main segment ids the writer's bookkeeping still tracks, with whether each is the active one. A rolled-over
 /// segment leaves once it is fully synced.
 pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {
@@ -152,9 +162,60 @@ pub fn all_synced(journal: &crate::Journal) -> bool {
     book.files.iter().all(|f| f.written == f.synced)
 }
 
+/// Main spare fills registered and not yet finished (R8): with `Prefill::Explicit`, 1 after an append found no
+/// spare ready, until that fill is done.
+pub fn pending_main_fills(journal: &crate::Journal) -> usize {
+    journal.inner.main_preparer.pending_fills()
+}
+
 /// The reap segment ids whose read handles the journal's handle cache holds, in cache order.
 pub fn cached_reap_handles(journal: &crate::Journal) -> Vec<u64> {
     journal.inner.read.cached(crate::format::header::SegmentKind::Reap)
+}
+
+/// A simulated disk holding a fixture's files (`tests/fixtures/v1/README.md`), in its page cache and on its disk.
+///
+/// The format is a list of entries, each `name_len u16 | name | file_len u64 | extent_count u32 | (offset u64, len
+/// u32, bytes)*`, little-endian; a name ending in `/` is a directory. Every byte outside the extents is zero.
+/// Panics on a malformed fixture: this is test-only input.
+pub fn load_fixture(bytes: &[u8]) -> std::sync::Arc<crate::storage::SimStorage> {
+    let sim = crate::storage::SimStorage::new();
+    let rest = std::cell::Cell::new(bytes);
+    let take = |n: usize| {
+        let (out, tail) = rest.get().split_at(n);
+        rest.set(tail);
+        out
+    };
+    let mut dirs = Vec::new();
+    while !rest.get().is_empty() {
+        let name_len = u16::from_le_bytes(take(2).try_into().unwrap()) as usize;
+        let name = std::str::from_utf8(take(name_len)).expect("fixture: a UTF-8 name").to_string();
+        let file_len = u64::from_le_bytes(take(8).try_into().unwrap());
+        let extents = u32::from_le_bytes(take(4).try_into().unwrap());
+        if let Some(dir) = name.strip_suffix('/') {
+            assert_eq!((file_len, extents), (0, 0), "fixture: directory {name} with contents");
+            sim.create_dir(Path::new(dir)).expect("fixture: create_dir");
+            dirs.push(dir.to_string());
+            continue;
+        }
+        let mut content = vec![0u8; usize::try_from(file_len).unwrap()];
+        for _ in 0..extents {
+            let offset = u64::from_le_bytes(take(8).try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(take(4).try_into().unwrap()) as usize;
+            content[offset..offset + len].copy_from_slice(take(len));
+        }
+        let file = sim.open(Path::new(&name), OpenMode::CreateNew).expect("fixture: create");
+        file.write_all_at(&content, 0).expect("fixture: write");
+        file.sync_data().expect("fixture: sync");
+    }
+    // Each directory and its parent, so every name is durable too.
+    for dir in &dirs {
+        let dir = Path::new(dir);
+        for d in [dir.parent().unwrap_or(dir), dir] {
+            sim.sync_dir(d).expect("fixture: sync_dir");
+        }
+    }
+    sim
 }
 
 /// A valid main frame for [`overwrite_main_frame`].
@@ -165,9 +226,14 @@ pub enum TestFrame<'a> {
         seq: u64,
         bytes: &'a [u8],
     },
-    /// A `Checkpoint` with every field 0. Its frame is as long as a record frame with a 56-byte payload.
+    /// A `Checkpoint` with every field 0. Its frame is as long as a record frame with a 64-byte payload (96 bytes).
     Checkpoint {
         generation: u64,
+    },
+    /// A `Withdrawn` frame (empty payload, 32 bytes).
+    Withdrawn {
+        generation: u64,
+        seq: u64,
     },
     /// A `ReapRef`. Its frame is as long as every other `ReapRef` frame.
     ReapRef {
@@ -196,6 +262,7 @@ pub fn overwrite_main_frame(
         TestFrame::Checkpoint { generation } => {
             MainFrame { generation, seq: 0, payload: Payload::Checkpoint(CheckpointState::default()) }
         }
+        TestFrame::Withdrawn { generation, seq } => MainFrame { generation, seq, payload: Payload::Withdrawn },
         TestFrame::ReapRef { generation, seq, reap_id, offset, len, expiry } => {
             let r = crate::format::frame::ReapRef { reap_id, offset, len, expiry };
             MainFrame { generation, seq, payload: Payload::ReapRef(r) }
@@ -216,7 +283,7 @@ mod tests {
     };
     use crate::format::generations::Generations;
     use crate::format::generations::mem::MemStorage;
-    use crate::format::header::{Activation, HEADER_LEN, SegmentHeader, SegmentKind};
+    use crate::format::header::{Activation, HEADER_LEN, HEADER_VERSION, SegmentHeader, SegmentKind};
     use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, segment_name, temp_name};
     use crate::storage::OpenMode;
 
@@ -225,6 +292,7 @@ mod tests {
     /// Writes a segment: header, the given frame bytes, then `zeros` zero bytes.
     fn write_segment(storage: &MemStorage, path: &Path, kind: SegmentKind, id: u64, frames: &[u8], zeros: usize) {
         let header = SegmentHeader {
+            version: HEADER_VERSION,
             kind,
             id,
             salt: SALT,
@@ -282,7 +350,7 @@ mod tests {
             ]
         );
         assert_eq!(frames[1].payload, b"hello");
-        assert_eq!(frames[0].payload.len(), 56);
+        assert_eq!(frames[0].payload.len(), 64);
         assert_eq!(frames[2].payload.len(), 16);
     }
 

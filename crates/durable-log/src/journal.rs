@@ -39,12 +39,20 @@ pub struct Journal {
 pub struct Info {
     /// The generation this open started.
     pub generation: Generation,
+    /// Whether this open was a clean open (spec 8).
+    pub opened_clean: bool,
     /// The filesystem type holding the journal, if known.
     pub fs_type: Option<String>,
     /// The class of that filesystem.
     pub fs_class: FsClass,
     /// Times the writer waited for a spare segment.
     pub spare_waits: u64,
+    /// Total time the writer waited for a spare segment.
+    pub spare_wait_time: Duration,
+    /// Main spare segments ready now.
+    pub main_spares_ready: usize,
+    /// Whether a reap spare segment is ready now.
+    pub reap_spare_ready: bool,
     /// Sync passes completed since open.
     pub syncs: u64,
     /// Append requests the writer finished since open.
@@ -80,6 +88,8 @@ pub(crate) struct Inner {
     pub dir: PathBuf,
     pub fs_type: Option<String>,
     pub fs_class: FsClass,
+    /// This open was a clean open (spec 8).
+    pub opened_clean: bool,
     /// Fed by the threads as they exit; holds `LOCK` until the last one is gone. Every `close` waits on it.
     pub exits: Arc<ThreadExits>,
     /// Shared with the reaper, which evicts handles of segments it removes.
@@ -157,9 +167,10 @@ impl Journal {
     }
 
     /// `append`, running `observer` on the writer thread with the assigned position before the reply. The observer
-    /// must be quick and must not block. If it panics, the record is refused with `ObserverPanicked` and takes no
-    /// position. Do not hand the position to another task until the append returns `Ok`: if the observer panics,
-    /// the next record takes that seq, and a barrier already waiting on it is then satisfied by that record. An
+    /// must be quick and must not block. If it panics, the record is not appended and the append returns
+    /// `ObserverPanicked` with the position. The position is burned: a `Withdrawn` frame takes it, no record ever
+    /// has it, and the next record gets the next one. Reads skip it as a gap, and a barrier on it completes once that
+    /// frame is durable, so a position the observer already stored or handed on never names another record. An
     /// observer whose drop panics fails the journal: an append refused after acceptance drops its observer unrun on
     /// the writer thread.
     pub async fn append_observed(
@@ -234,15 +245,19 @@ impl Journal {
         self.inner.shared.durable.borrow().durable
     }
 
-    /// The generation, the filesystem type and counters.
+    /// The generation, the filesystem type, the spares ready now and counters. No I/O.
     pub fn info(&self) -> Info {
         let inner = &self.inner;
         let c = &inner.shared.counters;
         Info {
             generation: inner.generation,
+            opened_clean: inner.opened_clean,
             fs_type: inner.fs_type.clone(),
             fs_class: inner.fs_class,
             spare_waits: c.spare_waits.load(Ordering::Relaxed),
+            spare_wait_time: Duration::from_nanos(c.spare_wait_nanos.load(Ordering::Relaxed)),
+            main_spares_ready: inner.main_preparer.ready_count(),
+            reap_spare_ready: inner.reap_preparer.as_ref().is_some_and(|p| p.ready_count() > 0),
             syncs: c.syncs.load(Ordering::Relaxed),
             appends: c.appends.load(Ordering::Relaxed),
             skipped_checkpoints: c.skipped_checkpoints.load(Ordering::Relaxed),
@@ -296,7 +311,7 @@ impl Inner {
                 dedicated = match reap.request_sized(size).await {
                     Ok(Ok(d)) => Some(d),
                     Ok(Err(SpareError::DiskFull)) => return Err(Error::NoSpace),
-                    Ok(Err(SpareError::Stopped)) | Err(_) => return Err(self.refusal()),
+                    Ok(Err(SpareError::Stopped | SpareError::Io(..))) | Err(_) => return Err(self.refusal()),
                 };
             }
         }

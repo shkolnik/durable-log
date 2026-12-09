@@ -1,0 +1,32 @@
+# v1 fixture reaped-after-mark: index len class status position
+tag 16
+0 44 durable visible g1.1
+1 287 reapable hidden g1.2
+2 73 reapable hidden g1.3
+3 186 durable visible g1.4
+4 211 reapable hidden g1.5
+5 273 reapable hidden g1.6
+6 245 durable visible g1.7
+7 26 reapable hidden g1.8
+8 161 reapable hidden g1.9
+9 243 durable visible g1.10
+10 9 reapable hidden g1.11
+11 139 reapable hidden g1.12
+12 49 durable visible g1.13
+13 300 reapable hidden g1.14
+14 20 reapable hidden g1.15
+15 25 durable visible g1.16
+16 0 reapable hidden g1.17
+17 100 reapable hidden g1.18
+18 230 durable visible g1.19
+19 49 reapable hidden g1.20
+20 180 reapable hidden g1.21
+21 156 durable visible g1.22
+22 62 reapable hidden g1.23
+23 209 reapable hidden g1.24
+24 86 durable visible g1.25
+25 47 reapable hidden g1.26
+26 113 reapable hidden g1.27
+27 289 durable visible g1.28
+28 236 reapable hidden g1.29
+29 121 reapable hidden g1.30

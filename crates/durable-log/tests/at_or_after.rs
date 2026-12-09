@@ -139,6 +139,14 @@ impl Fx {
         self.append(bytes(i, 50), Class::Reapable)
     }
 
+    /// An append whose observer panics: its position is withdrawn (R9).
+    fn withdrawn(&self, i: u64) -> Position {
+        match self.block(self.j().append_observed(bytes(i, 70), Class::Durable, |_| panic!("observer"))) {
+            Err(Error::ObserverPanicked { position }) => position,
+            other => panic!("an append whose observer panicked returned {other:?}"),
+        }
+    }
+
     fn wait_sleepers(&self) {
         wait_for("the clock threads to park", || self.clock.sleepers() == IDLE_SLEEPERS);
     }
@@ -443,6 +451,19 @@ fn at_or_after_in_gap_skips_forward() {
     let batch = fx.read(Start::AtOrAfter(r4), ALL);
     assert!(batch.records.is_empty());
     assert_eq!(batch.next, Start::After(r4));
+    // A withdrawn position (R9) is a gap too.
+    let w = fx.withdrawn(7);
+    let batch = fx.read(Start::AtOrAfter(w), ALL);
+    assert!(batch.records.is_empty());
+    assert_eq!(batch.next, Start::After(w));
+    let d3 = fx.durable(8);
+    for p in [r4, w] {
+        let batch = fx.read(Start::AtOrAfter(p), ALL);
+        assert_eq!(positions(&batch), vec![d3], "withdrawn {p:?}");
+        assert_eq!(batch.next, Start::After(d3), "withdrawn {p:?}");
+        let got = fx.follow_first(Start::AtOrAfter(p)).unwrap().expect("a batch");
+        assert_eq!(positions(&got), vec![d3], "follow withdrawn {p:?}");
+    }
     fx.close();
 }
 
@@ -464,6 +485,12 @@ fn at_or_after_equals_filtered_full_read() {
                 let len = if rng.random_bool(0.04) { 200 * KIB } else { rng.random_range(0..300) };
                 let p = if rng.random_bool(0.05) {
                     fx.block(fx.j().append_durable(bytes(i, len), class)).expect("append_durable")
+                } else if rng.random_bool(0.05) {
+                    // An observer that panics: a withdrawn position, issued but never read (R9).
+                    match fx.block(fx.j().append_observed(bytes(i, len), class, |_| panic!("observer"))) {
+                        Err(Error::ObserverPanicked { position }) => position,
+                        other => panic!("seed {seed}: {other:?}"),
+                    }
                 } else {
                     fx.append(bytes(i, len), class)
                 };

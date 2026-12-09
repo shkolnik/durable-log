@@ -32,7 +32,14 @@ fn main() -> ExitCode {
             show(s.last)
         );
     }
+    for (id, version) in &report.header_versions {
+        println!("header main id {id} version {version}");
+    }
     println!("certified {} last {}", show(report.certified), show(report.last));
+    println!(
+        "frames open-marks {} close-marks {} withdrawn {} trimmed {}",
+        report.open_marks, report.close_marks, report.withdrawn, report.trimmed
+    );
     for p in &report.problems {
         println!("problem {p}");
     }

@@ -93,6 +93,8 @@ pub(crate) enum InternalReply {
     NoRoom,
     /// A `Reaped` request that, once clamped, covers nothing new: no frame was written.
     Unchanged,
+    /// The writer has served the close request: nothing more is written (spec 12).
+    Closed,
 }
 
 /// Reap segment ids and what the writer, the preparer and the reaper know about them (spec 9). Held for
@@ -218,6 +220,14 @@ impl WriterHandle {
         true
     }
 
+    /// A check whether a `Reaped` request waits in its slot (tests of the close rule, spec 12). It holds the slots
+    /// only, not the channel, so it never keeps the writer's channel open.
+    #[cfg(feature = "fault-injection")]
+    pub fn reaped_pending_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let slots = self.slots.clone();
+        move || lock(&slots).reaped.is_some()
+    }
+
     /// False if the writer is gone.
     pub fn send(&self, msg: WriterMsg) -> bool {
         self.tx.send(msg).is_ok()
@@ -259,8 +269,8 @@ pub(crate) struct Shared {
     pub certify_wanted: AtomicBool,
     /// The highest seq of this generation offered to an observer, stored by the writer before it calls the observer.
     /// The observer may hand the position to a barrier before the record is visible; it is issued, not unknown. If
-    /// the observer panics, the writer puts the old value back: the seq goes to the next record. A barrier that
-    /// started before the panic is not told; it is satisfied by the next record (documented on `append_observed`).
+    /// the observer panics, the value stays: the position is burned by a `Withdrawn` frame (R9, spec 6.2 step 3),
+    /// and a barrier on it completes when that frame is durable.
     pub offered: AtomicU64,
     /// The preparer reported the disk full for main spares; admission refuses with `NoSpace` (spec 6.3).
     pub main_full: AtomicBool,
@@ -271,6 +281,13 @@ pub(crate) struct Shared {
     pub sync_done: AtomicBool,
     /// Monotonic nanos of the last `Checkpoint` the writer wrote; 0 = none yet (R13).
     pub last_checkpoint_at: AtomicU64,
+    /// Set when the writer has served the close request, whether or not it wrote the close mark (spec 12).
+    pub close_served: AtomicBool,
+    /// Set by the writer under the lifecycle lock when it commits to the close mark (`commit_to_close_mark`). From
+    /// then on a failure of a thread that writes no main segment (a preparer, the reaper) is not a journal failure
+    /// (spec 12): it is kept here, and used only if the close mark then cannot be written because of it.
+    closing_mark: AtomicBool,
+    late_failure: Mutex<Option<Arc<FailCause>>>,
     pub counters: Counters,
 }
 
@@ -280,6 +297,8 @@ pub(crate) struct Counters {
     pub syncs: AtomicU64,
     pub appends: AtomicU64,
     pub spare_waits: AtomicU64,
+    /// Total time the writer waited for a spare (R8).
+    pub spare_wait_nanos: AtomicU64,
     pub skipped_checkpoints: AtomicU64,
     /// Sync pass time (R16), from the capture to the end of the pass's last `sync_data`.
     pub sync_nanos_total: AtomicU64,
@@ -371,6 +390,9 @@ impl Shared {
             drained: AtomicBool::new(false),
             sync_done: AtomicBool::new(false),
             last_checkpoint_at: AtomicU64::new(0),
+            close_served: AtomicBool::new(false),
+            closing_mark: AtomicBool::new(false),
+            late_failure: Mutex::new(None),
             counters: Counters::default(),
         })
     }
@@ -378,10 +400,26 @@ impl Shared {
     /// First call wins: sets `Lifecycle::Failed` and `durable.failed`. Never cleared. Wakes internal waiters and the
     /// sync thread, which exits.
     pub fn fail(&self, cause: FailCause) {
-        let cause = Arc::new(cause);
+        self.fail_with(Arc::new(cause), false);
+    }
+
+    /// `fail` for a thread that writes no main segment (a preparer, the reaper). After the writer committed to the
+    /// close mark, the failure is kept for the writer and the journal does not fail: every record is certified by
+    /// then, and the next open removes the temporary files (spec 12).
+    pub fn fail_helper(&self, cause: FailCause) {
+        self.fail_with(Arc::new(cause), true);
+    }
+
+    fn fail_with(&self, cause: Arc<FailCause>, helper: bool) {
         {
             let mut lifecycle = lock(&self.lifecycle);
             if matches!(*lifecycle, Lifecycle::Failed(_)) {
+                return;
+            }
+            // Read under the lifecycle lock, as `commit_to_close_mark` sets it: either the writer saw this failure
+            // and writes no mark, or this sees the flag.
+            if helper && self.closing_mark.load(std::sync::atomic::Ordering::SeqCst) {
+                lock(&self.late_failure).get_or_insert(cause);
                 return;
             }
             *lifecycle = Lifecycle::Failed(cause.clone());
@@ -394,6 +432,24 @@ impl Shared {
         self.wake_waiters();
         self.sync_kick.kick();
         self.reaper_kick.kick();
+    }
+
+    /// The writer commits to the close mark: false if the journal already failed (it then writes no mark). From
+    /// here on `fail_helper` does not fail the journal.
+    pub fn commit_to_close_mark(&self) -> bool {
+        let lifecycle = lock(&self.lifecycle);
+        if matches!(*lifecycle, Lifecycle::Failed(_)) {
+            return false;
+        }
+        self.closing_mark.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// The writer could not write the close mark because a preparer stopped: fails the journal with the failure
+    /// that preparer reported after `commit_to_close_mark`, else with `cause`.
+    pub fn fail_after_commit(&self, cause: FailCause) {
+        let late = lock(&self.late_failure).take();
+        self.fail_with(late.unwrap_or_else(|| Arc::new(cause)), false);
     }
 
     /// Wakes barrier and internal waiters so they re-read the lifecycle (after `Closed` or `Failed` is set).

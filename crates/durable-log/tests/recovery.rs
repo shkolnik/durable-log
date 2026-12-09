@@ -24,10 +24,10 @@ const KIB: usize = 1 << 10;
 const DIR: &str = "/j";
 /// A 200 KiB record's frame: `align8(28 + 200 KiB)`.
 const BIG_FRAME: u64 = 204_832;
-/// Where segment 1's records start: header (64) and `GenerationStart` (120).
-const SEG1_DATA: u64 = 184;
-/// Where a later segment's records start: header (64) and the opening `Checkpoint` (88).
-const SEG_DATA: u64 = 152;
+/// Where segment 1's records start: header (64) and `GenerationStart` (136).
+const SEG1_DATA: u64 = 200;
+/// Where a later segment's records start: header (64) and the opening `Checkpoint` (96).
+const SEG_DATA: u64 = 160;
 
 fn dir() -> &'static Path {
     Path::new(DIR)
@@ -257,19 +257,21 @@ fn clean_close_reopen_continues() {
         acked.insert(fx.append(b.clone()), b);
     }
     fx.close().unwrap();
+    // R6: a clean open continues the generation and the seq.
     fx.reopen(Options::default()).unwrap();
-    assert_eq!(fx.generation(), 2);
-    assert_eq!(fx.j().durable(), Some(pos("g1.10")), "recovery certified the old records");
+    assert!(fx.j().info().opened_clean);
+    assert_eq!(fx.generation(), 1);
+    assert_eq!(fx.j().durable(), Some(pos("g1.10")), "the close certified the old records");
     let p = fx.append_durable(record(1, 10));
-    assert_eq!(p, pos("g2.11"));
+    assert_eq!(p, pos("g1.11"));
     for old in acked.keys() {
         fx.block(fx.j().wait_durable(*old)).unwrap();
     }
     assert_has(&fx.records(), &acked, "after reopen");
     fx.close().unwrap();
     fx.reopen(Options::default()).unwrap();
-    assert_eq!(fx.generation(), 3);
-    assert_eq!(fx.append(record(1, 11)), pos("g3.12"));
+    assert_eq!(fx.generation(), 1);
+    assert_eq!(fx.append(record(1, 11)), pos("g1.12"));
     fx.close().unwrap();
 }
 
@@ -372,7 +374,7 @@ fn torn_tail_is_zeroed_and_rollover_stays_healthy() {
     let certified = fx.append_durable(big(3));
     assert_eq!(certified, pos("g1.4"));
     // The barrier's Checkpoint ends here.
-    let e = SEG1_DATA + 4 * BIG_FRAME + 88;
+    let e = SEG1_DATA + 4 * BIG_FRAME + 96;
     // 4 KiB records reaching almost to the end of segment 1, never synced.
     for i in 0..50 {
         fx.append(vec![i as u8 + 1; 4 * KIB]);
@@ -383,7 +385,7 @@ fn torn_tail_is_zeroed_and_rollover_stays_healthy() {
     fx.forge(&seg_path(1), hole, &[0u8; 512]);
     fx.reopen(small_segments()).unwrap();
     assert_eq!(fx.generation(), 2);
-    let gs_end = e + 120;
+    let gs_end = e + 136;
     // Two 200 KiB records: the first ends before the stale frames end; the second rolls over.
     assert_eq!(fx.append(big(10)), pos("g2.5"));
     let p = fx.append_durable(big(11));
@@ -627,7 +629,8 @@ fn unfinished_create_is_reinitialized() {
             let threads = env.threads.clone();
             bounded(move || threads.wait_all_exited());
             let again = Journal::open_with(DIR, options.clone(), &env).unwrap();
-            assert_eq!(again.info().generation.get(), expect + 1);
+            // R6: a clean close and reopen keep the generation.
+            assert_eq!(again.info().generation.get(), expect);
             rt.block_on(again.close()).unwrap();
         }
         assert!(finished, "open never got past the crash points");
@@ -656,7 +659,7 @@ fn unfinished_create_never_removes_unknown_segments() {
     let salt = 0x51;
     let cases: [(&str, &str, Vec<u8>); 5] = [
         ("damaged main header", "main", seg_file(&[0xAB; 64], 4096)),
-        ("newer main format", "main", seg_file(&seg_header(1, 1, salt, 2, 0), 4096)),
+        ("newer main format", "main", seg_file(&seg_header(1, 1, salt, 3, 0), 4096)),
         ("short main file", "main", vec![0u8; 10]),
         ("damaged reap header", "reap", seg_file(&[0xCD; 64], 4096)),
         ("activated reap segment", "reap", seg_file(&seg_header(2, 1, salt, 1, 1), 4096)),
@@ -705,12 +708,13 @@ fn foreign_directory_gets_no_lock_file() {
 #[test]
 fn generations_failed_sync_then_reopen() {
     let mut fx = create(17, small_segments());
-    fx.close().unwrap();
+    // R6: a clean reopen keeps the generation, so each new one comes from a kill.
+    fx.kill();
     // Generations 1-14: the next entry is the last one in the file's first sector, the one after starts the next.
     for g in 2..=14 {
         fx.reopen(small_segments()).unwrap();
         assert_eq!(fx.generation(), g);
-        fx.close().unwrap();
+        fx.kill();
     }
     // Open 15 fails syncing its table entry: the sector is left clean in the cache but old on disk.
     fx.env.failpoints.set("recovery.after_sync", FailAction::Hold, 0);
@@ -719,7 +723,8 @@ fn generations_failed_sync_then_reopen() {
         let env = env.clone();
         move || Journal::open_with(DIR, small_segments(), &env).map(drop)
     });
-    fx.env.failpoints.wait_until_held("recovery.after_sync");
+    let fp = fx.env.failpoints.clone();
+    bounded(move || fp.wait_until_held("recovery.after_sync"));
     fx.sim.fail_next(SimOp::SyncData, "generations", std::io::ErrorKind::Other);
     fx.env.failpoints.release("recovery.after_sync");
     let r = opening.join().unwrap();
@@ -727,13 +732,13 @@ fn generations_failed_sync_then_reopen() {
     fx.wait_threads();
     fx.reopen(small_segments()).unwrap();
     assert_eq!(fx.generation(), 16);
-    fx.close().unwrap();
+    // R6: a power loss, not a close, so the next open is a crash open.
+    fx.power_loss(17);
     // What is on disk now holds every entry.
     let snapshot = fx.sim.disk_snapshot();
     let on_disk = inspect_with(DIR, &fx.env.after_crash(&snapshot)).unwrap();
     let gens: Vec<u64> = on_disk.generations.iter().map(|(g, _)| g.get()).collect();
     assert_eq!(gens, (1..=16).collect::<Vec<_>>());
-    fx.power_loss(17);
     fx.reopen(small_segments()).unwrap();
     assert_eq!(fx.generation(), 17);
     fx.close().unwrap();
@@ -778,17 +783,19 @@ fn crash_during_recovery_then_recover() {
 fn generation_never_reused() {
     let mut fx = create(21, Options::default());
     fx.append(record(21, 0));
-    fx.close().unwrap();
+    // R6: a kill, so the reopen is a crash open that writes a table entry.
+    fx.kill();
     // Crash after the table entry, before `GenerationStart`: its write fails.
     fx.env.failpoints.set("recovery.after_sync", FailAction::Hold, 0);
     let env = fx.env.after_crash(&fx.sim);
     let opening = thread::spawn(move || Journal::open_with(DIR, Options::default(), &env).map(drop));
-    fx.env.failpoints.wait_until_held("recovery.after_sync");
+    let fp = fx.env.failpoints.clone();
+    bounded(move || fp.wait_until_held("recovery.after_sync"));
     fx.sim.fail_next(SimOp::Write, "00000000000000000001.seg", std::io::ErrorKind::Other);
     fx.env.failpoints.release("recovery.after_sync");
     assert!(opening.join().unwrap().is_err());
     fx.wait_threads();
-    let report = inspect_with(DIR, &fx.env).unwrap();
+    let report = inspect_with(DIR, &fx.env.after_crash(&fx.sim)).unwrap();
     assert_eq!(report.generations.last().unwrap().0.get(), 2, "the table entry is there");
     fx.reopen(Options::default()).unwrap();
     assert_eq!(fx.generation(), 3);
@@ -805,7 +812,8 @@ fn generation_seen_only_after_e_is_not_reused() {
     for i in 0..3 {
         fx.append(record(27, i));
     }
-    fx.close().unwrap();
+    // R6: a kill, so the reopen starts generation 2.
+    fx.kill();
     fx.reopen(Options::default()).unwrap();
     assert_eq!(fx.generation(), 2);
     // No barrier, no tick, no size trigger: no Checkpoint follows the `GenerationStart`.
@@ -882,15 +890,25 @@ fn reopen_reads_bounded() {
 
 #[test]
 fn open_on_full_disk_is_nospace() {
-    let mut fx = create(24, small_segments());
+    // No spare: spare 2's fill (the first one: R8, the open takes no spare) fails on a full disk. With one ready, the
+    // close mark would go behind its opening `Checkpoint` instead of into the reserve (spec 5.2), and the reopen
+    // would not need a new segment.
+    let (env, sim, clock) = TestEnv::sim(24);
+    env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
+    let journal = Journal::open_with(DIR, small_segments(), &env).expect("create");
+    let mut fx = Fx { seed: 24, env, sim, clock, rt: rt(), journal: Some(journal) };
+    let fp = fx.env.failpoints.clone();
+    bounded(move || fp.wait_until_held("preparer.after_fill"));
+    fx.sim.fail_next(SimOp::SyncData, "00000000000000000002.seg.tmp", std::io::ErrorKind::StorageFull);
+    fx.env.failpoints.release("preparer.after_fill");
     // Fill segment 1's data area exactly: nothing but the reserved tail is left.
     for i in 0..15u8 {
         fx.append(vec![i; 65_536 - 28]);
     }
-    let last = fx.append(vec![99; 65_216 - 28]);
+    let last = fx.append(vec![99; 65_144 - 28]);
     assert_eq!(last, pos("g1.16"));
     fx.close().unwrap();
-    assert_eq!(fx.frames().last().unwrap().offset, MIB as u64 - 136, "close wrote its Checkpoint in the tail");
+    assert_eq!(fx.frames().last().unwrap().offset, MIB as u64 - 192, "close wrote its Checkpoint in the tail");
     fx.sim.fail_while(SimOp::Create, "/main/", std::io::ErrorKind::StorageFull);
     let r = fx.reopen(small_segments());
     assert!(matches!(r, Err(Error::NoSpace)), "{:?}", r.err());
@@ -900,7 +918,9 @@ fn open_on_full_disk_is_nospace() {
     assert_eq!(report.certified, Some(last));
     fx.sim.clear_faults();
     fx.reopen(small_segments()).unwrap();
-    assert_eq!(fx.append(record(24, 0)), pos("g3.17"));
+    // R6: the failed open was a clean one (C7: NoSpace) and wrote no table entry; this one continues generation 1.
+    assert!(fx.j().info().opened_clean);
+    assert_eq!(fx.append(record(24, 0)), pos("g1.17"));
     fx.close().unwrap();
 }
 
@@ -1001,17 +1021,19 @@ fn real_storage_reopen_and_inspect() {
     let j = Journal::open(&dir, options.clone()).unwrap();
     let p = rt.block_on(j.append_durable(b"one".to_vec(), Class::Durable)).unwrap();
     rt.block_on(j.close()).unwrap();
+    // R6: the clean reopen keeps generation 1 and adds no table entry.
     let j = Journal::open(&dir, options.clone()).unwrap();
-    assert_eq!(j.info().generation.get(), 2);
+    assert!(j.info().opened_clean);
+    assert_eq!(j.info().generation.get(), 1);
     rt.block_on(j.wait_durable(p)).unwrap();
     let q = rt.block_on(j.append_durable(b"two".to_vec(), Class::Durable)).unwrap();
-    assert_eq!(q, pos("g2.2"));
+    assert_eq!(q, pos("g1.2"));
     rt.block_on(j.close()).unwrap();
     let report = durable_log::inspect(&dir).unwrap();
     assert_eq!(report.last, Some(q));
     assert_eq!(report.certified, Some(q));
     assert!(report.problems.is_empty(), "{:?}", report.problems);
-    assert_eq!(report.generations.len(), 2);
+    assert_eq!(report.generations.len(), 1);
 }
 
 /// Gate 3 review M1. A torn tail is on disk; the first open's sync of the zeroed tail fails, so the zeros are clean
@@ -1056,13 +1078,15 @@ fn failed_tail_zeroing_sync_then_power_loss_opens() {
 fn generation_start_lost_after_spare_activation() {
     let mut fx = create(901, small_segments());
     let a = fx.append(vec![1u8; 524_100]);
-    // E lies in the last bytes of segment 1: the next `GenerationStart` must go to a new spare.
-    let b = fx.append_durable(vec![2u8; 524_000]);
+    // E lies in the last bytes of segment 1: the next `GenerationStart` must go to a new spare. The data area keeps
+    // 128 bytes after b, so the sync's `Checkpoint` (96) still fits there (spec 5.2).
+    let b = fx.append_durable(vec![2u8; 523_896]);
     fx.kill();
     fx.env.failpoints.set("open.after_activate", FailAction::Hold, 0);
     let env = fx.env.after_crash(&fx.sim);
     let opening = thread::spawn(move || Journal::open_with(DIR, small_segments(), &env).map(drop));
-    fx.env.failpoints.wait_until_held("open.after_activate");
+    let fp = fx.env.failpoints.clone();
+    bounded(move || fp.wait_until_held("open.after_activate"));
     fx.sim.kill();
     fx.env.failpoints.release("open.after_activate");
     assert!(opening.join().unwrap().is_err());
@@ -1100,7 +1124,7 @@ fn generation_start_in_new_spare_crash_sweep() {
         loop {
             let mut fx = create(900, small_segments());
             let a = fx.append(vec![1u8; 524_100]);
-            let b = fx.append_durable(vec![2u8; 524_000]);
+            let b = fx.append_durable(vec![2u8; 523_896]);
             fx.kill();
             fx.sim.crash_at_op(n, if power_loss { Crash::PowerLoss(n) } else { Crash::Kill });
             let r = fx.reopen(small_segments());

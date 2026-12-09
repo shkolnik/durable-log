@@ -12,11 +12,13 @@ use std::time::{Duration, Instant};
 
 use durable_log::testing::{ScannedFrame, ScannedKind, TestFrame, overwrite_main_frame, reap_bodies, scan_main};
 use durable_log::{
-    Class, Clock, Error, FailAction, Journal, Limits, OpenMode, Options, Position, Record, SimOp, SimStorage, Start,
-    Storage, TestClock, TestEnv, inspect_with,
+    Class, Clock, Error, FailAction, Journal, Limits, OpenMode, Options, Position, Prefill, Record, SimOp, SimStorage,
+    Start, Storage, TestClock, TestEnv, inspect_with,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+
+mod support;
 
 /// Hang guard only: turns a hang into a failure. Never a timing assertion.
 const HANG: Duration = Duration::from_secs(60);
@@ -521,10 +523,11 @@ fn reaped_through_survives_long_idle_history() {
             fx.append(bytes(10 + i, 64 * KIB), Class::Durable);
         }
     }
-    fx.close();
+    // R6: kills, not closes, so each reopen is a crash open that writes a `GenerationStart`.
+    fx.kill();
     for _ in 0..3 {
         fx.reopen();
-        fx.close();
+        fx.kill();
     }
     let frames = fx.cache_frames();
     // Recovery's walk starts at the segment the last segment's opening `Checkpoint` certifies into: past the
@@ -1108,5 +1111,59 @@ fn stale_close_mark_then_kill_still_bumps() {
     fx.reopen_with(o);
     assert_eq!(fx.positions(), vec![d], "an expired record came back: a stale close mark was read as a clean close");
     assert!(fx.read_all().iter().all(|x| x.position != r));
+    fx.close();
+}
+
+/// The crash driver's seed 19250 (a race in which storage call the kill hit): a kill cut a reapable append after
+/// the activation of its reap segment and its body were written, before its `ReapRef` was. Nothing had synced that
+/// segment, and nothing would: the crash open kept it, activated in the page cache only, and the next run neither
+/// wrote to it nor synced it. A clean close and a power loss then kept a body sector and lost the header's, so the
+/// segment read as a spare with a stale body in it, and the clean open kept it as its reap spare (C6). Spec 8.8: the
+/// crash open deletes a reap segment activated above the certified position that no accepted `ReapRef` names.
+/// Here a failed main write stands in for the kill at that call, so every run reaches the same state, and the power
+/// loss is built by hand: the first sector of each reap segment goes back to its bytes on disk, and the rest of the
+/// page cache reaches the disk.
+#[test]
+fn orphan_reap_activation_is_deleted_at_crash_open() {
+    let marker = b"ORPHAN-BODY-MARKER-5d1f3a77c2e0".to_vec();
+    // The marker lies past the first sector of the segment, so the power loss below keeps it.
+    let body = [bytes(1, 600), marker.clone(), bytes(2, 300)].concat();
+    let mut fx = open(22);
+    let d = fx.durable(bytes(1, 64));
+    // A sync pass woken by the writer holds after its capture, so nothing syncs the segment before the kill.
+    fx.env.failpoints.set("sync.after_capture", FailAction::Hold, 0);
+    // The activation of spare 1 and the body reach the page cache; the write of the `ReapRef` fails.
+    fx.sim.fail_next(SimOp::Write, "/j/main/", std::io::ErrorKind::Other);
+    assert!(fx.block(fx.j().append(body, Class::Reapable)).is_err(), "the main write did not fail");
+    fx.sim.kill();
+    fx.env.failpoints.release("sync.after_capture");
+    // Scan only once the threads are stopped: a preparer can rename a temporary file between the list and the open.
+    fx.drop_journal();
+    assert_eq!(holding(&*fx.sim, &marker), vec![reap_path(1)]);
+    assert_eq!(holding(&*fx.sim.disk_snapshot(), &marker), Vec::<PathBuf>::new(), "the body was synced");
+    // No reap spare is ready at the close, as in the driver's run, where the close stopped the preparer mid-fill:
+    // the clean open then has no other spare to keep.
+    let mut explicit = options();
+    explicit.prefill = Prefill::Explicit;
+    fx.reopen_with(explicit.clone());
+    assert_eq!(fx.positions(), vec![d]);
+    let d2 = fx.durable(bytes(2, 64));
+    fx.close();
+    // A power loss after the clean close: each reap segment's first sector as on disk, the rest as in the cache.
+    fx.sim.kill();
+    for id in fx.reap_files() {
+        let path = reap_path(id);
+        let disk = fx.sim.read_disk(&path).unwrap_or_default();
+        let sector = disk.len().min(512);
+        write_cache(&fx.sim, &path, 0, &disk[..sector]);
+        fx.sim.open(&path, OpenMode::ReadWrite).unwrap().sync_data().unwrap();
+    }
+    fx.reopen_with(explicit);
+    assert!(fx.j().info().opened_clean, "the close returned Ok, so the open is clean");
+    assert_eq!(fx.positions(), vec![d, d2]);
+    if let Err(msg) = support::tail_is_zero(&*fx.sim.disk_snapshot(), Path::new(DIR)) {
+        panic!("after the clean open, on disk: {msg}");
+    }
+    assert_eq!(holding(&*fx.sim, &marker), Vec::<PathBuf>::new(), "the orphan body is still in a file");
     fx.close();
 }

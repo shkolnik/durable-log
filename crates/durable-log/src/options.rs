@@ -35,6 +35,8 @@ pub struct Options {
     pub reap_interval: Duration,
     /// Segments of each kind kept prepared ahead of the writer. Default 1; at least 1.
     pub spare_segments: usize,
+    /// When the spare segments are filled with zeros. Default `Background`.
+    pub prefill: Prefill,
     /// Read file handles kept open. Default 32; at least 4.
     pub open_files: usize,
     /// Segments whose sparse read index stays in memory (about 8 KiB each). Default 16; 0 keeps none.
@@ -61,6 +63,7 @@ impl Default for Options {
             reap_roll: None,
             reap_interval: Duration::from_secs(30),
             spare_segments: 1,
+            prefill: Prefill::Background,
             open_files: 32,
             index_cache_segments: 16,
             allow_network_fs: false,
@@ -69,8 +72,25 @@ impl Default for Options {
     }
 }
 
+/// When the journal pays for filling its spare segments with zeros (spec 6.3).
+#[non_exhaustive]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Prefill {
+    /// A background thread fills spares whenever fewer than `spare_segments` are ready: after open and after each
+    /// rollover. `open` does not wait for it.
+    #[default]
+    Background,
+    /// As `Background`, and `open` returns only once the spares are ready.
+    OnOpen,
+    /// Spares are filled only by `Journal::prepare`, or when an append needs a spare and none is ready.
+    Explicit,
+}
+
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
+
+/// The size of a short segment: the first segment of a new journal, and a segment an open has to make (spec 5.2).
+pub(crate) const SHORT_SEGMENT: u64 = MIB;
 
 /// Returns `InvalidOptions(msg)` unless `ok`.
 fn check(ok: bool, msg: &str) -> Result<()> {
@@ -143,6 +163,7 @@ mod tests {
         assert_eq!(o.reap_roll, None);
         assert_eq!(o.reap_interval, Duration::from_secs(30));
         assert_eq!(o.spare_segments, 1);
+        assert_eq!(o.prefill, Prefill::Background);
         assert_eq!(o.open_files, 32);
         assert_eq!(o.index_cache_segments, 16);
         o.validate().unwrap();

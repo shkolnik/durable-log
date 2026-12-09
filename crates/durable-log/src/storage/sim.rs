@@ -81,6 +81,8 @@ struct Fault {
     path: String,
     kind: io::ErrorKind,
     once: bool,
+    /// The call's path must equal `path`, not just contain it.
+    exact: bool,
 }
 
 #[derive(Default)]
@@ -240,10 +242,13 @@ impl Model {
             }
             self.crash = Some((n - 1, then));
         }
-        let hit = self
-            .faults
-            .iter()
-            .position(|f| ops.contains(&f.op) && paths.iter().any(|p| p.to_string_lossy().contains(f.path.as_str())));
+        let hit = self.faults.iter().position(|f| {
+            ops.contains(&f.op)
+                && paths.iter().any(|p| {
+                    let p = p.to_string_lossy();
+                    if f.exact { p == f.path } else { p.contains(f.path.as_str()) }
+                })
+        });
         if let Some(i) = hit {
             let kind = self.faults[i].kind;
             if self.faults[i].once {
@@ -475,11 +480,17 @@ impl SimStorage {
     }
     /// One shot.
     pub fn fail_next(&self, op: SimOp, path_contains: &str, kind: io::ErrorKind) {
-        self.m().faults.push(Fault { op, path: path_contains.to_string(), kind, once: true });
+        self.m().faults.push(Fault { op, path: path_contains.to_string(), kind, once: true, exact: false });
+    }
+    /// One shot, on a call whose path is exactly `path`. The open of a directory for its sync
+    /// (`open_and_sync_dir`) is an `Open` call on the directory's path.
+    pub fn fail_next_at(&self, op: SimOp, path: &Path, kind: io::ErrorKind) {
+        let path = norm(path).to_string_lossy().into_owned();
+        self.m().faults.push(Fault { op, path, kind, once: true, exact: true });
     }
     /// Until `clear_faults`.
     pub fn fail_while(&self, op: SimOp, path_contains: &str, kind: io::ErrorKind) {
-        self.m().faults.push(Fault { op, path: path_contains.to_string(), kind, once: false });
+        self.m().faults.push(Fault { op, path: path_contains.to_string(), kind, once: false, exact: false });
     }
     pub fn clear_faults(&self) {
         let mut m = self.m();
@@ -572,6 +583,9 @@ impl Storage for SimStorage {
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.root.sync_dir(dir)
+    }
+    fn open_and_sync_dir(&self, dir: &Path) -> io::Result<io::Result<()>> {
+        self.root.open_and_sync_dir(dir)
     }
     fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
         self.root.try_lock(path)
@@ -690,6 +704,18 @@ impl Storage for SimSession {
             apply(&mut m.durable, op);
         }
         Ok(())
+    }
+    /// An `Open` call on `dir` (a counted call of its own), then `sync_dir`.
+    fn open_and_sync_dir(&self, dir: &Path) -> io::Result<io::Result<()>> {
+        let p = norm(dir);
+        {
+            let mut m = lock(&self.model);
+            if let Some(e) = m.begin(format!("open_dir {}", p.display()), &[SimOp::Open], &[&p], self.epoch, None)? {
+                return Err(e);
+            }
+            m.dir(&p)?;
+        }
+        Ok(self.sync_dir(dir))
     }
     fn try_lock(&self, path: &Path) -> io::Result<Box<dyn LockGuard>> {
         let p = norm(path);

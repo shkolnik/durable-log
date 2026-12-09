@@ -8,7 +8,7 @@ use crate::format::frame::{FRAME_HEAD, HeadParse, check_frame, frame_len, parse_
 use crate::format::header::{HEADER_LEN, HeaderParse, SegmentHeader, SegmentKind};
 use crate::format::names::{GENERATIONS, MAIN_DIR, REAP_DIR, SegName, parse_segment_name};
 use crate::position::{Generation, Position};
-use crate::recovery::{Mode, recover};
+use crate::recovery::{Mode, TailState, recover};
 use crate::storage::OpenMode;
 
 /// What the inspector found in a journal directory.
@@ -24,6 +24,22 @@ pub struct InspectReport {
     pub last: Option<Position>,
     /// Damage, leftovers and inconsistencies, one line each, with path and byte offset.
     pub problems: Vec<String>,
+    /// `(id, version)` of every main segment with a valid header: the format version of the build that prepared
+    /// the file (1 for v1, 2 for this revision).
+    pub header_versions: Vec<(u64, u16)>,
+    /// Open marks (`Checkpoint` frames with seq 2) in the valid prefix.
+    pub open_marks: u64,
+    /// Close marks (`Checkpoint` frames with seq 1) in the valid prefix.
+    pub close_marks: u64,
+    /// `Withdrawn` frames in the valid prefix: positions given to an observer that panicked.
+    pub withdrawn: u64,
+    /// `Trimmed` frames in the valid prefix.
+    pub trimmed: u64,
+    /// How the last run stopped, as the next open would decide (spec 8, "Clean or crash"): `"clean"` (the next
+    /// open continues the generation) or `"crash"` (it starts a new one).
+    pub state: &'static str,
+    /// For `"crash"`, the first of the conditions a to e that does not hold, named by its letter and a few words.
+    pub crash_reason: Option<&'static str>,
 }
 
 /// One segment file.
@@ -66,6 +82,11 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
         return Err(Error::UnsupportedFormat { path: dir.to_path_buf(), detail: "no generations file".into() });
     }
     let rec = recover(env, dir, Mode::Inspect)?;
+    let (state, crash_reason) = match rec.tail {
+        TailState::Clean => ("clean", None),
+        TailState::Crash(reason) => ("crash", Some(reason.as_str())),
+    };
+    let header_versions = rec.segments.iter().filter_map(|s| Some((s.id, s.version?))).collect();
     let mut segments: Vec<SegmentReport> = rec
         .segments
         .into_iter()
@@ -88,6 +109,13 @@ fn inspect_env(dir: &Path, env: &Env) -> Result<InspectReport> {
         certified,
         last: rec.last,
         problems: rec.problems,
+        header_versions,
+        open_marks: rec.counts.open_marks,
+        close_marks: rec.counts.close_marks,
+        withdrawn: rec.counts.withdrawn,
+        trimmed: rec.counts.trimmed,
+        state,
+        crash_reason,
     })
 }
 

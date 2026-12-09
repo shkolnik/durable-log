@@ -742,8 +742,9 @@ handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `
   that does not fit takes the next step of the order.
 - The close request: the writer serves the waiting `Reaped` request first and writes the close mark last. The mark
   is never an opening frame: after a rollover it is the second frame. With neither room nor a ready spare the
-  writer asks `request_short()` and waits for it, serving the priority slot as in a spare wait; `DiskFull` leaves
-  the close without its mark. It then sets `close_served`, written or not, and answers every later internal request
+  writer asks `request_short()` and waits for it; `DiskFull` leaves the close without its mark. (As built, the wait
+  is a blocking `recv` that serves no slot. That is safe: the sync thread waits for this reply, the reaper's request
+  was served first, and a preparer that stops answers `Stopped`, so the wait always ends.) It then sets `close_served`, written or not, and answers every later internal request
   `Closed` without writing. The reaper takes `Closed` as "stop" and unlinks nothing.
 - The writer leaves a short segment at the first frame that does not fit, for a full-size spare. It hits
   `writer.before_spare_wait` after `wait_ready` returned "not ready" and before it blocks, and adds the time it
@@ -774,7 +775,9 @@ handling only), `src/inspect.rs`, `examples/inspect.rs`, `tests/fixtures/v1/`, `
     without; reserve used) give data area, next segment behind its opening `Checkpoint`, reserve, `NoRoom`.
   - `v1_full_segment_after_upgrade_defers_internal_frames` (fixture `full-segment`): with a spare the `Reaped` frame
     lands in the next segment; without one the `Checkpoint` is counted as skipped, the reaper retries, and `close`
-    leaves no mark. The scan shows no frame that crosses the end of the data area or the end of the file.
+    leaves no mark. The scan shows no frame that crosses the end of the file. (Not the end of the data area: in the
+    v1-full segment v1's frames already run past it. The reserve split bounds the overrun: a frame that starts in
+    the data area and does not fit it goes into its reserve part, or elsewhere.)
   - `nothing_is_written_after_the_close_mark`: after `close` the mark is the last non-zero byte of its segment in
     the cache and on the disk model. With the writer held at `close.before_mark` a reaper pass is started: its
     `Reaped` frame lies in front of the mark. Held at `close.after_mark`: the pass gets `Closed`, unlinks nothing,
@@ -883,8 +886,12 @@ its reason); tests `tests/clean_open.rs`.
     reopen, power loss: the journal opens and holds every barrier record.
   - `failed_zero_sync_after_a_close_mark_leaves_no_stale_byte`: four variants (a torn open mark, a torn
     `GenerationStart`, and fixtures `torn-generation-start` and `reaped-after-mark`), each also with the second
-    sector kept and the first dropped; the crash open's zeroing sync fails; the reopen in the same boot is clean;
-    then the disk model is zero above the frontier, and a power loss with another open loses nothing.
+    sector kept and the first dropped; the crash open's zeroing sync fails; then the reopen in the same boot.
+    It is clean for the forged open mark and the forged `GenerationStart` (no table entry was written for it). A
+    torn `GenerationStart` that a real open wrote is never followed by a clean open: that open appended the table
+    entry first, so condition d fails (fixture `torn-generation-start`). Fixture `reaped-after-mark` reopens clean
+    only when the frame crosses a sector and only its second sector is kept. In every variant the disk model is
+    then zero above the frontier, and a power loss with another open loses nothing.
   - `nonzero_probe_makes_it_a_crash_state`; `activated_later_segment_makes_it_a_crash_state`;
     `torn_table_entry_makes_it_a_crash_state`: `inspect` names reason e, c and d.
   - `drop_without_close_then_exit_is_a_crash_open` (a kill while the writer is held at `close.before_mark`).
@@ -922,14 +929,19 @@ files it names, `bench/write-speed/src/` and `qualify/tools/src/bin/dlog-qualify
   - `crash_open_short_segment_is_a_new_file`: a kill leaves a prepared spare with stale bytes written into its
     data area by hand; E's segment has no room. After the open the spare's file is gone (`op_count(Remove)`), the
     short segment was created (`op_count(Create)`), is `short_segment` long, and is zero after its first frame.
-  - `segment_made_by_an_open_is_entered_only_through_its_generation_start`: killed at `open.short.after_activate`;
-    the next open's walk ends in the old segment, the unfinished short segment is unlinked, the witness holds.
+  - `segment_made_by_an_open_is_entered_only_through_its_generation_start`: two cuts. Killed at
+    `open.after_activate` (activation written, no frame yet); and killed at `open.short.after_activate` (activation
+    and frame written), with the frame then torn by hand. A kill there alone cannot tear it: the header and the frame
+    share a sector. Either way the next open's walk ends in the old segment, the unfinished short segment is
+    unlinked, the witness holds.
   - `crash_open_without_r7_cut_at_every_call`: every storage call of a case b crash open, as a kill and as a power
     loss, then two more opens; the witness holds.
   - `new_journal_starts_in_a_short_segment`; `new_journal_disk_use_matches_the_stated_formula` (1 MiB + spares, +
     the reap spare with a TTL, after `prepare()`).
   - `background_open_does_not_wait_for_the_spare` (the preparer is held at `preparer.after_fill`; `open` returns);
     `on_open_returns_with_spares_ready` (the spare's name is in the disk snapshot when `open` returns);
+    `on_open_waits_for_the_spares_and_reports_their_failure` (a preparer failure at `preparer.after_rename` fails
+    `open` itself);
     `explicit_fills_nothing_until_prepare`.
   - `explicit_append_that_needs_a_spare_fills_on_demand`: the writer is held at `writer.before_spare_wait`;
     `testing::pending_main_fills` is 1; after release the append completes and `spare_waits == 1`.
@@ -1000,13 +1012,13 @@ files it names, `bench/write-speed/src/` and `qualify/tools/src/bin/dlog-qualify
 | Reuse an old spare as the short segment in case b | `crash_open_short_segment_is_a_new_file` |
 | Accept the `SEALS` flag | `seals_flag_is_unsupported_format_without_r7` |
 | Read an unknown flag bit as a torn tail | `unknown_flag_is_unsupported_format` |
-| Write a frame across the end of the data area | `v1_full_segment_after_upgrade_defers_internal_frames` |
+| Write a frame across the end of the data area | `v1_full_segment_after_upgrade_defers_internal_frames`; the literal bug (a frame that starts in the data area and crosses its end) also fails `writer_replies_noroom_when_tail_used` |
 | Do not consume the seq after an observer panic | `observer_panic_burns_the_position` |
 | Write the `Withdrawn` frame but reuse the seq | `stored_position_never_names_another_record` |
 | Count a `Withdrawn` frame as a record in reads | `withdrawn_reads_as_a_gap` |
 | Put `offered` back after a panic, as v1 | `position_offered_to_an_observer_counts_as_issued` |
 | `Explicit` never fills on demand | `explicit_append_that_needs_a_spare_fills_on_demand` |
-| `OnOpen` returns before the rename | `on_open_returns_with_spares_ready` |
+| `OnOpen` returns before the rename | `on_open_waits_for_the_spares_and_reports_their_failure` (deterministic; `on_open_returns_with_spares_ready` caught it only when the fill lost a race) |
 | `prepare` returns before the directory fsync | `prepare_now_returns_after_the_directory_fsync` |
 
 Long-run: `DLOG_SEEDS=20000 cargo test --release -p durable-log --features fault-injection --test crash_sim`, the
