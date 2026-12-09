@@ -82,14 +82,15 @@ journal is durable:
 
 A record not behind a barrier is durable after about one `sync_interval` plus the time of one fsync. That is the
 window a power loss can take. It is best effort, not a bound: under heavy fsync load from other processes one fsync
-can take hundreds of milliseconds. Under such load, the Phase 0 benchmark (a prototype of this design) measured a
-window of 0.4-0.7 s with a 100 ms interval. Both `sync_interval` (10 ms to 5 s) and `sync_trigger_bytes` are
-options. Use the barrier for records that must survive.
+can take hundreds of milliseconds. With the default 100 ms interval, the 0.2 benchmark measured how long a record
+stays visible but not durable: 35 ms on average and at most 72 ms on a quiet machine; 160 ms on average and at most
+0.37-0.54 s under heavy CPU and fsync load, and once over 1 s (measured, `docs/results/phase2-durable-log.md`).
+Both `sync_interval` (10 ms to 5 s) and `sync_trigger_bytes` are options. Use the barrier for records that must
+survive.
 
 `info()` reports the window as the journal sees it. `exposure_total`, `exposure_max` and `certifies`: for each sync
 pass that certified new records, how long its oldest record was visible but not durable. `syncs`, `sync_time_total`
-and `sync_time_max`: the passes that synced a file, and how long each took. The window of this crate under load has
-not been measured yet (inferred from Phase 0).
+and `sync_time_max`: the passes that synced a file, and how long each took. The numbers above come from these fields.
 
 ### Positions and generations
 
@@ -324,18 +325,22 @@ floor only if it affects an API the crate calls: `sync::{Semaphore, watch, onesh
 Linux only. Static musl builds for x86-64 and aarch64 are tested in CI. `info().fs_type` and `info().fs_class` report
 the filesystem holding the journal.
 
-- ext4 and XFS: qualified in a QEMU guest for 0.1. Replay of a block log to every flush point, whole-VM kills and
-  process kills all passed (`docs/results/phase1-durable-log.md`, `qualify/README.md`). The replay of the 0.2 paths
-  (clean opens, trims) is `qualify/replay-v02.sh`; its results are not in yet.
+- ext4 and XFS: qualified in a QEMU guest for 0.1, and again for 0.2. Replay of a block log to every flush point,
+  whole-VM kills and process kills all passed (`docs/results/phase1-durable-log.md`, `qualify/README.md`). The
+  replay of the 0.2 paths (clean opens, trims) is `qualify/replay-v02.sh`: every flush point passed on ext4 and XFS
+  for 0.2 (`docs/results/phase2-durable-log.md`).
 - Docker overlayfs: process kills, the real-storage tests and copy-up passed in a QEMU guest for 0.1. Power loss is
-  inferred from the ext4 or XFS below it. Write speed on overlayfs against ext4 in the same guest is not measured yet.
+  inferred from the ext4 or XFS below it. In the same guest, append and barrier latency on overlayfs were close to
+  the ext4 below it, quiet and under fsync load (measured for 0.2).
 - btrfs with copy-on-write on (its default): every overwrite of the zeros allocates new blocks. So the pre-fill buys
-  nothing, appends can stall as with a growing file, and a nearly full filesystem can return `ENOSPC` to an append,
-  which fails the journal until reopen (all inferred; not measured yet). Advice: before the first open, create the
-  journal directory and run `chattr +C` on it while it is empty; files created in it then overwrite in place. What
-  `+C` costs: btrfs keeps no data checksums for those files (the journal's own CRC-32C per frame detects damage but
-  cannot repair it from a mirror), compression is off for them, and after each snapshot of the directory every block
-  is copied once when it is next written. The journal does not set the flag itself.
+  nothing, and appends can stall as with a growing file under load (inferred; in a quiet guest neither the pre-fill
+  nor `+C` changed append p99). A nearly full filesystem can return `ENOSPC` to an append, which fails the journal
+  until reopen (measured in a guest probe). The power-loss replay passed for 0.2 with and without `+C` (measured).
+  Advice: before the first open, create the journal directory and run `chattr +C` on it while it is empty; files
+  created in it then overwrite in place. What `+C` costs: btrfs keeps no data checksums for those files (the
+  journal's own CRC-32C per frame detects damage but cannot repair it from a mirror), compression is off for them,
+  and after each snapshot of the directory every block is copied once when it is next written. The journal does not
+  set the flag itself.
 - ZFS, bcachefs and other always-copy-on-write filesystems: not qualified. Expect the behavior of a growing file.
 - NFS, SMB and other network or host-shared filesystems (9p, virtiofs, FUSE, cluster filesystems; also the shared
   folders of some container and VM setups): `open` refuses them with `Error::UnsupportedFilesystem`.
@@ -374,8 +379,9 @@ segment file is normal. What it costs, and when each cost is paid:
 | Open time, after a crash | The data that was unsynced at the crash, and zeros over the rest of the active segment: up to one segment | Only the first open after an unclean stop |
 | Rollover | Nothing on the append path when a spare is ready; a wait of one fill when it is not | When a segment is full; `Info::spare_waits` counts the waits |
 
-On a copy-on-write filesystem the pre-fill does not help (see Filesystems). The open times in this table are counts
-of operations from the design and the tests; their duration has not been measured yet (inferred).
+On a copy-on-write filesystem the pre-fill does not help (see Filesystems). Measured open times, 32 MiB
+segments, quiet and under heavy CPU and fsync load: a clean open 7 ms and 0.17 s; a new journal 18 ms and 0.35 s; a
+crash open 65 ms and 0.8 s, which writes about one segment (`docs/results/phase2-durable-log.md`).
 
 ### When the zeros are written: `Options::prefill`
 
@@ -418,13 +424,17 @@ once.
 - **Rollover rate:** one per `segment_size` of appended frames. Each rollover makes the preparer write one segment of
   zeros in the background.
 - **When an append waits for a spare:** only when it needs a new segment and none is ready. That happens with
-  sustained appends faster than the disk fills zeros (tens of MiB/s; inferred, not measured yet), with a burst larger
-  than the spares ready, or with `Prefill::Explicit` and no `prepare()` call. Raise `spare_segments` for bursts.
+  sustained appends faster than the disk fills zeros, with a burst larger than the spares ready, or with
+  `Prefill::Explicit` and no `prepare()` call. Raise `spare_segments` for bursts. The fill rate was measured at
+  about 290 MiB/s on a quiet disk and 27 MiB/s under heavy fsync load (32 MiB segments; less at 4 MiB). Right after a
+  new open, the first rollover out of the 1 MiB short segment can wait for the first spare: tens of ms on a quiet
+  disk, about a second in a guest under heavy fsync load (`docs/results/phase2-durable-log.md`).
 - **Retention grain:** the trim calls drop whole segments, never the active one. Choose a segment small enough that it
   fills within the retention period you want.
 - **History cost:** 40 bytes of memory and one 64-byte header read at open per segment kept.
 
-Two worked examples. Sizes come from the formulas above; times are inferred until they are measured.
+Two worked examples. Sizes come from the formulas above, which match the measured sizes at one spare and
+both segment sizes. The rollover rates depend on the workload and are inferred.
 
 | | A small service that opens the journal at every process start | A high-throughput service that stays up |
 |---|---|---|
@@ -440,3 +450,5 @@ Two worked examples. Sizes come from the formulas above; times are inferred unti
 ## Design
 
 The design, with its review log, is `docs/superpowers/specs/2026-12-05-durable-log-design.md` in the repository.
+The measurements for 0.2 (open time, sync timing and the power-loss window, latency, fill rate, idle writes,
+filesystems) are in `docs/results/phase2-durable-log.md`, with their commands and raw data.

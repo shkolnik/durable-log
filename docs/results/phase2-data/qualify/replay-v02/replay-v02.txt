@@ -1,0 +1,439 @@
+=== ext4 trim-clean seed 1 (reapable 0): guest exit 0, 150 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload trim-clean, seed 1, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 1, reapable false, fs_type ext4, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.500
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 1, reapable false, fs_type ext4, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 732 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 546 writes (57417728 bytes), 154 flush or FUA entries, 70 marks, 0 discards; 150 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 434, flush+fua+metadata, after mark m22): CHECK ok: 750 acknowledged, 500 records present, 10 barriers and durable up to g1.500 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 596, flush, after mark m51): CHECK ok: 1500 acknowledged, 601 records present, 22 barriers and durable up to g1.1050 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+POINT ok point 150 (entry 730, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1001 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+POINT ok point 150 (entry 730, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1001 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+=== ext4 trim-clean seed 2 (reapable 1): guest exit 0, 259 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload trim-clean, seed 2, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 2, reapable true, fs_type ext4, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.550
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 2, reapable true, fs_type ext4, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 1091 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 830 writes (60805120 bytes), 263 flush or FUA entries, 70 marks, 0 discards; 259 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 437, flush+fua+metadata, after mark m12): CHECK ok: 750 acknowledged, 250 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 589, flush+fua+metadata, after mark m30): CHECK ok: 750 acknowledged, 700 records present, 14 barriers and durable up to g1.700 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 759, flush, after mark m45): CHECK ok: 1500 acknowledged, 401 records present, 19 barriers and durable up to g1.900 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 200 (entry 939, flush+fua+metadata, after mark m57): CHECK ok: 1500 acknowledged, 651 records present, 25 barriers and durable up to g1.1200 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 250 (entry 1080, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 951 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 259 (entry 1089, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 951 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+=== ext4 trim-clean seed 3 (reapable 0): guest exit 0, 150 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload trim-clean, seed 3, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 3, reapable false, fs_type ext4, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.467
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 3, reapable false, fs_type ext4, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 732 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 546 writes (57483264 bytes), 154 flush or FUA entries, 70 marks, 0 discards; 150 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 433, flush+fua+metadata, after mark m21): CHECK ok: 750 acknowledged, 500 records present, 10 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 596, flush, after mark m51): CHECK ok: 1500 acknowledged, 634 records present, 22 barriers and durable up to g1.1050 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.467, g2 clean first_kept g1.467]
+POINT ok point 150 (entry 730, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1034 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.467, g2 clean first_kept g1.467]
+POINT ok point 150 (entry 730, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1034 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.467, g2 clean first_kept g1.467]
+=== ext4 trim-clean seed 4 (reapable 1): guest exit 0, 252 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload trim-clean, seed 4, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 4, reapable true, fs_type ext4, crash open, generation 1
+Q: trim before g1.563 (record 562): 2 segments removed, 2048 KiB freed, first_kept g1.450
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 4, reapable true, fs_type ext4, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 1060 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 803 writes (60932096 bytes), 256 flush or FUA entries, 70 marks, 0 discards; 252 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 432, flush+fua+metadata, after mark m12): CHECK ok: 750 acknowledged, 250 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 592, flush, after mark m24): CHECK ok: 750 acknowledged, 600 records present, 11 barriers and durable up to g1.550 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 761, flush+fua+metadata, after mark m47): CHECK ok: 1500 acknowledged, 501 records present, 20 barriers and durable up to g1.950 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 200 (entry 929, flush+fua+metadata, after mark m59): CHECK ok: 1500 acknowledged, 851 records present, 26 barriers and durable up to g1.1250 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 250 (entry 1056, flush+fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1051 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 252 (entry 1058, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1051 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+=== ext4 trim-clean seed 5 (reapable 0): guest exit 0, 150 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload trim-clean, seed 5, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 5, reapable false, fs_type ext4, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.470
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 5, reapable false, fs_type ext4, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 732 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 546 writes (57483264 bytes), 154 flush or FUA entries, 70 marks, 0 discards; 150 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 431, fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 500 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 595, flush, after mark m51): CHECK ok: 1500 acknowledged, 631 records present, 22 barriers and durable up to g1.1050 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.470, g2 clean first_kept g1.470]
+POINT ok point 150 (entry 730, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1031 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.470, g2 clean first_kept g1.470]
+POINT ok point 150 (entry 730, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1031 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.470, g2 clean first_kept g1.470]
+=== ext4 trim-clean seed 6 (reapable 1): guest exit 0, 269 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload trim-clean, seed 6, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 6, reapable true, fs_type ext4, crash open, generation 1
+Q: trim before g1.563 (record 562): 2 segments removed, 2048 KiB freed, first_kept g1.450
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 6, reapable true, fs_type ext4, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 1115 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 849 writes (61276160 bytes), 273 flush or FUA entries, 70 marks, 0 discards; 269 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 438, flush+fua+metadata, after mark m12): CHECK ok: 750 acknowledged, 250 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 588, flush, after mark m28): CHECK ok: 750 acknowledged, 700 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 761, flush, after mark m45): CHECK ok: 1500 acknowledged, 501 records present, 19 barriers and durable up to g1.900 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 200 (entry 935, flush, after mark m59): CHECK ok: 1500 acknowledged, 801 records present, 26 barriers and durable up to g1.1250 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 250 (entry 1094, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1051 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 269 (entry 1113, fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 1051 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+=== ext4 crash-open seed 1 (reapable 0): guest exit 0, 159 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload crash-open, seed 1, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 1, reapable false, fs_type ext4, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 1, reapable false, fs_type ext4, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 754 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 568 writes (58683392 bytes), 163 flush or FUA entries, 65 marks, 0 discards; 159 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 433, flush+fua+metadata, after mark m21): CHECK ok: 750 acknowledged, 500 records present, 10 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 592, fua+metadata, after mark m41): CHECK ok: 1500 acknowledged, 950 records present, 19 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 150 (entry 743, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 159 (entry 752, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== ext4 crash-open seed 2 (reapable 1): guest exit 0, 275 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload crash-open, seed 2, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 2, reapable true, fs_type ext4, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 2, reapable true, fs_type ext4, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 1133 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 868 writes (62996480 bytes), 279 flush or FUA entries, 65 marks, 0 discards; 275 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 430, flush+fua+metadata, after mark m12): CHECK ok: 750 acknowledged, 250 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 584, flush+fua+metadata, after mark m28): CHECK ok: 750 acknowledged, 700 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 748, flush, after mark m38): CHECK ok: 1500 acknowledged, 850 records present, 17 barriers and durable up to g2.850 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 200 (entry 923, fua+metadata, after mark m48): CHECK ok: 1500 acknowledged, 1150 records present, 22 barriers and durable up to g2.1100 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 250 (entry 1090, flush, after mark m62): CHECK ok: 1500 acknowledged, 1500 records present, 29 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 275 (entry 1131, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== ext4 crash-open seed 3 (reapable 0): guest exit 0, 160 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload crash-open, seed 3, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 3, reapable false, fs_type ext4, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 3, reapable false, fs_type ext4, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 755 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 568 writes (58662912 bytes), 164 flush or FUA entries, 65 marks, 0 discards; 160 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 434, flush+fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 466 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 591, fua+metadata, after mark m40): CHECK ok: 1500 acknowledged, 950 records present, 18 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 150 (entry 743, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 160 (entry 753, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== ext4 crash-open seed 4 (reapable 1): guest exit 0, 264 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload crash-open, seed 4, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 4, reapable true, fs_type ext4, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 4, reapable true, fs_type ext4, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 1091 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 833 writes (62484480 bytes), 268 flush or FUA entries, 65 marks, 0 discards; 264 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 428, flush, after mark m12): CHECK ok: 750 acknowledged, 300 records present, 5 barriers and durable up to g1.250 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 599, fua+metadata, after mark m26): CHECK ok: 750 acknowledged, 600 records present, 12 barriers and durable up to g1.600 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 758, fua+metadata, after mark m37): CHECK ok: 1500 acknowledged, 850 records present, 17 barriers and durable up to g2.800 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 200 (entry 926, fua+metadata, after mark m52): CHECK ok: 1500 acknowledged, 1250 records present, 24 barriers and durable up to g2.1200 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 250 (entry 1075, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 264 (entry 1089, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== ext4 crash-open seed 5 (reapable 0): guest exit 0, 159 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload crash-open, seed 5, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 5, reapable false, fs_type ext4, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 5, reapable false, fs_type ext4, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 754 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 568 writes (58720256 bytes), 163 flush or FUA entries, 65 marks, 0 discards; 159 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 431, fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 500 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 591, fua+metadata, after mark m40): CHECK ok: 1500 acknowledged, 950 records present, 18 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 150 (entry 743, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 159 (entry 752, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== ext4 crash-open seed 6 (reapable 1): guest exit 0, 280 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: ext4, workload crash-open, seed 6, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0xef53 (ext2/ext3)
+Q: phase start: records 0..750, seed 6, reapable true, fs_type ext4, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 6, reapable true, fs_type ext4, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 1147 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 880 writes (63438848 bytes), 284 flush or FUA entries, 65 marks, 0 discards; 280 flush points checked, 0 failed
+POINT ok point 1 (entry 257, fua, after mark mkfs): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 431, flush+fua+metadata, after mark m11): CHECK ok: 750 acknowledged, 250 records present, 5 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 588, flush, after mark m28): CHECK ok: 750 acknowledged, 650 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 761, flush+fua+metadata, after mark m40): CHECK ok: 1500 acknowledged, 900 records present, 18 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 200 (entry 925, flush, after mark m50): CHECK ok: 1500 acknowledged, 1200 records present, 23 barriers and durable up to g2.1150 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 250 (entry 1095, flush, after mark m62): CHECK ok: 1500 acknowledged, 1450 records present, 29 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 280 (entry 1145, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== xfs trim-clean seed 1 (reapable 0): guest exit 0, 145 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload trim-clean, seed 1, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 1, reapable false, fs_type xfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.500
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 1, reapable false, fs_type xfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 471 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 293 writes (91971584 bytes), 147 flush or FUA entries, 70 marks, 0 discards; 145 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 240, flush+fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 500 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 351, flush, after mark m49): CHECK ok: 1500 acknowledged, 551 records present, 21 barriers and durable up to g1.1000 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+POINT ok point 145 (entry 469, flush, after mark m68): CHECK ok: 1500 acknowledged, 1001 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.500, g2 clean first_kept g1.500]
+=== xfs trim-clean seed 2 (reapable 1): guest exit 0, 256 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload trim-clean, seed 2, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 2, reapable true, fs_type xfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.550
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 2, reapable true, fs_type xfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 640 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 388 writes (94569984 bytes), 258 flush or FUA entries, 70 marks, 0 discards; 256 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 227, flush+fua+metadata, after mark m11): CHECK ok: 750 acknowledged, 250 records present, 5 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 324, flush+fua+metadata, after mark m26): CHECK ok: 750 acknowledged, 650 records present, 12 barriers and durable up to g1.600 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 421, fua+metadata, after mark m45): CHECK ok: 1500 acknowledged, 351 records present, 19 barriers and durable up to g1.900 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 200 (entry 508, flush+fua+metadata, after mark m55): CHECK ok: 1500 acknowledged, 601 records present, 24 barriers and durable up to g1.1150 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 250 (entry 630, flush+fua+metadata, after mark m68): CHECK ok: 1500 acknowledged, 951 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+POINT ok point 256 (entry 638, flush, after mark m68): CHECK ok: 1500 acknowledged, 951 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.550, g2 clean first_kept g1.550]
+=== xfs trim-clean seed 3 (reapable 0): guest exit 0, 145 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload trim-clean, seed 3, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 3, reapable false, fs_type xfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.467
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 3, reapable false, fs_type xfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 471 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 293 writes (92034048 bytes), 147 flush or FUA entries, 70 marks, 0 discards; 145 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 238, fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 450 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 350, flush, after mark m49): CHECK ok: 1500 acknowledged, 584 records present, 21 barriers and durable up to g1.1000 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.467, g2 clean first_kept g1.467]
+POINT ok point 145 (entry 469, flush, after mark m68): CHECK ok: 1500 acknowledged, 1034 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.467, g2 clean first_kept g1.467]
+=== xfs trim-clean seed 4 (reapable 1): guest exit 0, 248 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload trim-clean, seed 4, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 4, reapable true, fs_type xfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 2 segments removed, 2048 KiB freed, first_kept g1.450
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 4, reapable true, fs_type xfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 629 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 383 writes (94775296 bytes), 250 flush or FUA entries, 70 marks, 0 discards; 248 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 226, flush, after mark m10): CHECK ok: 750 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 317, flush+fua+metadata, after mark m24): CHECK ok: 750 acknowledged, 550 records present, 11 barriers and durable up to g1.550 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 416, fua+metadata, after mark m43): CHECK ok: 1500 acknowledged, 401 records present, 18 barriers and durable up to g1.850 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 200 (entry 513, fua+metadata, after mark m57): CHECK ok: 1500 acknowledged, 801 records present, 25 barriers and durable up to g1.1200 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 248 (entry 627, flush, after mark m68): CHECK ok: 1500 acknowledged, 1051 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+=== xfs trim-clean seed 5 (reapable 0): guest exit 0, 147 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload trim-clean, seed 5, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 5, reapable false, fs_type xfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 3 segments removed, 3072 KiB freed, first_kept g1.470
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 5, reapable false, fs_type xfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 473 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 295 writes (92038656 bytes), 149 flush or FUA entries, 70 marks, 0 discards; 147 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 239, flush, after mark m20): CHECK ok: 750 acknowledged, 469 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 347, flush, after mark m47): CHECK ok: 1500 acknowledged, 531 records present, 20 barriers and durable up to g1.950 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.470, g2 clean first_kept g1.470]
+POINT ok point 147 (entry 471, flush, after mark m68): CHECK ok: 1500 acknowledged, 1031 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.470, g2 clean first_kept g1.470]
+=== xfs trim-clean seed 6 (reapable 1): guest exit 0, 265 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload trim-clean, seed 6, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 6, reapable true, fs_type xfs, crash open, generation 1
+Q: trim before g1.563 (record 562): 2 segments removed, 2048 KiB freed, first_kept g1.450
+Q: phase done: 750 records, 15 barriers, 31 syncs; closed
+Q: phase start: records 750..1500, seed 6, reapable true, fs_type xfs, clean open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: trim-clean, 1500 records, 31 barriers, 1 trims, opens [g1 crash, g1 clean], 68 marks
+Q: witness: 1500 acknowledged, 31 barriers, opens: 1 crash 1 clean 
+replay: log /dev/vdb has 651 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 396 writes (94987264 bytes), 267 flush or FUA entries, 70 marks, 0 discards; 265 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 225, flush, after mark m10): CHECK ok: 750 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 321, flush+fua+metadata, after mark m25): CHECK ok: 750 acknowledged, 600 records present, 12 barriers and durable up to g1.550 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 420, fua+metadata, after mark m45): CHECK ok: 1500 acknowledged, 451 records present, 19 barriers and durable up to g1.900 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 200 (entry 507, flush, after mark m55): CHECK ok: 1500 acknowledged, 701 records present, 24 barriers and durable up to g1.1150 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 250 (entry 597, flush+fua+metadata, after mark m67): CHECK ok: 1500 acknowledged, 1001 records present, 30 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+POINT ok point 265 (entry 649, flush, after mark m68): CHECK ok: 1500 acknowledged, 1051 records present, 31 barriers and durable up to g1.1450 required, trims 1 called 1 completed, opens [g2 crash first_kept g1.450, g2 clean first_kept g1.450]
+=== xfs crash-open seed 1 (reapable 0): guest exit 0, 148 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload crash-open, seed 1, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 1, reapable false, fs_type xfs, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 1, reapable false, fs_type xfs, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 472 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 296 writes (93164032 bytes), 150 flush or FUA entries, 65 marks, 0 discards; 148 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 240, flush, after mark m20): CHECK ok: 750 acknowledged, 500 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 340, flush+fua+metadata, after mark m40): CHECK ok: 1500 acknowledged, 950 records present, 18 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 148 (entry 470, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== xfs crash-open seed 2 (reapable 1): guest exit 0, 267 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload crash-open, seed 2, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 2, reapable true, fs_type xfs, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 2, reapable true, fs_type xfs, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 651 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 398 writes (96648192 bytes), 269 flush or FUA entries, 65 marks, 0 discards; 267 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 225, fua+metadata, after mark m10): CHECK ok: 750 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 328, flush+fua+metadata, after mark m28): CHECK ok: 750 acknowledged, 650 records present, 13 barriers and durable up to g1.650 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 410, flush, after mark m36): CHECK ok: 1500 acknowledged, 850 records present, 16 barriers and durable up to g2.800 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 200 (entry 497, flush, after mark m46): CHECK ok: 1500 acknowledged, 1100 records present, 21 barriers and durable up to g2.1050 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 250 (entry 591, flush, after mark m60): CHECK ok: 1500 acknowledged, 1400 records present, 28 barriers and durable up to g2.1400 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 267 (entry 649, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== xfs crash-open seed 3 (reapable 0): guest exit 0, 153 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload crash-open, seed 3, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 3, reapable false, fs_type xfs, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 3, reapable false, fs_type xfs, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 477 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 301 writes (93148160 bytes), 155 flush or FUA entries, 65 marks, 0 discards; 153 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 238, fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 450 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 339, fua+metadata, after mark m40): CHECK ok: 1500 acknowledged, 933 records present, 18 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 150 (entry 471, fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 153 (entry 475, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== xfs crash-open seed 4 (reapable 1): guest exit 0, 260 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload crash-open, seed 4, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 4, reapable true, fs_type xfs, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 4, reapable true, fs_type xfs, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 640 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 393 writes (96242688 bytes), 262 flush or FUA entries, 65 marks, 0 discards; 260 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 225, flush+fua+metadata, after mark m10): CHECK ok: 750 acknowledged, 250 records present, 4 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 319, flush, after mark m24): CHECK ok: 750 acknowledged, 550 records present, 11 barriers and durable up to g1.550 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 406, fua+metadata, after mark m36): CHECK ok: 1500 acknowledged, 800 records present, 16 barriers and durable up to g2.800 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 200 (entry 502, flush, after mark m50): CHECK ok: 1500 acknowledged, 1150 records present, 23 barriers and durable up to g2.1150 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 250 (entry 593, flush, after mark m62): CHECK ok: 1500 acknowledged, 1450 records present, 29 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 260 (entry 638, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== xfs crash-open seed 5 (reapable 0): guest exit 0, 154 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload crash-open, seed 5, 1500 records, reapable 0, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 5, reapable false, fs_type xfs, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 5, reapable false, fs_type xfs, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 478 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 302 writes (93204992 bytes), 156 flush or FUA entries, 65 marks, 0 discards; 154 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 238, fua+metadata, after mark m20): CHECK ok: 750 acknowledged, 450 records present, 9 barriers and durable up to g1.450 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 339, fua+metadata, after mark m40): CHECK ok: 1500 acknowledged, 950 records present, 18 barriers and durable up to g2.900 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 150 (entry 471, flush+fua+metadata, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 154 (entry 476, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+=== xfs crash-open seed 6 (reapable 1): guest exit 0, 274 flush points checked, 0 failed (0 of them on the generation rule)
+Q: replay: xfs, workload crash-open, seed 6, 1500 records, reapable 1, nocow 0
+Q: fs_type at /mnt/j: statfs magic 0x58465342 (xfs)
+Q: phase start: records 0..750, seed 6, reapable true, fs_type xfs, crash open, generation 1
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: phase start: records 750..1500, seed 6, reapable true, fs_type xfs, crash open, generation 2
+Q: phase done: 750 records, 15 barriers, 30 syncs; killing itself
+Q: workload done: crash-open, 1500 records, 30 barriers, 0 trims, opens [g1 crash, g2 crash], 63 marks
+Q: witness: 1500 acknowledged, 30 barriers, opens: 1 crash 2 crash 
+replay: log /dev/vdb has 659 entries, sector size 512
+replay: the full replay matches /dev/vda over 1073741824 bytes
+replay: 404 writes (97050624 bytes), 276 flush or FUA entries, 65 marks, 0 discards; 274 flush points checked, 0 failed
+POINT ok point 1 (entry 142, flush+fua+metadata, after mark m1): CHECK ok: 0 acknowledged, 0 records present, 0 barriers and durable up to none required, opens [g1 crash first_kept none, g1 clean first_kept none]
+POINT ok point 50 (entry 224, flush+fua+metadata, after mark m10): CHECK ok: 750 acknowledged, 229 records present, 4 barriers and durable up to g1.200 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 100 (entry 320, fua+metadata, after mark m24): CHECK ok: 750 acknowledged, 600 records present, 11 barriers and durable up to g1.550 required, opens [g2 crash first_kept none, g2 clean first_kept none]
+POINT ok point 150 (entry 409, flush, after mark m36): CHECK ok: 1500 acknowledged, 850 records present, 16 barriers and durable up to g2.800 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 200 (entry 498, flush, after mark m46): CHECK ok: 1500 acknowledged, 1100 records present, 21 barriers and durable up to g2.1050 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 250 (entry 587, fua+metadata, after mark m58): CHECK ok: 1500 acknowledged, 1400 records present, 27 barriers and durable up to g2.1350 required, opens [g3 crash first_kept none, g3 clean first_kept none]
+POINT ok point 274 (entry 657, flush, after mark m63): CHECK ok: 1500 acknowledged, 1500 records present, 30 barriers and durable up to g2.1450 required, opens [g3 crash first_kept none, g3 clean first_kept none]

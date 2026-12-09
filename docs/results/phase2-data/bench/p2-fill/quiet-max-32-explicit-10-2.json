@@ -1,0 +1,87 @@
+{
+  "all": {
+    "max_us": 97162,
+    "n": 144675,
+    "p50_us": 11,
+    "p999_us": 4127,
+    "p99_us": 3079
+  },
+  "appends": 144675,
+  "appends_per_s": 4822.5,
+  "barrier": {
+    "max_us": 6939,
+    "n": 2894,
+    "p50_us": 3073,
+    "p999_us": 5399,
+    "p99_us": 4491
+  },
+  "burst": {
+    "max_us": 0,
+    "n": 0,
+    "p50_us": 0,
+    "p999_us": 0,
+    "p99_us": 0
+  },
+  "cell": "quiet",
+  "disk_bytes": 370147392,
+  "exposure": {
+    "max_us": 0,
+    "n": 0,
+    "p50_us": 0,
+    "p999_us": 0,
+    "p99_us": 0
+  },
+  "info": {
+    "certifies": 3093,
+    "exposure_max_ms": 86.470657,
+    "exposure_total_ms": 28671.627066,
+    "spare_wait_ms": 829.173592,
+    "spare_wait_ms_since_open": 909.855213,
+    "spare_waits": 10,
+    "spare_waits_since_open": 11,
+    "sync_time_max_ms": 12.126532000000001,
+    "sync_time_total_ms": 13101.743494,
+    "syncs": 6155
+  },
+  "kind": "run",
+  "large": {
+    "max_us": 97162,
+    "n": 1446,
+    "p50_us": 80,
+    "p999_us": 90239,
+    "p99_us": 120
+  },
+  "mib_per_s": 9.992309665679931,
+  "mode": "max",
+  "non_barrier": {
+    "max_us": 97162,
+    "n": 141781,
+    "p50_us": 11,
+    "p999_us": 303,
+    "p99_us": 187
+  },
+  "prefill": "explicit",
+  "rate_mib": 10,
+  "rep": 2,
+  "secs": 30.0,
+  "segment_mib": 32,
+  "small": {
+    "max_us": 90448,
+    "n": 140335,
+    "p50_us": 11,
+    "p999_us": 301,
+    "p99_us": 187
+  },
+  "store": "durable-log-crate",
+  "sync_duration": {
+    "max_us": 0,
+    "n": 0,
+    "p50_us": 0,
+    "p999_us": 0,
+    "p99_us": 0
+  },
+  "syncs": 6155,
+  "syncs_per_s": 205.16666666666666,
+  "worst_append_not_overlapping_sync_us": 0,
+  "worst_append_overlapping_sync_us": 0
+}

@@ -1,0 +1,12 @@
+{
+  "kind": "open",
+  "store": "durable-log-v1",
+  "state": "crash-kill",
+  "cell": "quiet",
+  "rep": 3,
+  "segment_mib": 32,
+  "prefill": "-",
+  "tail_check": "-",
+  "open_ms": 59.389182,
+  "wchar_bytes": 33554584
+}

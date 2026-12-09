@@ -1,0 +1,39 @@
+Q: guest kernel 6.12.118+deb13-amd64
+Q: a journal in the lowest layer, written before the overlay is mounted
+Q: workload start: seed 7, reapable false, fs_type ext4, generation 1
+Q: workload done: 300 records, 6 barriers, 11 syncs, 14 marks
+overlay /mnt/merged overlay rw,relatime,lowerdir=/mnt/base/overlay2/l2:/mnt/base/overlay2/l1,upperdir=/mnt/base/overlay2/diff,workdir=/mnt/base/overlay2/work,uuid=on 0 0
+Q: fs_type at /mnt/merged: statfs magic 0x794c7630 (overlayfs)
+Q: 1. open the lower layer's journal through the overlay: recovery writes, so its files are copied up
+CHECK ok: 300 acknowledged, 300 records present, 6 barriers and durable up to g1.250 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+Q: files of the journal in the upper layer after copy-up: 4
+Q: 2. a new journal in a directory that only a lower layer has
+Q: workload start: seed 8, reapable false, fs_type overlay, generation 1
+Q: workload done: 2000 records, 40 barriers, 79 syncs, 82 marks
+CHECK ok: 2000 acknowledged, 2000 records present, 40 barriers and durable up to g1.1950 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+Q: workload start: seed 9, reapable true, fs_type overlay, generation 1
+Q: workload done: 2000 records, 40 barriers, 81 syncs, 82 marks
+CHECK ok: 2000 acknowledged, 2000 records present, 40 barriers and durable up to g1.1950 required, opens [g1 clean first_kept none, g1 clean first_kept none]
+Q: 3. the crate's real-storage tests and crash_process with their temporary directories on the overlay
+Q: fs_type at /mnt/merged/data/tmp: statfs magic 0x794c7630 (overlayfs)
+Q: test binary durable_log storage::real
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 118 filtered out; finished in 0.01s
+Q: test binary durable_log: exit 0
+Q: test binary open_errors 
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+Q: test binary open_errors: exit 0
+Q: test binary recovery real_storage
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.12s
+Q: test binary recovery: exit 0
+Q: test binary read real_storage
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.07s
+Q: test binary read: exit 0
+Q: test binary crash_process 
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.18s
+Q: test binary crash_process: exit 0
+Q: test binary crash_process 
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.94s
+Q: test binary crash_process: exit 0
+Q: overlayfs: exit 0
+QUALIFY-EXIT 0
+[   51.196779] reboot: Power down

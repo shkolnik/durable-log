@@ -1,0 +1,21 @@
+{
+  "cell": "quiet",
+  "child_bytes": 4348385,
+  "data_syncs": null,
+  "dir_syncs": null,
+  "disk_bytes_after_open": 68161536,
+  "disk_bytes_after_rollover": null,
+  "first_spare_ready_ms": 103.084154,
+  "kind": "open",
+  "open_ms": 103.059227,
+  "open_stats": false,
+  "opened_clean": false,
+  "prefill": "on-open",
+  "prepare_ms": null,
+  "rep": 2,
+  "segment_mib": 32,
+  "state": "crash-kill",
+  "store": "durable-log-crate",
+  "tail_check": "probe",
+  "wchar_bytes": 68157608
+}

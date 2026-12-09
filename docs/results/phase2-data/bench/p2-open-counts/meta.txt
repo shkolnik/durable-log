@@ -1,0 +1,15 @@
+date_utc: 2026-12-09T17:19:13Z
+kernel: 6.12.118+deb13-amd64
+arch: x86_64
+filesystem: ext4
+rustc: rustc 1.98.0 (88d9e12ae 2026-08-18)
+commit: 0137b9f
+binary: target/open-stats/release/write-speed
+open-stats: yes
+reps: 1
+cells: quiet
+segment_mib: 32 4
+stores: durable-log-crate
+states: new clean crash-kill crash-long-tail crash-short-tail
+prefill: background on-open
+tail_check: probe
