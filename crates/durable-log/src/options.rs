@@ -15,7 +15,13 @@ pub struct Options {
     /// 64 KiB.
     pub sync_trigger_bytes: u64,
     /// Size of a main segment file. Default 32 MiB; a multiple of 64 KiB, at least 1 MiB. Existing segments keep
-    /// their size after a change.
+    /// their size after a change; a spare of the old size is removed at the next open.
+    ///
+    /// It sets the disk the journal holds beyond its history, `(1 + spare_segments) x segment_size`, how often a
+    /// rollover makes the preparer write a segment of zeros, how much an open after an unclean stop zeros (up to one
+    /// segment), and the grain of retention: a trim drops whole segments. It must be at least twice `max_record`.
+    /// An open after a clean stop costs the same at any size. The README section "How to choose `segment_size`" has
+    /// worked examples.
     pub segment_size: u64,
     /// Size of a reap side segment. Default 1 MiB; a multiple of 64 KiB, at least 256 KiB. A larger reapable record
     /// gets a segment of its own.
@@ -33,19 +39,27 @@ pub struct Options {
     pub reap_roll: Option<Duration>,
     /// How often the reaper runs. Default 30 s; at least 1 s.
     pub reap_interval: Duration,
-    /// Segments of each kind kept prepared ahead of the writer. Default 1; at least 1.
+    /// Main segments kept filled with zeros and ready ahead of the writer, so a rollover never waits. Default 1; at
+    /// least 1. Each costs `segment_size` of disk. Raise it for bursts larger than one segment. With a `reap_ttl`,
+    /// one reap segment is kept ready as well, whatever this value.
     pub spare_segments: usize,
-    /// When the spare segments are filled with zeros. Default `Background`.
+    /// When the spare segments are filled with zeros: in the background, inside `open`, or only on request. Default
+    /// `Background`. See [`Prefill`].
     pub prefill: Prefill,
     /// Read file handles kept open. Default 32; at least 4.
     pub open_files: usize,
     /// Segments whose sparse read index stays in memory (about 8 KiB each). Default 16; 0 keeps none.
     pub index_cache_segments: usize,
     /// Open on a network or host-shared filesystem (NFS, SMB, 9p, virtiofs, FUSE and others), which `open` refuses
-    /// by default. No durability guarantee holds there. Default false.
+    /// with `UnsupportedFilesystem` by default. No durability guarantee holds there. Default false.
     pub allow_network_fs: bool,
-    /// How often an idle journal with unreaped records writes its clock reading to disk. Default none: uses
-    /// `reap_interval`; at least 1 s.
+    /// How often an idle journal with unreaped records writes its clock reading to disk, `C`. Default none: uses
+    /// `reap_interval`; at least 1 s. No reading is written when another was written within `C`, or when every reap
+    /// segment is reaped.
+    ///
+    /// After a crash with the system clock behind, a record that expired up to about `C` before the crash can be
+    /// readable again for up to that long, and the open may move journal time ahead by up to `C`, so records may
+    /// expire that much early. A longer `C` writes less to an idle journal and widens both.
     pub clock_checkpoint_interval: Option<Duration>,
 }
 
@@ -73,6 +87,15 @@ impl Default for Options {
 }
 
 /// When the journal pays for filling its spare segments with zeros (spec 6.3).
+///
+/// Appends write into segments that were filled with zeros and synced in advance, so that an append never makes a
+/// file grow and the background sync never waits for the filesystem to allocate (the README section "Why segments
+/// are filled with zeros"). Each fill writes one segment. This option says when. Whatever the mode, a new journal
+/// starts in a 1 MiB short segment, so its first open writes 1 MiB of zeros, and [`Journal::prepare`] fills the
+/// spares now. `Info::main_spares_ready`, `Info::reap_spare_ready`, `Info::spare_waits` and
+/// `Info::spare_wait_time` show the state.
+///
+/// [`Journal::prepare`]: crate::Journal::prepare
 #[non_exhaustive]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Prefill {
@@ -80,9 +103,13 @@ pub enum Prefill {
     /// rollover. `open` does not wait for it.
     #[default]
     Background,
-    /// As `Background`, and `open` returns only once the spares are ready.
+    /// As `Background`, and `open` returns only once the spares are ready: the fill is paid before the journal takes
+    /// traffic. `open` returns `NoSpace` when the disk has no room for them.
     OnOpen,
-    /// Spares are filled only by `Journal::prepare`, or when an append needs a spare and none is ready.
+    /// Spares are filled only by [`Journal::prepare`], or when an append needs a new segment and none is ready; that
+    /// append then waits for one fill, counted in `Info::spare_waits`.
+    ///
+    /// [`Journal::prepare`]: crate::Journal::prepare
     Explicit,
 }
 

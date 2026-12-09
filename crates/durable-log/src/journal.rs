@@ -28,28 +28,33 @@ pub enum Class {
     Reapable,
 }
 
-/// An open journal. Cheap to clone; every clone is the same journal.
+/// An open journal. Cheap to clone; every clone is the same journal, and [`Journal::close`] on any clone closes it
+/// for all of them.
 #[derive(Clone)]
 pub struct Journal {
     pub(crate) inner: Arc<Inner>,
 }
 
-/// Counters and facts about an open journal.
+/// Counters and facts about an open journal, from [`Journal::info`]. Counters count since this open.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Info {
-    /// The generation this open started.
+    /// The current generation. A crash open and the create of a journal start a new one; a clean open continues the
+    /// generation of the run that closed. The same generation after a restart means nothing was lost; a higher one
+    /// means an unclean stop since, and a tail may have been lost.
     pub generation: Generation,
-    /// Whether this open was a clean open (spec 8).
+    /// Whether this open was a clean open: the last run stopped with its close mark, so this open kept the
+    /// generation and the spares and wrote only its open mark (spec 8).
     pub opened_clean: bool,
     /// The trim floor: the lowest position that can still be read, `None` if nothing was ever trimmed (R10). It
     /// may name a gap; pass it to `Start::AtOrAfter`.
     pub first_kept: Option<Position>,
-    /// The filesystem type holding the journal, if known.
+    /// The filesystem type holding the journal, as `/proc/self/mountinfo` names it, if known.
     pub fs_type: Option<String>,
     /// The class of that filesystem.
     pub fs_class: FsClass,
-    /// Times the writer waited for a spare segment.
+    /// Times the writer waited for a spare segment: a rollover found none ready. Rises when appends outrun the
+    /// zero-fill, on bursts larger than the spares, and with `Prefill::Explicit` without `prepare`.
     pub spare_waits: u64,
     /// Total time the writer waited for a spare segment.
     pub spare_wait_time: Duration,
@@ -57,20 +62,22 @@ pub struct Info {
     pub main_spares_ready: usize,
     /// Whether a reap spare segment is ready now.
     pub reap_spare_ready: bool,
-    /// Sync passes completed since open.
+    /// Sync passes that synced at least one file. A pass with nothing to sync is not counted (v1 counted every pass).
     pub syncs: u64,
     /// Append requests the writer finished since open.
     pub appends: u64,
     /// `Checkpoint` frames skipped for lack of room.
     pub skipped_checkpoints: u64,
-    /// Total and longest sync pass time: from the capture to the end of the pass's last `fdatasync`.
+    /// Total time of the counted sync passes: each from its capture to the end of its last `fdatasync`.
     pub sync_time_total: Duration,
+    /// The longest of those passes.
     pub sync_time_max: Duration,
     /// Passes that certified a new durable position.
     pub certifies: u64,
-    /// Total and longest exposure: for each certifying pass, how long its oldest record was visible but not
-    /// durable.
+    /// Total exposure: for each certifying pass, how long its oldest record was visible but not durable, from that
+    /// record's write to the publish of `durable`. This is the power-loss window as the journal saw it.
     pub exposure_total: Duration,
+    /// The longest exposure of one certifying pass.
     pub exposure_max: Duration,
 }
 
@@ -83,7 +90,7 @@ pub(crate) struct Inner {
     pub reap_preparer: Option<Arc<Preparer>>,
     /// The generations file as loaded or created at open; classifies earlier-generation positions.
     pub generations: Generations,
-    /// The generation this open started.
+    /// The current generation: the one this open started, or the one a clean open continued.
     pub generation: Generation,
     /// Byte admission (spec 6.1): `queue_bytes` permits.
     pub admission: Arc<tokio::sync::Semaphore>,
@@ -167,6 +174,13 @@ impl ThreadExits {
 
 impl Journal {
     /// Opens or creates the journal in `dir`. Blocking: tokio callers wrap it in `spawn_blocking`.
+    ///
+    /// After a clean stop it continues the generation and writes one small range with one `fdatasync`. After an
+    /// unclean stop it recovers, starts a new generation, and zeros the rest of the active segment (up to one
+    /// segment). A new journal starts in a 1 MiB segment. With `Prefill::OnOpen` it also fills the spares before it
+    /// returns. Errors: `Locked` when another handle holds the journal, `InvalidOptions`, `UnsupportedFilesystem` on
+    /// a network filesystem without `Options::allow_network_fs`, `Corrupt` for damage at or below the certified
+    /// position, `UnsupportedFormat`, `NoSpace` and `Io`.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Journal> {
         crate::open::open_journal(dir.as_ref(), options, Env::real())
     }
@@ -211,6 +225,10 @@ impl Journal {
 
     /// Returns once `position` is durable, or an error if the journal failed or the position was lost or never
     /// issued.
+    ///
+    /// A position an observer panic burned is durable once its `Withdrawn` frame is. A trimmed position returns
+    /// `Ok` at once: it was durable before it could be trimmed. Errors: `UnknownPosition`, `PositionLost`, `Failed`,
+    /// and `Closed` when the journal closes before the position is durable.
     pub async fn wait_durable(&self, position: Position) -> Result<()> {
         let inner = &self.inner;
         match crate::visible::classify_position(inner, position) {
@@ -295,6 +313,23 @@ impl Journal {
     /// Returns the journal's failure, if it failed. Other clones of this handle get `Closed` from then on. Every
     /// `close` on any clone returns only once the threads have exited and the lock is released, also when an earlier
     /// `close` was cancelled.
+    ///
+    /// The last write is the close mark, so the next open is a clean one: same generation, no zero-fill. A journal
+    /// that failed writes no mark, and neither does a close on a disk too full for it. To close from an API that has
+    /// only `&self`, clone the handle:
+    ///
+    /// ```
+    /// # use durable_log::{Journal, Result};
+    /// struct Store {
+    ///     journal: Journal,
+    /// }
+    ///
+    /// impl Store {
+    ///     async fn close(&self) -> Result<()> {
+    ///         self.journal.clone().close().await
+    ///     }
+    /// }
+    /// ```
     pub async fn close(self) -> Result<()> {
         let inner = &self.inner;
         inner.begin_close();
