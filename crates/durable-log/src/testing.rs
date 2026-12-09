@@ -143,6 +143,12 @@ pub fn failure_check(journal: &crate::Journal) -> impl Fn() -> Option<String> + 
     move || shared.failed().map(|cause| cause.what.clone())
 }
 
+/// A check, callable from any thread and at any time (also while `close` runs), whether a `Reaped` request waits in
+/// the writer's slot.
+pub fn reaped_request_check(journal: &crate::Journal) -> impl Fn() -> bool + Send + Sync + 'static {
+    journal.inner.writer.reaped_pending_check()
+}
+
 /// The main segment ids the writer's bookkeeping still tracks, with whether each is the active one. A rolled-over
 /// segment leaves once it is fully synced.
 pub fn tracked_main_segments(journal: &crate::Journal) -> Vec<(u64, bool)> {

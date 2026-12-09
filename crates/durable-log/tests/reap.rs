@@ -927,9 +927,10 @@ fn secret_bytes_gone_from_all_files_after_reap() {
 
 /// Internal frames served while the writer waits for a reap spare use main segment room the writer had already
 /// counted for the record (spec 6.2 step 1, 6.3). Here main segment 1 has room for exactly one `ReapRef` frame before
-/// its reserved tail, and the next reapable body needs reap spare 2, whose fill holds. Two `Checkpoint` frames land
-/// in segment 1 during the wait. The `ReapRef` must then go to a new main segment, and no segment file may grow past
-/// `segment_size` (that would be a size-changing write on the append path).
+/// its reserved tail, and the next reapable body needs reap spare 2, whose fill holds. A `Checkpoint` frame lands in
+/// segment 1 during the wait, through the reserve's `Checkpoint` part; later ones get `NoRoom` (format revision 2,
+/// spec 5.2). The `ReapRef` must then go to a new main segment, and no segment file may grow past `segment_size`
+/// (that would be a size-changing write on the append path).
 #[test]
 fn internal_frames_during_reap_wait_do_not_overfill_main() {
     const FRAME_HEAD: u64 = 28;
@@ -978,12 +979,18 @@ fn internal_frames_during_reap_wait_do_not_overfill_main() {
     // Clock steps make the sync and the reaper ask for `Checkpoint` frames, which the waiting writer writes into
     // main segment 1. The reap preparer is held, and the writer, waiting for its spare, parks on the clock instead.
     for _ in 0..10 {
-        if checkpoints(&fx.cache_frames()) >= before + 2 {
+        if checkpoints(&fx.cache_frames()) > before {
             break;
         }
         fx.step_with(IDLE_SLEEPERS, SECOND);
     }
-    assert!(checkpoints(&fx.cache_frames()) >= before + 2, "two Checkpoint frames during the wait");
+    let during = fx.cache_frames().into_iter().rfind(|f| f.segment == 1 && f.kind == ScannedKind::Checkpoint);
+    assert_eq!(during.map(|f| f.offset), Some(target), "no Checkpoint frame in the room counted for the ReapRef");
+    // The reserve's `Checkpoint` part is used: later requests get `NoRoom`, and nothing more is written.
+    for _ in 0..3 {
+        fx.step_with(IDLE_SLEEPERS, SECOND);
+    }
+    assert_eq!(checkpoints(&fx.cache_frames()), before + 1, "a second Checkpoint frame during the wait");
     assert!(!task.is_finished());
     fx.env.failpoints.release("preparer.after_fill");
     let p = fx.block(task).unwrap().expect("the reapable append");

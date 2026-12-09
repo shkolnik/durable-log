@@ -167,9 +167,10 @@ impl Journal {
     }
 
     /// `append`, running `observer` on the writer thread with the assigned position before the reply. The observer
-    /// must be quick and must not block. If it panics, the record is refused with `ObserverPanicked` and takes no
-    /// position. Do not hand the position to another task until the append returns `Ok`: if the observer panics,
-    /// the next record takes that seq, and a barrier already waiting on it is then satisfied by that record. An
+    /// must be quick and must not block. If it panics, the record is not appended and the append returns
+    /// `ObserverPanicked` with the position. The position is burned: a `Withdrawn` frame takes it, no record ever
+    /// has it, and the next record gets the next one. Reads skip it as a gap, and a barrier on it completes once that
+    /// frame is durable, so a position the observer already stored or handed on never names another record. An
     /// observer whose drop panics fails the journal: an append refused after acceptance drops its observer unrun on
     /// the writer thread.
     pub async fn append_observed(

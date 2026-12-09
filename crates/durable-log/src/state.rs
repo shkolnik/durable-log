@@ -94,7 +94,6 @@ pub(crate) enum InternalReply {
     /// A `Reaped` request that, once clamped, covers nothing new: no frame was written.
     Unchanged,
     /// The writer has served the close request: nothing more is written (spec 12).
-    #[expect(dead_code, reason = "gate 2 unit B sends it")]
     Closed,
 }
 
@@ -221,6 +220,14 @@ impl WriterHandle {
         true
     }
 
+    /// A check whether a `Reaped` request waits in its slot (tests of the close rule, spec 12). It holds the slots
+    /// only, not the channel, so it never keeps the writer's channel open.
+    #[cfg(feature = "fault-injection")]
+    pub fn reaped_pending_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let slots = self.slots.clone();
+        move || lock(&slots).reaped.is_some()
+    }
+
     /// False if the writer is gone.
     pub fn send(&self, msg: WriterMsg) -> bool {
         self.tx.send(msg).is_ok()
@@ -262,8 +269,8 @@ pub(crate) struct Shared {
     pub certify_wanted: AtomicBool,
     /// The highest seq of this generation offered to an observer, stored by the writer before it calls the observer.
     /// The observer may hand the position to a barrier before the record is visible; it is issued, not unknown. If
-    /// the observer panics, the writer puts the old value back: the seq goes to the next record. A barrier that
-    /// started before the panic is not told; it is satisfied by the next record (documented on `append_observed`).
+    /// the observer panics, the value stays: the position is burned by a `Withdrawn` frame (R9, spec 6.2 step 3),
+    /// and a barrier on it completes when that frame is durable.
     pub offered: AtomicU64,
     /// The preparer reported the disk full for main spares; admission refuses with `NoSpace` (spec 6.3).
     pub main_full: AtomicBool,
@@ -275,7 +282,6 @@ pub(crate) struct Shared {
     /// Monotonic nanos of the last `Checkpoint` the writer wrote; 0 = none yet (R13).
     pub last_checkpoint_at: AtomicU64,
     /// Set when the writer has served the close request, whether or not it wrote the close mark (spec 12).
-    #[expect(dead_code, reason = "gate 2 unit B uses it")]
     pub close_served: AtomicBool,
     pub counters: Counters,
 }

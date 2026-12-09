@@ -210,6 +210,36 @@ fn position_offered_to_an_observer_counts_as_issued() {
     assert_eq!(fx.block(append).unwrap().unwrap(), p);
     fx.block(barrier).unwrap();
     assert!(fx.j().durable() >= Some(p));
+
+    // After a panic (R9): the observer's position stays issued. Held after the panic and before the publish of its
+    // `Withdrawn` frame, a read at it is empty and a barrier on it waits; the barrier returns once the frame is
+    // durable.
+    fx.env.failpoints.set("writer.before_publish", FailAction::Hold, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let observer = move |p: Position| {
+        let _ = tx.send(p);
+        panic!("observer");
+    };
+    let j = fx.j().clone();
+    let append = fx.rt.spawn(async move { j.append_observed(record(3), Class::Durable, observer).await });
+    wait_held(&fx.env, "writer.before_publish");
+    let q = rx.recv_timeout(HANG).expect("the observer never ran");
+    assert_eq!(q, Position::from_parts(1, 3));
+    let read = fx.j().read(Start::At(q), LIMITS).map(|b| (b.records.len(), b.next));
+    assert_eq!(read.unwrap(), (0, Start::At(q)), "a read at a position whose observer panicked");
+    let mut barrier = Box::pin({
+        let j = fx.j().clone();
+        async move { j.wait_durable(q).await }
+    });
+    let first = poll_once(barrier.as_mut());
+    assert!(first.is_pending(), "a barrier on a position whose observer panicked returned {first:?}");
+    fx.env.failpoints.release("writer.before_publish");
+    match fx.block(append).unwrap() {
+        Err(Error::ObserverPanicked { position }) => assert_eq!(position, q),
+        other => panic!("{other:?}"),
+    }
+    fx.block(barrier).unwrap();
+    assert!(fx.j().durable() >= Some(q));
     fx.close();
 }
 

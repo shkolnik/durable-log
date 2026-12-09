@@ -22,7 +22,7 @@ pub enum Error {
     /// A reapable record was appended but no `Options::reap_ttl` is set.
     NoReapTtl,
     /// The caller's observer panicked; the record was not appended. `position` is the position the observer was
-    /// given.
+    /// given. It is burned: a `Withdrawn` frame holds it, reads skip it as a gap, and no record ever takes it.
     ObserverPanicked { position: Position },
     /// The position was issued but lost in a crash before it became durable.
     PositionLost { position: Position, generation_ended_at: Option<Position> },

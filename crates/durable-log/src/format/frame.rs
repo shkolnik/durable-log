@@ -13,7 +13,6 @@ pub(crate) const FRAME_HEAD: usize = 28;
 /// Room for one `Checkpoint` (96 bytes), one `Reaped` (48 bytes) and one `Trimmed` (48 bytes) frame.
 pub(crate) const RESERVED_TAIL: u64 = 192;
 /// The reserve v1 kept: one v1 `Checkpoint` (88 bytes) and one `Reaped` (48 bytes) frame.
-#[cfg_attr(not(test), expect(dead_code, reason = "gate 2 unit B uses it"))]
 pub(crate) const V1_RESERVED_TAIL: u64 = 136;
 /// The seq field of the `Checkpoint` that `close` writes as its last frame (spec 5.2, 9). Every other seq-less
 /// frame carries 0, except the open mark. Readers that do not know the marks see ordinary `Checkpoint` frames.

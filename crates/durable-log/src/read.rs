@@ -374,13 +374,15 @@ impl Walk<'_> {
                 break Err(unsupported(&path, format!("frame codec {codec} at offset {offset}")));
             }
             let PayloadParse::Ok(decoded) = decode_payload(kind, payload) else {
-                if kind > FrameKind::GenerationStart as u8 || kind == 0 {
+                if kind > FrameKind::Trimmed as u8 || kind == 0 {
                     break Err(unsupported(&path, format!("frame kind {kind} at offset {offset}")));
                 }
                 break Err(corrupt(&path, offset, Some(at), format!("frame kind {kind} with a bad payload size")));
             };
             match decoded {
-                Payload::Record(_) | Payload::ReapRef(_) => {
+                // A `Withdrawn` frame holds an issued position (R9): it takes part in the seq rule like a record and
+                // is skipped as a gap, like an expired record.
+                Payload::Record(_) | Payload::ReapRef(_) | Payload::Withdrawn => {
                     match generation {
                         Some(g) if g != frame_gen => {
                             break Err(corrupt(
@@ -433,10 +435,11 @@ impl Walk<'_> {
                                 Ok(body) => body.map(|b| (Class::Reapable, b)),
                                 Err(e) => break Err(e),
                             },
+                            Payload::Withdrawn => None,
                             _ => unreachable!("matched above"),
                         };
                         match record {
-                            // Expired or reaped (spec 10): skipped, not counted toward the limits.
+                            // Expired, reaped or withdrawn (spec 10): skipped, not counted toward the limits.
                             None => self.last_seen = Some(at),
                             Some((class, bytes)) => {
                                 if !self.records.is_empty() && self.bytes + bytes.len() > self.max_bytes {
@@ -460,8 +463,8 @@ impl Walk<'_> {
                     }
                     expected += 1;
                 }
-                // `Withdrawn` and `Trimmed` are never decoded yet (gate 2 unit A); skipped like internal frames.
-                Payload::Checkpoint(_) | Payload::Reaped(_) | Payload::Withdrawn | Payload::Trimmed(_) => {}
+                // Nothing writes `Trimmed` before gate 3; skipped like the other internal frames.
+                Payload::Checkpoint(_) | Payload::Reaped(_) | Payload::Trimmed(_) => {}
                 Payload::GenerationStart(start) => {
                     if generation.is_some_and(|g| frame_gen < g) || start.first_seq != expected {
                         break Err(corrupt(&path, offset, None, "a GenerationStart out of order".into()));
