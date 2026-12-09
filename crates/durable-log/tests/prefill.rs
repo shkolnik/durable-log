@@ -190,7 +190,12 @@ fn on_open_waits_for_the_spares_and_reports_their_failure() {
     };
     assert!(matches!(r, Err(Error::Failed(_))), "open returned before the spares were ready: {r:?}");
     assert!(env.failpoints.hits("preparer.after_rename") >= 1, "the failure came from a spare's fill");
-    assert_eq!(env.threads.live(), 0, "the journal's threads exited before open returned");
+    // `open` closed the journal: its last thread marked it stopped and released the lock. The thread itself ends
+    // just after, so wait for the count instead of reading it once.
+    {
+        let env = env.clone();
+        bounded(move || env.threads.wait_all_exited());
+    }
     let journal = Journal::open_with(DIR, options(MIB, Prefill::Background), &env.after_crash(&sim))
         .expect("the lock was released");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -210,7 +215,12 @@ fn on_open_without_space_is_nospace_and_closes() {
         bounded(move || Journal::open_with(DIR, options(MIB, Prefill::OnOpen), &env).map(drop))
     };
     assert!(matches!(r, Err(Error::NoSpace)), "{r:?}");
-    assert_eq!(env.threads.live(), 0, "the journal's threads exited before open returned");
+    // `open` closed the journal: its last thread marked it stopped and released the lock. The thread itself ends
+    // just after, so wait for the count instead of reading it once.
+    {
+        let env = env.clone();
+        bounded(move || env.threads.wait_all_exited());
+    }
     sim.clear_faults();
     let journal = Journal::open_with(DIR, options(MIB, Prefill::Background), &env).expect("the lock was released");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -242,12 +252,16 @@ fn explicit_fills_nothing_until_prepare() {
 fn explicit_append_that_needs_a_spare_fills_on_demand() {
     let fx = open(6, options(MIB, Prefill::Explicit), |env| {
         env.failpoints.set("writer.before_spare_wait", FailAction::Hold, 0);
+        // A fill counts as pending until its spare is ready, which comes after this point: held here, the fill
+        // cannot finish before the count is read.
+        env.failpoints.set("preparer.after_fill", FailAction::Hold, 0);
     });
     // 100 KiB does not fit the 64 KiB short segment.
     let j = fx.journal.clone();
     let task = fx.rt.spawn(async move { j.append(vec![1; 100 * KIB], Class::Durable).await });
     held(&fx.env, "writer.before_spare_wait");
     assert_eq!(pending_main_fills(&fx.journal), 1, "the append registered no fill");
+    fx.env.failpoints.release("preparer.after_fill");
     fx.env.failpoints.release("writer.before_spare_wait");
     let p = fx.block(task).unwrap().unwrap();
     assert_eq!(p.generation(), fx.journal.info().generation);
