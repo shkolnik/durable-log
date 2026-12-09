@@ -579,7 +579,7 @@ Open:
    - The owner's current lean, not yet a decision: "My intuition is that we can probably deprioritize part 5, but we
      can defer that decision to be made later with all available data. If we decide to deprioritize it, we can always
      revisit that decision if a consuming application runs into an issue that the segment sealing after crash
-     functionality would help." His earlier remark: "I think the time delay of zeroing the segment on recovery launch
+     functionality would help." The owner's earlier remark: "I think the time delay of zeroing the segment on recovery launch
      after a crash is probably acceptable, even if not ideal. From a user perspective, I think a setup delay when
      launching an app ... is much more tolerable than an arbitrary delay in the middle of execution." The numbers
      above are that setup delay: under 0.1 s quiet, about 0.8-0.9 s under heavy fsync load.
