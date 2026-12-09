@@ -1185,17 +1185,21 @@ fn failed_sync_witness() {
             let what = format!("step {step}: {fault:?}, {count} appends, stop {stop_kind}");
             let (mut expect, mut durable) = match stop_kind {
                 0 | 1 => {
+                    // Read before the close: a journal that has already failed writes no close mark (spec 12).
+                    let failed_before = failed().is_some();
                     let (closed, durable) = close(&rt, journal, &env);
                     if closed.is_ok() && durable < w.max_acked() {
                         let msg = format!("close succeeded but durable {durable:?} is below {:?}", w.max_acked());
                         case.fail(&what, &sim.trace(), &msg);
                     }
-                    // A failed close: the failed sync may be the close mark's own, after the mark was written. The
-                    // mark then reads back from the cache (or a power loss keeps its sector), and the next open is
-                    // clean and rewrites it (spec 8, C7). So either kind is right.
+                    // A journal that failed before the close writes no mark: a crash open. Otherwise a failed close:
+                    // the failed sync may be the close mark's own, after the mark was written. The mark then reads
+                    // back from the cache (or a power loss keeps its sector), and the next open is clean and rewrites
+                    // it (spec 8, C7). So either kind is right.
                     let expect = match (failed().is_some(), closed.is_ok()) {
                         (true, true) => case.fail(&what, &sim.trace(), "close returned Ok on a failed journal"),
                         (false, true) => Expect::Clean,
+                        (_, false) if failed_before => Expect::Crash,
                         (_, false) => Expect::Either,
                     };
                     if stop_kind == 1 {

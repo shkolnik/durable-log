@@ -2,10 +2,10 @@
 //! (plan review focus 3).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::Path;
 
-use durable_log::{Error, Journal, Options};
+use durable_log::{Class, Error, Journal, Options};
 
 /// Every entry under `dir`, recursively, sorted.
 fn tree(dir: &Path) -> Vec<String> {
@@ -81,6 +81,55 @@ fn open_read_only_dir_is_io_error() {
     // Let the temp dir clean up.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Gives the directory mode 0700 again when dropped, so the temp dir can clean up after a failed assertion too.
+struct RestoreMode<'a>(&'a Path);
+
+impl Drop for RestoreMode<'_> {
+    fn drop(&mut self) {
+        fs::set_permissions(self.0, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// A parent directory that can be written and searched but not read (mode 0300): the parent's sync cannot open it,
+/// and is skipped (gate 2 decision, spec 5.6, 8.9). A create in an existing directory and a crash open both succeed.
+#[test]
+fn unreadable_parent_skips_its_sync() {
+    if is_root() {
+        eprintln!("skipped: running as root, which ignores directory permissions");
+        return;
+    }
+    let tmp = tempfile::Builder::new().tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let parent = tmp.path().join("parent");
+    let dir = parent.join("journal");
+    fs::create_dir_all(&dir).unwrap();
+    let _restore = RestoreMode(&parent);
+    let set = |mode: u32| fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut options = Options::default();
+    options.segment_size = 1 << 20;
+    options.max_record = 256 << 10;
+
+    // A create in an existing, empty journal directory.
+    set(0o300);
+    let journal = Journal::open(&dir, options.clone()).expect("a create under an unreadable parent");
+    rt.block_on(journal.append(b"x".to_vec(), Class::Durable)).unwrap();
+    rt.block_on(journal.close()).unwrap();
+
+    // A crash state: a nonzero byte in the zeroed tail of segment 1 (spec 8: only a crash leaves one there).
+    set(0o700);
+    let seg = dir.join("main").join(format!("{:020}.seg", 1));
+    fs::OpenOptions::new().write(true).open(&seg).unwrap().write_all_at(&[0xff], 64 << 10).unwrap();
+    set(0o300);
+    let journal = Journal::open(&dir, options.clone()).expect("a crash open under an unreadable parent");
+    assert!(!journal.info().opened_clean, "the open was not a crash open");
+    rt.block_on(journal.close()).unwrap();
+
+    // A clean open, which never syncs the parent.
+    let journal = Journal::open(&dir, options).expect("a clean open under an unreadable parent");
+    assert!(journal.info().opened_clean);
+    rt.block_on(journal.close()).unwrap();
 }
 
 /// A non-empty directory that is not a journal: `UnsupportedFormat`, and nothing is created in it (no `LOCK`).
