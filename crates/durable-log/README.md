@@ -452,3 +452,4 @@ both segment sizes. The rollover rates depend on the workload and are inferred.
 The design, with its review log, is `docs/superpowers/specs/2026-12-05-durable-log-design.md` in the repository.
 The measurements for 0.2 (open time, sync timing and the power-loss window, latency, fill rate, idle writes,
 filesystems) are in `docs/results/phase2-durable-log.md`, with their commands and raw data.
+
