@@ -1866,3 +1866,30 @@ decision, for the owner to confirm".
 
 Every changed test file ran 200 times under eight parallel copies before the pull request. CI still found one race
 the stress step missed (8 in 1,600 at sixteen copies), so the stress step now runs sixteen copies.
+
+### Gate 4 (2026-12-09)
+
+Built as planned: units A2 (test support), B2 (qualification tools), C (docs) in parallel worktrees, then D (the
+measurements and `docs/results/phase2-durable-log.md`), merged `--no-ff` (#16, `97d808f`). Every measurement step
+ran and passed; the guest replays passed at every flush point on ext4, XFS and btrfs, and the `ENOSPC` probe passed.
+All gate checks passed from a clean clone, with the fault-injection tests on both static musl targets. The verifier
+re-ran the load cell, one open-time cell and one replay; the readings held except the plain/control ratio (2.86x,
+then 0.40x), now reported as noise. Lines against gate 3: production +239 (plan 40), test +387 (plan 20); the
+"Other" column (bench, qualify) is not counted by the script.
+
+Departure: the btrfs replay found a create-order bug present since v1 (`generations` durable before `main/` and
+`reap/`). Fixed in this gate (`9d6e173`) with a journal directory sync after the mkdirs; spec 5.5, 5.6 and section 8
+say so. `SimStorage` gained `UnlinkLoss::AnySubsetAndMkdirs` to test it.
+
+| Review finding (Fable; then the verifier and the stress step) | Fix |
+|---|---|
+| The "directories already existed" half of the create fix had no guard | `create_after_killed_create_syncs_existing_dirs` |
+| `trimmed_frame_is_synced_before_the_first_unlink` passed once with its bug | Held by failure points; the power-loss loop is its own test; 6 of 6 fail with the bug, 200 of 200 pass |
+| The checker's trim rule had no teeth | Two checker self-tests; `--upto-mark` refuses unknown marks |
+| `run-open.sh` and `run-fill.sh` exited 0 when a cell failed; absolute paths in `meta.txt` | Exit 1 and list the failed runs; paths relative to the repository |
+| Results errata: `crash-short-tail` did not isolate a short tail; byte counts; a range | Corrected; the bench fix is a listed gap |
+| Verifier: one re-run rep had a 1.4 s spare wait | Reported in results 5.1 (the first rollover after open, inferred) |
+
+Every changed test target ran 200 times under sixteen parallel copies: 0 failures. CI passed on the first run.
+Not done, listed in results section 8: `crash_sim` drivers in the mkdir loss mode, and repair of a create cut by a
+0.1 build. Gate 5 (R7) waits for the owner.
