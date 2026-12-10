@@ -1,7 +1,8 @@
 name: CI
 
-# Every pull request and every push to main runs the whole suite on GitHub-hosted runners. Branch protection needs
-# only one required check, `ci-green`, which fails unless every job it lists succeeded.
+# Every push to main and every pull request that changes more than prose runs the whole suite on GitHub-hosted
+# runners. A pull request that changes only prose runs just the `changes` job and `ci-green`. Branch protection needs
+# only one required check, `ci-green`, which fails unless every job it lists succeeded or was skipped as prose-only.
 #
 # Retry policy: steps that fetch toolchains or dependencies go through .github/scripts/retry.sh, and cargo retries
 # its own downloads (CARGO_NET_RETRY). Tests, lints and other gates never retry: a flaky test is a defect to root-cause.
@@ -26,8 +27,43 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # Classifies a pull request's changed files. Prose only means every file is under docs/ or ends in .md, except
+  # crates/durable-log/README.md, which lib.rs includes as the crate docs and whose code blocks run as doc tests.
+  # Any other file, an empty list, a push or a manual run runs the whole suite.
+  changes:
+    name: classify changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run_suite: ${{ steps.classify.outputs.run_suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          run_suite=true
+          if [ "$EVENT" = pull_request ]; then
+            files=$(git diff --name-only "$BASE...$HEAD")
+            printf 'changed files:\n%s\n' "$files"
+            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -v -E '^docs/|\.md$' >/dev/null \
+              && ! printf '%s\n' "$files" | grep -x -F 'crates/durable-log/README.md' >/dev/null; then
+              run_suite=false
+            fi
+          fi
+          echo "run_suite=$run_suite"
+          echo "run_suite=$run_suite" >> "$GITHUB_OUTPUT"
+
   lint:
     name: lint (fmt, clippy, docs, shell, workflows)
+    needs: changes
+    if: needs.changes.outputs.run_suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -74,6 +110,8 @@ jobs:
   # debug, they no longer fit one job's time limit.
   test:
     name: test (${{ matrix.target }}, ${{ matrix.suite }})
+    needs: changes
+    if: needs.changes.outputs.run_suite == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -131,6 +169,8 @@ jobs:
   # DLOG_CRASH_AT); it is a defect to root-cause, never a flake to retry.
   crash-sim:
     name: crash_sim (release, 2000 seeds)
+    needs: changes
+    if: needs.changes.outputs.run_suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -158,6 +198,8 @@ jobs:
 
   deny:
     name: cargo deny (advisories, licenses, sources)
+    needs: changes
+    if: needs.changes.outputs.run_suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -182,6 +224,8 @@ jobs:
   # Downloads go through cargo's own retries (CARGO_NET_RETRY); the trial itself never retries.
   minimal-tokio:
     name: minimal tokio
+    needs: changes
+    if: needs.changes.outputs.run_suite == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -196,15 +240,21 @@ jobs:
   ci-green:
     name: ci-green
     if: always()
-    needs: [lint, test, crash-sim, deny, minimal-tokio]
+    needs: [changes, lint, test, crash-sim, deny, minimal-tokio]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every required job succeeded
         env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN_SUITE: ${{ needs.changes.outputs.run_suite }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "results: $RESULTS"
+          echo "changes: $CHANGES, run_suite: $RUN_SUITE, results: $RESULTS"
+          [ "$CHANGES" = success ] || { echo "::error::the changes job ended as $CHANGES"; exit 1; }
+          # A skipped job is green only when the classifier found a prose-only pull request.
+          ok=success
+          [ "$RUN_SUITE" = false ] && ok="success skipped"
           for r in $RESULTS; do
-            [ "$r" = success ] || { echo "::error::a required job ended as $r"; exit 1; }
+            case " $ok " in *" $r "*) ;; *) echo "::error::a required job ended as $r"; exit 1 ;; esac
           done
