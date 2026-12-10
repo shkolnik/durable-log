@@ -640,3 +640,4 @@ not blockers, and each is built as proposed):
 
 Also still open: D11, the calls open to correction of spec 15 ("Discuss after next round of revisions"). Q1, Q4, Q8,
 Q9 and Q11 above are the ones revision 5 reopened.
+
